@@ -1110,11 +1110,12 @@ func (a *across) on(ctx context.Context, shard uint32) (*lease, error) {
 		a.refused = true
 		return nil, dbError(CodeSeveralShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with Transaction, which runs beside other writers and may span shards")
 	}
-	l, err := a.shards.pool(a.whole.config, shard).acquire(ctx)
+	p := a.shards.pool(a.whole.config, shard)
+	l, err := p.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	begun := func() error {
+	begin := func() error {
 		if a.kind == ast.TxnOptimistic {
 			res, err := l.conn.call(ctx, shardBeginRequest(a.time))
 			if err != nil {
@@ -1134,6 +1135,28 @@ func (a *across) on(ctx context.Context, shard uint32) (*lease, error) {
 			}
 		}
 		l.held = true
+		return nil
+	}
+	begun := func() error {
+		err := begin()
+		if isCode(err, CodeConnection) {
+			// The shard's server closed the connection: the shard was let
+			// go there, as a move does, and the connections kept to it
+			// are no good. Nothing of the transaction was on it; it is
+			// begun again on a new connection, which finds the shard
+			// where it is now.
+			l.release()
+			p.clear()
+			again, failed := p.acquire(ctx)
+			if failed != nil {
+				return failed
+			}
+			l = again
+			err = begin()
+		}
+		if err != nil {
+			return err
+		}
 		for _, name := range a.savepoints {
 			if err := ok(l.conn.call(ctx, named(reqSavepoint, name))); err != nil {
 				return err
@@ -1143,7 +1166,7 @@ func (a *across) on(ctx context.Context, shard uint32) (*lease, error) {
 	}
 	if err := begun(); err != nil {
 		// Still held, the connection is closed, and the shard ends what
-		// it began.
+		// it began. (Released already where no new one could be had.)
 		l.release()
 		return nil, err
 	}

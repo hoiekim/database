@@ -179,7 +179,31 @@ impl Across {
             self.refused = true;
             return Err(DbError::new(ErrorCode::SeveralShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards"));
         }
-        let mut conn = self.shards.pool(&self.whole, shard).acquire().await?;
+        let pool = self.shards.pool(&self.whole, shard);
+        let mut conn = pool.acquire().await?;
+        match self.begin(&mut conn).await {
+            // The shard's server closed the connection: the shard was let
+            // go there, as a move does, and the connections kept to it are
+            // no good. Nothing of the transaction was on it; it is begun
+            // again on a new connection, which finds the shard where it is
+            // now.
+            Err(e) if e.code == ErrorCode::Connection => {
+                drop(conn);
+                pool.clear();
+                conn = pool.acquire().await?;
+                self.begin(&mut conn).await?;
+            }
+            begun => begun?,
+        }
+        for name in &self.savepoints {
+            conn.conn().call(Request::Savepoint(name.clone())).await?;
+        }
+        self.open.push((shard, conn));
+        Ok(&mut self.open.last_mut().expect("just pushed").1)
+    }
+
+    /// Begins the transaction on a shard's connection.
+    async fn begin(&mut self, conn: &mut PooledConn) -> DbResult<()> {
         match self.kind {
             TxnKind::Optimistic => match conn.conn().call(Request::Shard(Shard::Begin { at: self.time })).await? {
                 Response::Time(time) => self.time = Some(time),
@@ -191,11 +215,7 @@ impl Across {
             },
         }
         conn.held = true;
-        for name in &self.savepoints {
-            conn.conn().call(Request::Savepoint(name.clone())).await?;
-        }
-        self.open.push((shard, conn));
-        Ok(&mut self.open.last_mut().expect("just pushed").1)
+        Ok(())
     }
 
     /// A savepoint made, gone back to or let go of: on every shard the

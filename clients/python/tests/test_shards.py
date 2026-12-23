@@ -288,6 +288,10 @@ class Servers:
             noted += f" {r.text()}"
         self.log.append(noted)
         error = self.errors.get(f"{self.database} {asked}")
+        # The connection lost, as when the server lets the database go: once.
+        if error == "closed":
+            del self.errors[f"{self.database} {asked}"]
+            raise OSError("the connection closed")
         if error is not None:
             return answer(f"response.error.{error}")
         if asked == "shard begin":
@@ -533,6 +537,20 @@ class Across(unittest.TestCase):
         tx.commit()
         errors.clear()
         self.assertEqual(log, ["shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"])
+        del log[:]
+
+        # A shard whose connection kept in the pool was closed by its server
+        # (it was let go there, as a move does): the transaction is begun
+        # there again on a new connection, and goes on.
+        tx = db.begin_optimistic()
+        tx.get("orders", [2, 1])
+        tx.rollback()
+        del log[:]
+        errors["shop--1 shard begin"] = "closed"
+        tx = db.begin_optimistic()
+        tx.get("orders", [2, 1])
+        tx.commit()
+        self.assertEqual(log, ["shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"])
         del log[:]
 
         # A shard that says the map is old: the map is read again, and the

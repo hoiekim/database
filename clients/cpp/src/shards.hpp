@@ -217,6 +217,8 @@ public:
 private:
     std::uint32_t shard_for(const codec::Request& request);
     Lease& on(std::uint32_t shard);
+    /// Begins the transaction on a shard's connection.
+    void begin(Lease& lease);
     codec::Response savepoint(const codec::Request& request, const std::string& name);
     codec::Response statement(const codec::Request& request);
 

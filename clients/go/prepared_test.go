@@ -306,7 +306,13 @@ func (p *played) client(t *testing.T, set ...func(*Config)) *Client {
 					if _, err := io.ReadFull(c, payload); err != nil {
 						return
 					}
-					if _, err := c.Write(p.reply(payload, &greeted)); err != nil {
+					out := p.reply(payload, &greeted)
+					if out == nil {
+						// No answer: the connection is closed, as a
+						// server that lets the database go closes it.
+						return
+					}
+					if _, err := c.Write(out); err != nil {
 						return
 					}
 				}

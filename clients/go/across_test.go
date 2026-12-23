@@ -35,11 +35,14 @@ type acrossServer struct {
 	mu     sync.Mutex
 	log    []string
 	errors map[string]ErrorCode
+	// closing is the requests whose connection is closed in place of an
+	// answer, as a server that lets the database go closes it: once each.
+	closing map[string]bool
 }
 
 func newAcrossServer(t *testing.T) *acrossServer {
 	t.Helper()
-	s := &acrossServer{errors: map[string]ErrorCode{}}
+	s := &acrossServer{errors: map[string]ErrorCode{}, closing: map[string]bool{}}
 	base := shardedServer(t)
 	plays := base.answer
 	s.played = base
@@ -73,8 +76,12 @@ func newAcrossServer(t *testing.T) *acrossServer {
 		s.mu.Lock()
 		s.log = append(s.log, noted)
 		code, refused := s.errors[database+" "+asked]
+		closing := s.closing[database+" "+asked]
+		delete(s.closing, database+" "+asked)
 		s.mu.Unlock()
 		switch {
+		case closing:
+			return nil
 		case refused:
 			return [][]byte{errorAnswer(code)}
 		case asked == "shard begin":
@@ -298,6 +305,23 @@ func TestATransactionRefusesWhatItCannotRunOnItsShardsAndAfterAFailedStatementOn
 	must(nil, tx.Commit(ctx))
 	s.clear()
 	sameLog(t, s.noted(), "test--2 shard begin", "test--2 update", "test--2 rollback", "test--2 begin read", "test--2 update", "test--2 query", "test--2 commit")
+
+	// A shard whose connection kept in the pool was closed by its server
+	// (it was let go there, as a move does): the transaction is begun
+	// there again on a new connection, and goes on.
+	tx, err = db.BeginOptimistic(ctx)
+	must(nil, err)
+	must(tx.Query(ctx, QueryTable("orders").Key(inOne, 1)))
+	must(nil, tx.Rollback(ctx))
+	s.noted()
+	s.mu.Lock()
+	s.closing["test--1 shard begin"] = true
+	s.mu.Unlock()
+	tx, err = db.BeginOptimistic(ctx)
+	must(nil, err)
+	must(tx.Query(ctx, QueryTable("orders").Key(inOne, 1)))
+	must(nil, tx.Commit(ctx))
+	sameLog(t, s.noted(), "test--1 shard begin", "test--1 shard begin", "test--1 query", "test--1 commit")
 
 	// A shard that says the map is old: the map is read again, and the
 	// transaction conflicts, to be run again by the map as it is now.

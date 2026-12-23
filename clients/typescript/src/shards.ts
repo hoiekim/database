@@ -743,17 +743,22 @@ export class Across {
         "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards",
       );
     }
-    const lease = await this.shards.pool(shard).acquire();
+    const pool = this.shards.pool(shard);
+    let lease = await pool.acquire();
     try {
-      if (this.txn === "optimistic") {
-        const answer = await lease.conn.call({ kind: "shard", shard: { kind: "begin", at: this.time } });
-        if (answer.kind !== "time") throw unexpected("the beginning of a transaction");
-        this.time = answer.micros;
-      } else {
-        const answer = await lease.conn.call({ kind: "begin", txn: this.txn, lockWaitMs: this.lockWaitMs });
-        if (answer.kind !== "ok") throw unexpected("the beginning of a transaction");
+      try {
+        await this.begin(lease);
+      } catch (e) {
+        if (!(e instanceof DbError && e.code === ErrorCode.Connection)) throw e;
+        // The shard's server closed the connection: the shard was let go
+        // there, as a move does, and the connections kept to it are no
+        // good. Nothing of the transaction was on it; it is begun again
+        // on a new connection, which finds the shard where it is now.
+        lease.release();
+        pool.clear();
+        lease = await pool.acquire();
+        await this.begin(lease);
       }
-      lease.held = true;
       for (const name of this.savepoints) await lease.conn.call({ kind: "savepoint", name });
     } catch (e) {
       // Still held, the connection is closed, and the shard ends what it began.
@@ -762,6 +767,19 @@ export class Across {
     }
     this.open.push([shard, lease]);
     return lease;
+  }
+
+  /** Begins the transaction on a shard's connection. */
+  private async begin(lease: Lease): Promise<void> {
+    if (this.txn === "optimistic") {
+      const answer = await lease.conn.call({ kind: "shard", shard: { kind: "begin", at: this.time } });
+      if (answer.kind !== "time") throw unexpected("the beginning of a transaction");
+      this.time = answer.micros;
+    } else {
+      const answer = await lease.conn.call({ kind: "begin", txn: this.txn, lockWaitMs: this.lockWaitMs });
+      if (answer.kind !== "ok") throw unexpected("the beginning of a transaction");
+    }
+    lease.held = true;
   }
 
   /** A savepoint made, gone back to or let go of: on every shard the transaction has begun on. */

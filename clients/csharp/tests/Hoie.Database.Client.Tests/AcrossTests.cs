@@ -43,6 +43,9 @@ public sealed class AcrossTests
 
         public Dictionary<string, ErrorCode> Errors { get; } = [];
 
+        /// <summary>The requests whose connection is lost in place of an answer, as a server that lets the database go closes it: once each.</summary>
+        public HashSet<string> Closing { get; } = [];
+
         public string[] Noted()
         {
             lock (_log)
@@ -106,6 +109,10 @@ public sealed class AcrossTests
             lock (_log)
             {
                 _log.Add($"{database} {asked}");
+                if (Closing.Remove($"{database} {named}"))
+                {
+                    throw new System.IO.IOException("the connection closed");
+                }
                 error = Errors.TryGetValue($"{database} {named}", out ErrorCode code) ? code : null;
             }
             if (error is ErrorCode refused)
@@ -351,6 +358,22 @@ public sealed class AcrossTests
         await reading.CommitAsync();
         s.Clear();
         Assert.Equal(["shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"], s.Noted());
+
+        // A shard whose connection kept in the pool was closed by its server
+        // (it was let go there, as a move does): the transaction is begun
+        // there again on a new connection, and goes on.
+        Transaction before = await db.BeginOptimisticAsync();
+        await before.QueryAsync(Of(2));
+        await before.RollbackAsync();
+        s.Noted();
+        lock (s)
+        {
+            s.Closing.Add("shop--1 shard begin");
+        }
+        Transaction again = await db.BeginOptimisticAsync();
+        await again.QueryAsync(Of(2));
+        await again.CommitAsync();
+        Assert.Equal(["shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"], s.Noted());
 
         // A shard that says the map is old: the map is read again, and the
         // transaction conflicts, to be run again by the map as it is now.

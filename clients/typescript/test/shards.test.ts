@@ -209,7 +209,8 @@ type Answers = Map<string, string>;
  * sharded where `sharded` says so, the map is `MAP`, a shard named in
  * `refusing` answers a statement with `WrongShard`, and a request named
  * in `errors` as `<database> <request>` is answered with the error the
- * golden vector `response.error.<value>` holds.
+ * golden vector `response.error.<value>` holds, or, for `closed`, has its
+ * connection lost, that once.
  */
 function servers(log: string[], sharded: boolean, refusing: Set<string>, errors: Answers = new Map()): Connector {
   return () => {
@@ -236,6 +237,11 @@ function servers(log: string[], sharded: boolean, refusing: Set<string>, errors:
         if (asked === "savepoint" || asked === "rollback_to" || asked === "release") noted += ` ${r.text()}`;
         log.push(noted);
         const error = errors.get(`${database} ${asked}`);
+        // The connection lost, as when the server lets the database go: once.
+        if (error === "closed") {
+          errors.delete(`${database} ${asked}`);
+          throw new Error("the connection closed");
+        }
         if (error !== undefined) return answer(`response.error.${error}`);
         if (asked === "shard map") return written((w) => (w.u8(8), w.text(MAP)));
         if (asked === "shard begin") return written((w) => (w.u8(6), w.zigzag(BEGUN_AT)));
@@ -451,6 +457,19 @@ test("a transaction of a sharded database refuses what it cannot run on its shar
     await tx.commit();
     errors.clear();
     assert.deepEqual(log.splice(0), ["shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"]);
+
+    // A shard whose connection kept in the pool was closed by its server
+    // (it was let go there, as a move does): the transaction is begun
+    // there again on a new connection, and goes on.
+    tx = await db.beginOptimistic();
+    await tx.get("orders", [2, 1]);
+    await tx.rollback();
+    log.length = 0;
+    errors.set("shop--1 shard begin", "closed");
+    tx = await db.beginOptimistic();
+    await tx.get("orders", [2, 1]);
+    await tx.commit();
+    assert.deepEqual(log.splice(0), ["shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"]);
 
     // A shard that says the map is old: the map is read again, and the
     // transaction conflicts, to be run again by the map as it is now.

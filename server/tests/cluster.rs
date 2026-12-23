@@ -3294,6 +3294,40 @@ async fn a_transaction_that_spans_shards_commits_on_all_of_them_or_on_none() -> 
     Ok(())
 }
 
+// R-O22. A shard let go by its server between two transactions (as a
+// move lets it go) closes the connections a client keeps to it: the
+// client's next transaction on that shard begins again on a new
+// connection, which finds the shard where it is now, and commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_on_a_shard_let_go_since_the_last_begins_there_again() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let both = async |by: i64| {
+        shop.transaction(async |tx| {
+            tx.update(Update::table("accounts").key([here]).set("balance", col("balance") - by)).await?;
+            tx.update(Update::table("accounts").key([there]).set("balance", col("balance") + by)).await?;
+            Ok::<_, DbError>(())
+        })
+        .await
+    };
+    // The client keeps a connection to each shard after this one.
+    both(10).await?;
+    for shard in ["shop--0", "shop--1"] {
+        admin(&router).await.admin().detach(shard).await?;
+    }
+    both(5).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (85, 115));
+    Ok(())
+}
+
 // R-O21, R-O22. A client that knows nothing of shards has transactions on a sharded
 // database all the same: the server it is connected to begins them on
 // each shard its statements come to, and commits them on all or none.

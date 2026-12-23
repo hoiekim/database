@@ -902,20 +902,23 @@ final class Across {
             refused = true
             throw DbError(.severalShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards")
         }
-        let lease = try shards.pool(whole, shard).acquire()
+        let pool = shards.pool(whole, shard)
+        var lease = try pool.acquire()
         do {
-            let conn = try Across.connOf(lease)
-            if kind == .optimistic {
-                guard case .time(let micros) = try conn.call(.shard(.begin(at: time))) else {
-                    throw Across.unexpectedOfShard("the beginning of a transaction")
-                }
-                time = micros
-            } else {
-                guard case .ok = try conn.call(.begin(kind, lockWaitMs: lockWaitMs)) else {
-                    throw Across.unexpectedOfShard("the beginning of a transaction")
-                }
+            do {
+                try begin(lease)
+            } catch let failure as DbError where failure.code == .connection {
+                // The shard's server closed the connection: the shard was
+                // let go there, as a move does, and the connections kept to
+                // it are no good. Nothing of the transaction was on it; it
+                // is begun again on a new connection, which finds the shard
+                // where it is now.
+                lease.release()
+                pool.clear()
+                lease = try pool.acquire()
+                try begin(lease)
             }
-            lease.held = true
+            let conn = try Across.connOf(lease)
             for name in savepoints {
                 try Across.ok(conn.call(.savepoint(name)))
             }
@@ -927,6 +930,22 @@ final class Across {
             lease.release()
             throw error
         }
+    }
+
+    /// Begins the transaction on a shard's connection.
+    private func begin(_ lease: Lease) throws {
+        let conn = try Across.connOf(lease)
+        if kind == .optimistic {
+            guard case .time(let micros) = try conn.call(.shard(.begin(at: time))) else {
+                throw Across.unexpectedOfShard("the beginning of a transaction")
+            }
+            time = micros
+        } else {
+            guard case .ok = try conn.call(.begin(kind, lockWaitMs: lockWaitMs)) else {
+                throw Across.unexpectedOfShard("the beginning of a transaction")
+            }
+        }
+        lease.held = true
     }
 
     /// A savepoint made, gone back to or let go of: on every shard the

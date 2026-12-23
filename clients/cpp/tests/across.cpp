@@ -7,6 +7,8 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -56,6 +58,9 @@ struct Played {
     std::mutex mutex;
     Log log;
     std::map<std::string, ErrorCode> errors;
+    /// The requests whose connection is lost in place of an answer, as a
+    /// server that lets the database go closes it: once each.
+    std::set<std::string> closing;
 
     Log noted() {
         std::lock_guard<std::mutex> hold(mutex);
@@ -116,6 +121,7 @@ struct Played {
         {
             std::lock_guard<std::mutex> hold(mutex);
             log.push_back(noted);
+            if (closing.erase(database + " " + asked) > 0) throw std::runtime_error("the connection closed");
             const auto at = errors.find(database + " " + asked);
             if (at != errors.end()) error = at->second;
         }
@@ -304,6 +310,22 @@ TEST(a_transaction_refuses_what_it_cannot_run_on_its_shards_and_after_a_failed_s
     reading.commit();
     s.clear();
     CHECK(s.noted() == Log({"shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"}));
+
+    // A shard whose connection kept in the pool was closed by its server
+    // (it was let go there, as a move does): the transaction is begun there
+    // again on a new connection, and goes on.
+    Transaction before = db.begin_optimistic();
+    before.query(of(2));
+    before.rollback();
+    s.noted();
+    {
+        std::lock_guard<std::mutex> hold(s.mutex);
+        s.closing.insert("shop--1 shard begin");
+    }
+    Transaction again = db.begin_optimistic();
+    again.query(of(2));
+    again.commit();
+    CHECK(s.noted() == Log({"shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"}));
 
     // A shard that says the map is old: the map is read again, and the
     // transaction conflicts, to be run again by the map as it is now.

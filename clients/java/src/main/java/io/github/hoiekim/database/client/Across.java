@@ -90,22 +90,26 @@ final class Across {
                     "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
                             + "Run it with `transaction`, which runs beside other writers and may span shards");
         }
-        Lease lease = shards.pool(whole, shard).acquire();
+        Pool pool = shards.pool(whole, shard);
+        Lease lease = pool.acquire();
         try {
-            Conn conn = lease.conn();
-            if (kind == TxnKind.OPTIMISTIC) {
-                Response answer = conn.call(new Request(Codec.SHARD, Codec.SHARD_BEGIN, time));
-                if (answer.kind != Codec.R_TIME) {
-                    throw unexpected("the beginning of a transaction");
+            try {
+                begin(lease);
+            } catch (DbException e) {
+                if (e.code() != ErrorCode.CONNECTION) {
+                    throw e;
                 }
-                time = (Long) answer.value;
-            } else {
-                Response answer = conn.call(new Request(Codec.BEGIN, kind, lockWaitMs));
-                if (answer.kind != Codec.R_OK) {
-                    throw unexpected("the beginning of a transaction");
-                }
+                // The shard's server closed the connection: the shard was let
+                // go there, as a move does, and the connections kept to it
+                // are no good. Nothing of the transaction was on it; it is
+                // begun again on a new connection, which finds the shard
+                // where it is now.
+                lease.release();
+                pool.clear();
+                lease = pool.acquire();
+                begin(lease);
             }
-            lease.held = true;
+            Conn conn = lease.conn();
             for (String name : savepoints) {
                 Db.ok(conn.call(new Request(Codec.SAVEPOINT, name)));
             }
@@ -116,6 +120,24 @@ final class Across {
             lease.release();
             throw e;
         }
+    }
+
+    /** Begins the transaction on a shard's connection. */
+    private void begin(Lease lease) {
+        Conn conn = lease.conn();
+        if (kind == TxnKind.OPTIMISTIC) {
+            Response answer = conn.call(new Request(Codec.SHARD, Codec.SHARD_BEGIN, time));
+            if (answer.kind != Codec.R_TIME) {
+                throw unexpected("the beginning of a transaction");
+            }
+            time = (Long) answer.value;
+        } else {
+            Response answer = conn.call(new Request(Codec.BEGIN, kind, lockWaitMs));
+            if (answer.kind != Codec.R_OK) {
+                throw unexpected("the beginning of a transaction");
+            }
+        }
+        lease.held = true;
     }
 
     /** A savepoint made, gone back to or let go of: on every shard the transaction has begun on. */

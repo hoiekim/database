@@ -94,20 +94,26 @@ internal sealed class Across
                 "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
                 + "Run it with `TransactionAsync`, which runs beside other writers and may span shards");
         }
-        Lease lease = await _shards.PoolOf(_whole, shard).AcquireAsync(cancellationToken).ConfigureAwait(false);
+        Pool pool = _shards.PoolOf(_whole, shard);
+        Lease lease = await pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_kind == TxnKind.Optimistic)
+            try
             {
-                _time = await lease.Conn.CallAsync(new Request.Shard(new ShardRequest.Begin(_time)), cancellationToken).ConfigureAwait(false) is Response.Time time
-                    ? time.Micros
-                    : throw Unexpected("the beginning of a transaction");
+                await BeginAsync(lease, cancellationToken).ConfigureAwait(false);
             }
-            else if (await lease.Conn.CallAsync(new Request.Begin(_kind, _lockWaitMs), cancellationToken).ConfigureAwait(false) is not Response.Ok)
+            catch (DbException e) when (e.Code == ErrorCode.Connection)
             {
-                throw Unexpected("the beginning of a transaction");
+                // The shard's server closed the connection: the shard was let
+                // go there, as a move does, and the connections kept to it
+                // are no good. Nothing of the transaction was on it; it is
+                // begun again on a new connection, which finds the shard
+                // where it is now.
+                lease.Release();
+                pool.Clear();
+                lease = await pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
+                await BeginAsync(lease, cancellationToken).ConfigureAwait(false);
             }
-            lease.Held = true;
             foreach (string name in _savepoints)
             {
                 Db.Ok(await lease.Conn.CallAsync(new Request.Savepoint(name), cancellationToken).ConfigureAwait(false));
@@ -121,6 +127,22 @@ internal sealed class Across
         }
         _open.Add((shard, lease));
         return lease.Conn;
+    }
+
+    /// <summary>Begins the transaction on a shard's connection.</summary>
+    private async Task BeginAsync(Lease lease, CancellationToken cancellationToken)
+    {
+        if (_kind == TxnKind.Optimistic)
+        {
+            _time = await lease.Conn.CallAsync(new Request.Shard(new ShardRequest.Begin(_time)), cancellationToken).ConfigureAwait(false) is Response.Time time
+                ? time.Micros
+                : throw Unexpected("the beginning of a transaction");
+        }
+        else if (await lease.Conn.CallAsync(new Request.Begin(_kind, _lockWaitMs), cancellationToken).ConfigureAwait(false) is not Response.Ok)
+        {
+            throw Unexpected("the beginning of a transaction");
+        }
+        lease.Held = true;
     }
 
     /// <summary>A savepoint made, gone back to or let go of: on every shard the transaction has begun on.</summary>

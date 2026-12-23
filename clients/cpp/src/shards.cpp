@@ -723,21 +723,38 @@ Lease& Across::on(std::uint32_t shard) {
     }
     // Destroyed while still held, the connection is closed, and the shard
     // ends what it began.
-    auto lease = std::make_unique<Lease>(shards_->pool(*whole_, shard)->acquire());
-    if (kind_ == TxnKind::Optimistic) {
-        const codec::Response answer = lease->conn().call(rq::Shard{rq::Shard::Begin{time_}});
-        const auto* time = std::get_if<codec::response::Time>(&answer);
-        if (time == nullptr) throw unexpected_of_shard("the beginning of a transaction");
-        time_ = time->micros;
-    } else {
-        answered_ok(lease->conn().call(rq::Begin{kind_, lock_wait_ms_}));
+    const std::shared_ptr<Pool> pool = shards_->pool(*whole_, shard);
+    auto lease = std::make_unique<Lease>(pool->acquire());
+    try {
+        begin(*lease);
+    } catch (const DbError& e) {
+        if (e.code() != ErrorCode::Connection) throw;
+        // The shard's server closed the connection: the shard was let go
+        // there, as a move does, and the connections kept to it are no
+        // good. Nothing of the transaction was on it; it is begun again on
+        // a new connection, which finds the shard where it is now.
+        lease.reset();
+        pool->clear();
+        lease = std::make_unique<Lease>(pool->acquire());
+        begin(*lease);
     }
-    lease->held = true;
     for (const std::string& name : savepoints_) {
         answered_ok(lease->conn().call(rq::Savepoint{name}));
     }
     open_.emplace_back(shard, std::move(lease));
     return *open_.back().second;
+}
+
+void Across::begin(Lease& lease) {
+    if (kind_ == TxnKind::Optimistic) {
+        const codec::Response answer = lease.conn().call(rq::Shard{rq::Shard::Begin{time_}});
+        const auto* time = std::get_if<codec::response::Time>(&answer);
+        if (time == nullptr) throw unexpected_of_shard("the beginning of a transaction");
+        time_ = time->micros;
+    } else {
+        answered_ok(lease.conn().call(rq::Begin{kind_, lock_wait_ms_}));
+    }
+    lease.held = true;
 }
 
 codec::Response Across::savepoint(const codec::Request& request, const std::string& name) {

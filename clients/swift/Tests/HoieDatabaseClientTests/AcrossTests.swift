@@ -33,6 +33,9 @@ private final class Played {
     private let lock = NSLock()
     private var log: [String] = []
     private var errors: [String: ErrorCode] = [:]
+    /// The requests whose connection is lost in place of an answer, as a
+    /// server that lets the database go closes it: once each.
+    private var closing: Set<String> = []
 
     func noted() -> [String] {
         lock.lock()
@@ -52,6 +55,12 @@ private final class Played {
         lock.lock()
         defer { lock.unlock() }
         errors = [:]
+    }
+
+    func close(_ request: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        closing.insert(request)
     }
 
     func client(optimisticRuns: Int = 2) throws -> Client {
@@ -112,7 +121,11 @@ private final class Played {
         lock.lock()
         log.append(noted)
         let error = errors["\(database) \(asked)"]
+        let closed = closing.remove("\(database) \(asked)") != nil
         lock.unlock()
+        if closed {
+            throw lost("the connection closed")
+        }
         if let code = error {
             w.u8(rError)
             w.u8(code.rawValue)
@@ -302,6 +315,19 @@ final class AcrossTests: XCTestCase {
         try reading.commit()
         s.clear()
         XCTAssertEqual(s.noted(), ["shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"])
+
+        // A shard whose connection kept in the pool was closed by its server
+        // (it was let go there, as a move does): the transaction is begun
+        // there again on a new connection, and goes on.
+        let before = try db.beginOptimistic()
+        _ = try before.query(of(2))
+        try before.rollback()
+        _ = s.noted()
+        s.close("shop--1 shard begin")
+        let again = try db.beginOptimistic()
+        _ = try again.query(of(2))
+        try again.commit()
+        XCTAssertEqual(s.noted(), ["shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"])
 
         // A shard that says the map is old: the map is read again, and the
         // transaction conflicts, to be run again by the map as it is now.

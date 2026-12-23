@@ -60,6 +60,8 @@ class AcrossTest {
     static final class Played {
         final List<String> log = new ArrayList<>();
         final Map<String, ErrorCode> errors = new HashMap<>();
+        /** The requests whose connection is lost in place of an answer, as a server that lets the database go closes it: once each. */
+        final java.util.Set<String> closing = new java.util.HashSet<>();
 
         synchronized List<String> noted() {
             List<String> noted = new ArrayList<>(log);
@@ -91,6 +93,9 @@ class AcrossTest {
                 default -> {}
             }
             log.add(noted.toString());
+            if (closing.remove(request.database() + " " + asked)) {
+                return null;
+            }
             ErrorCode code = errors.get(request.database() + " " + asked);
             Codec.Writer w = new Codec.Writer();
             if (code != null) {
@@ -278,6 +283,21 @@ class AcrossTest {
             s.clear();
             assertEquals(List.of("shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update",
                     "shop--2 query", "shop--2 commit"), s.noted());
+
+            // A shard whose connection kept in the pool was closed by its
+            // server (it was let go there, as a move does): the transaction is
+            // begun there again on a new connection, and goes on.
+            Transaction before = db.beginOptimistic();
+            before.query(key(IN_ONE));
+            before.rollback();
+            s.noted();
+            synchronized (s) {
+                s.closing.add("shop--1 shard begin");
+            }
+            Transaction again = db.beginOptimistic();
+            again.query(key(IN_ONE));
+            again.commit();
+            assertEquals(List.of("shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"), s.noted());
 
             // A shard that says the map is old: the map is read again, and the
             // transaction conflicts, to be run again by the map as it is now.

@@ -780,22 +780,26 @@ class Across:
                 "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
                 "Run it with `transaction`, which runs beside other writers and may span shards",
             )
-        lease = self._shards.pool(shard).acquire()
+        pool = self._shards.pool(shard)
+        lease = pool.acquire()
         try:
-            conn = lease.conn
-            assert conn is not None
-            if self._kind == ast.TxnKind.OPTIMISTIC:
-                answer = conn.call(codec.request(codec.SHARD, codec.SHARD_BEGIN, self._time))
-                if answer.kind != codec.R_TIME:
-                    raise _unexpected("the beginning of a transaction")
-                self._time = answer.value
-            else:
-                answer = conn.call(codec.request(codec.BEGIN, self._kind, self._lock_wait_ms))
-                if answer.kind != codec.R_OK:
-                    raise _unexpected("the beginning of a transaction")
-            lease.held = True
+            try:
+                self._begin(lease)
+            except DbError as e:
+                if e.code != ErrorCode.CONNECTION:
+                    raise
+                # The shard's server closed the connection: the shard was
+                # let go there, as a move does, and the connections kept to
+                # it are no good. Nothing of the transaction was on it; it
+                # is begun again on a new connection, which finds the shard
+                # where it is now.
+                lease.release()
+                pool.clear()
+                lease = pool.acquire()
+                self._begin(lease)
+            assert lease.conn is not None
             for name in self._savepoints:
-                conn.call(codec.request(codec.SAVEPOINT, name))
+                lease.conn.call(codec.request(codec.SAVEPOINT, name))
         except BaseException:
             # Still held, the connection is closed, and the shard ends
             # what it began.
@@ -803,6 +807,21 @@ class Across:
             raise
         self._open.append((shard, lease))
         return lease
+
+    def _begin(self, lease: Lease) -> None:
+        """Begins the transaction on a shard's connection."""
+        conn = lease.conn
+        assert conn is not None
+        if self._kind == ast.TxnKind.OPTIMISTIC:
+            answer = conn.call(codec.request(codec.SHARD, codec.SHARD_BEGIN, self._time))
+            if answer.kind != codec.R_TIME:
+                raise _unexpected("the beginning of a transaction")
+            self._time = answer.value
+        else:
+            answer = conn.call(codec.request(codec.BEGIN, self._kind, self._lock_wait_ms))
+            if answer.kind != codec.R_OK:
+                raise _unexpected("the beginning of a transaction")
+        lease.held = True
 
     def _savepoint(self, request: ast.Request) -> ast.Response:
         """A savepoint made, gone back to or let go of: on every shard the
