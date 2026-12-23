@@ -20,12 +20,16 @@
 //! cluster), and `tidb`, TiDB spoken to by MySQL's protocol (`mysql.rs`):
 //! the servers `BENCH_TIDB` names, on machines of their own, or one
 //! `tidb-server` on this machine (`start_tidb`). `--order` runs the
-//! model of transfers across shards.
+//! model of transfers across shards. `--big` runs G1's measurements on
+//! a cluster of machines of its own (`big.rs`), and `sharded` is that
+//! cluster where `BENCH_ROUTER` names its router (`sharded_elsewhere`).
 //!
 //! What starts and measures a target is the library's, `bench`'s own
 //! (`src/lib.rs`): it is a program of its own so that `bench`, which the
 //! benchmark guard runs, holds none of this.
 
+#[cfg(feature = "cluster")]
+mod big;
 mod mysql;
 mod order;
 mod standard;
@@ -72,6 +76,32 @@ impl Target {
 /// router.
 #[cfg(feature = "cluster")]
 const SHARDED: &str = "database, sharded";
+
+/// What the `sharded` target is called where its cluster runs on
+/// machines of its own (`BENCH_ROUTER`).
+#[cfg(feature = "cluster")]
+const SHARDED_ELSEWHERE: &str = "database, sharded, on servers of its own";
+
+/// The `sharded` target where `BENCH_ROUTER` names the router of a
+/// cluster that runs on machines of their own, started by
+/// `bench/cluster/run.sh`: the database `bench` made there, of `shards`
+/// shards, if it is not there yet, and a client of it through the
+/// router. Nothing is measured of the servers from here, which are not
+/// this machine's.
+#[cfg(feature = "cluster")]
+async fn sharded_elsewhere(shards: u32) -> (Server, Client) {
+    let router = std::env::var("BENCH_ROUTER").expect("BENCH_ROUTER");
+    let (host, port) = router.rsplit_once(':').expect("BENCH_ROUTER is host:port");
+    let port: u16 = port.parse().expect("BENCH_ROUTER is host:port");
+    let password = std::env::var("BENCH_ADMIN_PASSWORD").unwrap_or_else(|_| "bench-admin".to_string());
+    let admin = Client::connect(Config::new(host, port, "", &password)).await.unwrap_or_else(|e| panic!("the router at {router}: {e}"));
+    admin.admin().create_sharded_database_if_not_exists("bench", "bench", shards).await.expect("the database bench");
+    let mut config = Config::new(host, port, "bench", "bench");
+    config.pool_size = CONNECTIONS;
+    let dir = bench_dir("sharded-elsewhere");
+    let _ = std::fs::create_dir_all(&dir);
+    (Server { child: None, dir, as_postgres: false, cage: None, name: SHARDED_ELSEWHERE }, Client::connect(config).await.expect("the database bench"))
+}
 
 /// How many servers the `sharded` target runs: `BENCH_SERVERS`, 3 unless
 /// set.
@@ -332,6 +362,7 @@ const TARGETS: [&str; 7] = ["ours", "cluster", "sharded", "postgres", "cockroach
 /// which servers.
 #[derive(Debug, PartialEq)]
 struct Asked {
+    big: bool,
     tpcc: bool,
     ycsb: bool,
     order: bool,
@@ -341,11 +372,12 @@ struct Asked {
 }
 
 fn parse(args: &[String]) -> Result<Asked, String> {
-    let mut asked = Asked { tpcc: false, ycsb: false, order: false, only: None, binary: PathBuf::from("target/release/database"), cluster_binary: None };
+    let mut asked = Asked { big: false, tpcc: false, ycsb: false, order: false, only: None, binary: PathBuf::from("target/release/database"), cluster_binary: None };
     let mut i = 0;
     while i < args.len() {
         let value = || args.get(i + 1).filter(|v| !v.is_empty()).cloned().ok_or_else(|| format!("{} expects a value", args[i]));
         match args[i].as_str() {
+            "--big" => asked.big = true,
             "--tpcc" => asked.tpcc = true,
             "--ycsb" => asked.ycsb = true,
             "--order" => asked.order = true,
@@ -369,9 +401,9 @@ fn parse(args: &[String]) -> Result<Asked, String> {
         }
         i += 1;
     }
-    match (asked.tpcc, asked.ycsb, asked.order) {
-        (true, false, false) | (false, true, false) | (false, false, true) => Ok(asked),
-        _ => Err("one of --tpcc, --ycsb and --order".to_string()),
+    match (asked.tpcc, asked.ycsb, asked.order, asked.big) {
+        (true, false, false, false) | (false, true, false, false) | (false, false, true, false) | (false, false, false, true) => Ok(asked),
+        _ => Err("one of --tpcc, --ycsb, --order and --big".to_string()),
     }
 }
 
@@ -393,6 +425,15 @@ fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("the runtime");
     if asked.order {
         return runtime.block_on(async { tokio::task::spawn_blocking(order::order_bench).await.unwrap() });
+    }
+    if asked.big {
+        #[cfg(feature = "cluster")]
+        return runtime.block_on(big::big());
+        #[cfg(not(feature = "cluster"))]
+        {
+            eprintln!("--big: this benchmark was built without its `cluster` feature");
+            std::process::exit(2);
+        }
     }
     // With no --only: this server and Postgres.
     let only = asked.only.clone();
@@ -416,6 +457,8 @@ mod tests {
         assert_eq!(parsed.only, Some(vec!["cluster".to_string(), "postgres".to_string()]));
         assert!(parse(&s(&["--ycsb"])).unwrap().ycsb);
         assert!(parse(&s(&["--order"])).unwrap().order);
+        assert!(parse(&s(&["--big"])).unwrap().big);
+        assert!(parse(&s(&["--big", "--ycsb"])).is_err());
         assert!(parse(&s(&["--tpcc", "--ycsb"])).is_err());
         assert!(parse(&s(&[])).is_err());
         assert!(parse(&s(&["--tpcc", "--only", "embedded"])).is_err());

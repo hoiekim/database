@@ -63,6 +63,11 @@ async fn start(name: &str, binary: &std::path::Path, cluster_binary: &std::path:
             Some(Started { name: CLUSTER, server, more: Vec::new(), target: Target::Ours(client), router: Some(router) })
         }
         #[cfg(feature = "cluster")]
+        "sharded" if std::env::var_os("BENCH_ROUTER").is_some() => {
+            let (server, client) = sharded_elsewhere(sharded_shards()).await;
+            Some(Started { name: SHARDED_ELSEWHERE, server, more: Vec::new(), target: Target::Ours(client), router: None })
+        }
+        #[cfg(feature = "cluster")]
         "sharded" if !has_cluster(cluster_binary) => {
             eprintln!("sharded: skipped: {} was built without the cluster feature", cluster_binary.display());
             None
@@ -228,11 +233,21 @@ pub async fn standard(tpcc: bool, wanted: impl Fn(&str) -> bool, binary: PathBuf
             tpccs.push(Tpcc { name, load, mix, cpu, failed, retried, footprint: footprint(&started, idle, peak, size).await });
         } else {
             let records = ycsb::records();
-            eprintln!("{}: loading {records} records", started.name);
-            let load = with_cpu(|| started.cpu(), ycsb::load(&target, records)).await;
-            written(&target).await;
+            let load = if ycsb::loaded() {
+                eprintln!("{}: {records} records loaded already", started.name);
+                Timing::of(0, 1.0, Vec::new())
+            } else {
+                eprintln!("{}: loading {records} records", started.name);
+                let load = with_cpu(|| started.cpu(), ycsb::load(&target, records)).await;
+                written(&target).await;
+                load
+            };
             let mut workloads = Vec::new();
             for (index, (workload, _)) in ycsb::WORKLOADS.iter().enumerate() {
+                if !ycsb::wanted(index) {
+                    workloads.push(Timing::of(0, 1.0, Vec::new()));
+                    continue;
+                }
                 quiet().await;
                 eprintln!("{}: {workload}", started.name);
                 workloads.push(with_cpu(|| started.cpu(), ycsb::run(&target, index, records, connections)).await);
@@ -329,8 +344,10 @@ fn print_ycsb(runs: &[Ycsb], connections: usize) {
             format!("{} ({} / {})", rate(t.ops as f64 / t.seconds), micros(t.p50), micros(t.p99))
         })));
     };
-    rate_row("Load: statements of 100 records".to_string(), &|r| &r.load);
-    for (index, (workload, _)) in ycsb::WORKLOADS.iter().enumerate() {
+    if !ycsb::loaded() {
+        rate_row("Load: statements of 100 records".to_string(), &|r| &r.load);
+    }
+    for (index, (workload, _)) in ycsb::WORKLOADS.iter().enumerate().filter(|(index, _)| ycsb::wanted(*index)) {
         rate_row(workload.to_string(), &|r| &r.workloads[index]);
     }
     row(std::iter::once("CPU a request, A to F".to_string()).chain(runs.iter().map(|r| {

@@ -40,6 +40,31 @@ pub fn operations() -> u64 {
     std::env::var("BENCH_YCSB_OPERATIONS").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(100_000)
 }
 
+/// Whether the records are there already, loaded by another client
+/// machine or an earlier run: `BENCH_YCSB_LOADED=1`. The run on several
+/// machines loads them once, from one.
+pub fn loaded() -> bool {
+    std::env::var("BENCH_YCSB_LOADED").is_ok_and(|v| v == "1")
+}
+
+/// Which workloads run: `BENCH_YCSB_WORKLOADS`, their letters separated
+/// by commas (`A,F`), all four unless set.
+pub fn wanted(index: usize) -> bool {
+    match std::env::var("BENCH_YCSB_WORKLOADS") {
+        Ok(list) => list.split(',').any(|letter| WORKLOADS[index].0.starts_with(&format!("{}:", letter.trim()))),
+        Err(_) => true,
+    }
+}
+
+/// Where this client's requests begin in the workload's sequence:
+/// `BENCH_CLIENT`, the number of this client machine among several, 0
+/// unless set. Each then asks for records of its own drawing, from the
+/// same distribution, where machines that drew alike would ask the
+/// same records at the same moments.
+fn client() -> u64 {
+    std::env::var("BENCH_CLIENT").ok().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
 const FIELDS: usize = 10;
 const FIELD_BYTES: usize = 100;
 
@@ -187,7 +212,7 @@ pub async fn run(target: &Target, index: usize, records: u64, connections: usize
     measure(connections, operations(), move |worker, n| {
         let (target, zipf) = (target.clone(), zipf.clone());
         async move {
-            let r = mix(n.wrapping_add(0x5C5B_0000 * (index as u64 + 1)));
+            let r = mix(n.wrapping_add(0x5C5B_0000 * (index as u64 + 1)).wrapping_add(client() << 40));
             let record = key(zipf.record(r));
             let read = r % 100 < reads;
             let field = (r >> 8) as usize % FIELDS;
