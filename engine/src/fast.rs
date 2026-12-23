@@ -735,6 +735,54 @@ fn number(raw: &[u8], at: usize) -> Option<(u64, usize)> {
     Some((v, end))
 }
 
+/// Where `n` columns, each `tag` and a whole number, that begin at `at`
+/// end: found from 32 bytes at once. `None` where they do not lie in
+/// those bytes, or one holds something else: then column by column.
+#[inline(always)]
+fn past_numbers(raw: &[u8], at: usize, tag: u8, n: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let bytes = raw.get(at..at + 32)?;
+        // SAFETY: the 32 bytes are there, read unaligned; SSE2 is in
+        // every x86-64 processor.
+        let (stops, tags) = unsafe {
+            let lo = _mm_loadu_si128(bytes.as_ptr().cast());
+            let hi = _mm_loadu_si128(bytes.as_ptr().add(16).cast());
+            let high = (_mm_movemask_epi8(lo) as u32 & 0xffff) | (_mm_movemask_epi8(hi) as u32) << 16;
+            let want = _mm_set1_epi8(tag as i8);
+            let same = (_mm_movemask_epi8(_mm_cmpeq_epi8(lo, want)) as u32 & 0xffff) | (_mm_movemask_epi8(_mm_cmpeq_epi8(hi, want)) as u32) << 16;
+            (!high, same)
+        };
+        // A tag is a byte without its high bit, and so is a number's
+        // last: the first, third, fifth of those are the tags.
+        let mut odd = stops;
+        odd ^= odd << 1;
+        odd ^= odd << 2;
+        odd ^= odd << 4;
+        odd ^= odd << 8;
+        odd ^= odd << 16;
+        let mut last = stops;
+        for _ in 1..2 * n {
+            last &= last.wrapping_sub(1);
+        }
+        if last == 0 {
+            return None;
+        }
+        let end = last.trailing_zeros();
+        let before = (1u32 << end) - 1;
+        if stops & odd & before & !tags != 0 {
+            return None;
+        }
+        Some(at + end as usize + 1)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (raw, at, tag, n);
+        None
+    }
+}
+
 /// Where the column of a stored row that starts at `at` ends, as
 /// `row::skip` finds it: here for the columns nearly every row is made
 /// of, without a call.
@@ -783,7 +831,25 @@ impl Batch {
     /// column the query reads, something this scan does not read: a
     /// value kept outside its row, a column the row was written before,
     /// a tag its column's type does not write.
-    fn read(&mut self, page: &[u8], rows: &[(u32, u32)], plan: &Plan) -> bool {
+    fn read(&mut self, page: &[u8], rows: &[(u32, u32)], plan: &Plan, ahead: Option<&[u8]>) -> bool {
+        // The next leaf's memory is asked for a part before each step,
+        // and not all at once: a processor follows only so many such
+        // asks at a time, and stops at the next until one is done.
+        let per_step = ahead.map_or(0, |ahead| ahead.len().div_ceil(64).div_ceil(plan.ops.len() + 1));
+        let mut asked = 0;
+        let mut ask = |lines: usize| {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(ahead) = ahead {
+                for line in ahead.chunks(64).skip(asked).take(lines) {
+                    // SAFETY: a prefetch reads and writes nothing the
+                    // program can see, whatever address it is given, and
+                    // every x86-64 processor has the instruction. Into
+                    // the second level: the first is the batch's.
+                    unsafe { std::arch::x86_64::_mm_prefetch(line.as_ptr().cast(), std::arch::x86_64::_MM_HINT_T1) };
+                }
+            }
+            asked += lines;
+        };
         use codec::*;
         let Batch { n, ints, regs, nulls, any, words, lens, long, at, from, to, .. } = self;
         let (base, m) = (*n, rows.len());
@@ -820,9 +886,27 @@ impl Batch {
             let Some((_, next)) = number(page, *start as usize) else { return false };
             *place = next as u32;
         }
+        ask(per_step);
         for op in &plan.ops {
+            ask(per_step);
             match *op {
                 Op::Skip(columns) => each!(|at| (0..columns).try_fold(at, |at, _| step_over(page, at))),
+                Op::Past(tag @ (TAG_INT | TAG_TIMESTAMP | TAG_DATE), columns) if columns > 1 => each!(|at| (|| {
+                    let mut at = at;
+                    let mut left = columns;
+                    while left > 0 {
+                        let k = left.min(4);
+                        at = match past_numbers(page, at, tag, k) {
+                            Some(end) => end,
+                            None => (0..k).try_fold(at, |at, _| match page.get(at) {
+                                Some(holds) if *holds == tag => past_number(page, at + 1),
+                                _ => step_over(page, at),
+                            })?,
+                        };
+                        left -= k;
+                    }
+                    Some(at)
+                })()),
                 Op::Past(tag @ (TAG_INT | TAG_TIMESTAMP | TAG_DATE), columns) => each!(|at| (0..columns).try_fold(at, |at, _| match page.get(at) {
                     Some(holds) if *holds == tag => past_number(page, at + 1),
                     _ => step_over(page, at),
@@ -1448,7 +1532,9 @@ fn read_run<P: Pages + ?Sized>(pages: &P, root: PageId, plan: &Plan, run: &Run, 
         let mut left = &leaf[..];
         while !left.is_empty() {
             let (now, later) = left.split_at(left.len().min(BATCH - batch.n));
-            if !batch.read(&page, now, plan) {
+            // The next leaf is asked for as the first rows of this are read.
+            let ahead = if now.as_ptr() == leaf.as_ptr() { cursor.ahead() } else { None };
+            if !batch.read(&page, now, plan, ahead) {
                 return Ok(false);
             }
             *rows += now.len() as u64;
@@ -1725,6 +1811,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn numbers_stepped_over_together_end_where_they_do_one_by_one() {
+        // Runs of integers, dates and timestamps of every length, with
+        // now and then a null or a value of another kind among them, and
+        // as few bytes after them as none.
+        let mut rng = Rng::new(5);
+        for _ in 0..20_000 {
+            let (tag, kind) = [(codec::TAG_INT, 0), (codec::TAG_DATE, 1), (codec::TAG_TIMESTAMP, 2)][rng.below(3) as usize];
+            let n = 1 + rng.below(4) as usize;
+            let values: Vec<Value> = (0..n + 1)
+                .map(|_| match rng.below(12) {
+                    0 => Value::Null,
+                    1 => Value::Float(1.0),
+                    2 => Value::Text("x".into()),
+                    _ => {
+                        let v = (rng.next() >> rng.below(64)) as i64 * if rng.chance(2) { -1 } else { 1 };
+                        [Value::Int(v), Value::Date(v as i32), Value::Timestamp(v)][kind].clone()
+                    }
+                })
+                .collect();
+            let row = Row::from_values(&values);
+            let mut raw = row.raw().to_vec();
+            raw.truncate(raw.len() - rng.below(3) as usize);
+            let (_, at) = number(&raw, 0).unwrap();
+            let one_by_one = (0..n).try_fold(at, |at, _| match raw.get(at) {
+                Some(holds) if *holds == tag => past_number(&raw, at + 1),
+                _ => None,
+            });
+            if let Some(end) = past_numbers(&raw, at, tag, n) {
+                assert_eq!(Some(end), one_by_one, "{values:?}");
+            }
+            // And they are found so wherever they lie in 32 bytes the
+            // row has.
+            #[cfg(target_arch = "x86_64")]
+            if one_by_one.is_some_and(|end| end - at <= 32 && at + 32 <= raw.len()) {
+                assert_eq!(past_numbers(&raw, at, tag, n), one_by_one, "{values:?}");
+            }
+        }
+    }
+
     fn any_value(rng: &mut Rng) -> Value {
         match rng.below(12) {
             0 => Value::Null,
@@ -1782,7 +1908,7 @@ mod tests {
             spans.push((start, page.len() as u32));
         }
         let mut batch = Batch::new(plan);
-        batch.read(&page, &spans, plan).then_some(batch)
+        batch.read(&page, &spans, plan, None).then_some(batch)
     }
 
     #[test]

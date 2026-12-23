@@ -1001,6 +1001,15 @@ impl Scan {
         let Some((page, at)) = self.path.last_mut() else { return Ok(None) };
         let node = Node { page };
         let mut ended = false;
+        // The keys of a leaf ascend: where its last is before the end,
+        // so is every other, and none is compared with it.
+        let end = end.filter(|end| {
+            let Some(last) = node.len().checked_sub(1) else { return false };
+            let cell = &page[node.offset(last).min(page.len())..];
+            let (klen, pos) = short_count(cell, 0);
+            let (_, pos) = short_count(cell, pos);
+            cell.get(pos..pos + klen).is_none_or(|last| last >= *end)
+        });
         // Where each entry lies is two bytes of the page's head.
         for offset in page[HEADER..HEADER + 2 * node.len()].chunks_exact(2).skip(*at) {
             let offset = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
@@ -1027,10 +1036,10 @@ impl Scan {
     }
 
     /// Moves from a leaf that has been read to its end to the first
-    /// entry of the next, and asks for the leaf after that one: a leaf
-    /// is some hundred lines of memory that nothing else has touched
-    /// lately, and what is asked for now has arrived by the time the
-    /// leaf between is read.
+    /// entry of the next, and finds the leaf after that one (`ahead`):
+    /// a leaf is some hundred lines of memory that nothing else has
+    /// touched lately, which its reader asks for while it reads the
+    /// leaf between.
     #[cfg(feature = "cluster")]
     fn next_leaf<P: Pages + ?Sized>(&mut self, pages: &P) -> Result<()> {
         let ahead = self.ahead.take();
@@ -1048,14 +1057,6 @@ impl Scan {
                     if at + 1 < branch.len() {
                         let id = branch.child(at + 1);
                         if let Ok(page) = pages.page_once(id) {
-                            #[cfg(target_arch = "x86_64")]
-                            for line in page.chunks(64) {
-                                // SAFETY: a prefetch reads and writes
-                                // nothing the program can see, whatever
-                                // address it is given, and every x86-64
-                                // processor has the instruction.
-                                unsafe { std::arch::x86_64::_mm_prefetch(line.as_ptr().cast(), std::arch::x86_64::_MM_HINT_T0) };
-                            }
                             self.ahead = Some((id, page));
                         }
                     }
@@ -1216,6 +1217,14 @@ impl<'p, P: Pages + ?Sized> Cursor<'p, P> {
 
     pub fn next(&mut self) -> Result<()> {
         self.scan.next(self.pages)
+    }
+
+    /// The leaf after the one `rest_of_leaf` gave last, if it was
+    /// asked for already: its reader asks for its memory ahead, a part
+    /// at a time while it reads that one (`fast.rs`).
+    #[cfg(feature = "cluster")]
+    pub fn ahead(&self) -> Option<&[u8]> {
+        self.scan.ahead.as_ref().map(|(_, page)| &page[..])
     }
 
     /// See `Scan::rest_of_leaf`.
