@@ -2249,9 +2249,9 @@ committed what its part answered, until it is told that every entry up
 to a position is settled everywhere. They are kept in the catalog
 (`aside::Shard`), the answers last, so a build that kept no answers
 reads the rest and ignores them, and a catalog it stored is read with
-none: its shards then say of an entry that committed only `Committed`,
-and a write whose statements answer rows is told `Connection` where
-another server settled it first.
+none: of an entry that committed before, its shards then say only
+`Committed`, and a write of statements that another server settled
+first is told `Connection`: committed, with its answers lost.
 
 **What a shard's tables may not be** is checked by the shard, at the
 entry that makes or changes them (`Tx::check_shard_tables`): volatile,

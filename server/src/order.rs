@@ -228,10 +228,10 @@ pub(crate) enum Word {
     No { step: u32, error: DbError },
     /// Its vote is yes, and its statements answered this.
     Yes(Vec<Vec<Response>>),
-    /// The entry has its outcome here already. A shard that keeps what
-    /// its part answered says `Yes` with it instead, for an entry that
-    /// committed: one whose outcome a build from before that recorded
-    /// says only this.
+    /// The entry has its outcome here already. Of one that committed,
+    /// a shard says `Yes` instead, with what its part answered, which
+    /// it keeps with the outcome; this only where it keeps none, as of
+    /// an outcome in a catalog stored without them.
     Committed,
     Aborted,
     /// The entry had its outcome here, and on every shard it touched:
@@ -752,8 +752,8 @@ fn answered(words: Vec<Word>, parts: &[(u32, Part)]) -> DbResult<Vec<Vec<Vec<Res
     for (word, (_, part)) in words.into_iter().zip(parts) {
         match (word, part) {
             (Word::Yes(answer), _) => answers.push(answer),
-            // A shard whose outcome was recorded by a build that kept
-            // nothing of what the part answered. A part whose statements
+            // A shard that kept nothing of what the part answered with
+            // the outcome (`Word::Committed`). A part whose statements
             // answer nothing but that they were done has lost nothing by
             // it: a change of tables or roles, and a transaction whose
             // client was answered each statement as it ran.

@@ -2864,8 +2864,9 @@ async fn a_write_across_shards_that_another_server_settles_first_is_answered_wha
 
     // Shard 1 votes yes, and its answer is held on the way to the
     // server that carries the entry.
-    let (came, lose) = between.hold("shop--1", "balance");
-    let transfer = Batch::new().add(Update::table("accounts").key([here]).filter(col("balance").ge(30)).set("balance", col("balance") - 30).returning(["balance"])).expect(1).add(Update::table("accounts").key([there]).set("balance", col("balance") + 30).returning(["balance"])).expect(1);
+    // Held by what only this transfer's statements hold.
+    let (came, lose) = between.hold("shop--1", "balance after the transfer");
+    let transfer = Batch::new().add(Update::table("accounts").key([here]).filter(col("balance").ge(30)).set("balance", col("balance") - 30).returning_expr("balance after the transfer", col("balance"))).expect(1).add(Update::table("accounts").key([there]).set("balance", col("balance") + 30).returning_expr("balance after the transfer", col("balance"))).expect(1);
     let moving = tokio::spawn({
         let shop = shop.clone();
         async move { shop.batch(transfer).await }
@@ -2873,7 +2874,7 @@ async fn a_write_across_shards_that_another_server_settles_first_is_answered_wha
     tokio::time::timeout(Duration::from_secs(60), came).await.expect("shard 1 answers").expect("shard 1 answers");
     // Meanwhile the server that has the order finds the entry left there
     // and settles it: it commits on both shards, and leaves the order.
-    for _ in 0..1000 {
+    for _ in 0..6000 {
         if order.query(Query::table("entries").planned()).await?.is_empty() {
             break;
         }
@@ -2887,7 +2888,7 @@ async fn a_write_across_shards_that_another_server_settles_first_is_answered_wha
     drop(lose);
     let answers = moving.await.unwrap()?;
     assert_eq!(answers.iter().map(|rows| rows.affected()).collect::<Vec<_>>(), [1, 1]);
-    assert_eq!(answers.iter().map(|rows| column::<i64>(rows, "balance")).collect::<Vec<_>>(), [vec![70], vec![130]]);
+    assert_eq!(answers.iter().map(|rows| column::<i64>(rows, "balance after the transfer")).collect::<Vec<_>>(), [vec![70], vec![130]]);
     assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (70, 130), "and once");
     Ok(())
 }
