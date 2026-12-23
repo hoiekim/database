@@ -2207,8 +2207,10 @@ and no shard asks another anything. A shard runs the entries that
 touch it in the order of their positions: each part names the entry
 before it for that shard, and a shard that has not run that one says
 so and is brought it first. Whoever brings it may settle it before its
-author has every answer; its author then hears from the shards only
-that it did not commit, without the refusal that made it so. Nothing of
+author has every answer. If it committed, each shard gives its author
+the answers it gave then, which it keeps beside the outcome for as long
+as it keeps that (`aside::Shard::answered`). If it did not, its author
+hears from the shards only that, without the refusal that made it so. Nothing of
 it took effect, and its author runs it again as a new entry, eight
 times at the most, as its client would, so that the client hears the
 refusal or the commit and not a conflict it did not cause. A

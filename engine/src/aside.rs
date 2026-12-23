@@ -158,6 +158,11 @@ pub struct Shard {
     /// that entry's writes, which are not of its moment
     /// (`docs/SCALING.md`, section 6, "One moment").
     pub committed: u64,
+    /// What the shard answered to each entry in `decided` that
+    /// committed (`Vote::word`), kept as long as its outcome is: so that
+    /// whoever carries the entry and asks after another has settled it
+    /// is given the answers, and not only that it committed.
+    pub answered: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Shard {
@@ -188,6 +193,7 @@ impl Shard {
         self.ran = position;
         self.votes.insert(position, Arc::new(vote));
         self.decided.retain(|decided, _| *decided > settled);
+        self.answered.retain(|decided, _| *decided > settled);
     }
 
     /// Records the outcome of the entry at `position`, and returns the
@@ -197,6 +203,7 @@ impl Shard {
         self.decided.insert(position, commit);
         if commit {
             self.committed = self.committed.max(position);
+            self.answered.insert(position, vote.word.clone());
         }
         Some(vote)
     }
@@ -249,9 +256,14 @@ impl Shard {
             w.varint(*position);
             w.bool(*committed);
         }
-        // Last, so that a shard stored before it was kept reads as one
-        // that has committed no entry since.
+        // Last, so that a shard stored before they were kept reads as
+        // one that has committed no entry since, and kept no answers.
         w.varint(self.committed);
+        w.varint(self.answered.len() as u64);
+        for (position, word) in &self.answered {
+            w.varint(*position);
+            w.bytes(word);
+        }
     }
 
     pub fn get(r: &mut Reader) -> DbResult<Shard> {
@@ -271,6 +283,10 @@ impl Shard {
         }
         if !r.is_empty() {
             shard.committed = r.varint()?;
+            for _ in 0..r.count()? {
+                let position = r.varint()?;
+                shard.answered.insert(position, r.bytes()?.to_vec());
+            }
         }
         Ok(shard)
     }
@@ -349,7 +365,7 @@ mod tests {
 
     #[test]
     fn what_the_catalog_keeps_of_the_order_is_read_back_as_it_was_written() {
-        let mut order = Shard { number: 3, bits: 2, map: 9, keys: BTreeMap::from([(1, 2), (4, 0)]), ran: 12, votes: BTreeMap::new(), decided: BTreeMap::from([(8, true), (10, false)]), committed: 8 };
+        let mut order = Shard { number: 3, bits: 2, map: 9, keys: BTreeMap::from([(1, 2), (4, 0)]), ran: 12, votes: BTreeMap::new(), decided: BTreeMap::from([(8, true), (10, false)]), committed: 8, answered: BTreeMap::from([(8, vec![1, 4])]) };
         order.votes.insert(11, Arc::new(Vote { word: vec![1, 2], writes: vec![3], all: false, read: vec![Span::key(1, 0, b"b"), Span::table(2)], wrote: vec![Span::prefix(1, 2, b"k")] }));
         order.votes.insert(12, Arc::new(Vote { all: true, ..Vote::default() }));
         let mut w = Writer::new();

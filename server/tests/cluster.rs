@@ -4009,3 +4009,45 @@ async fn what_one_moment_costs() -> DbResult<()> {
     }
     Ok(())
 }
+
+// R-O22. An entry another server has settled first still gives whoever
+// carries it after the shards' answers, and not only that it committed:
+// a shard keeps what it answered to an entry that committed as long as
+// it keeps its outcome. Two writers whose entries cross on a shard that
+// is behind settle each other's, and the one that comes second is then
+// answered as if it had been first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_settled_by_another_server_gives_its_answers_to_whoever_carries_it_after() -> DbResult<()> {
+    use database_protocol::codec::Writer;
+    use database_protocol::message::{encode_request, Request, Response, Shard};
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let shard = Client::connect_url(&format!("database://shop--0:{ADMIN_PASSWORD}@{}", router.addr())).await?;
+    let mut shard = shard.keep().await?;
+    // A part of one insert, as the order carries it: its number, the
+    // statement, no count it must affect, no flags.
+    let id = customer_in(0, 2);
+    let mut w = Writer::new();
+    w.u8(1);
+    w.varint(1);
+    w.varint(0);
+    w.bytes(&encode_request(&Request::Insert(Insert::into("accounts").set("id", id).set("balance", 5)), 0));
+    w.u8(0);
+    w.u8(0);
+    let run = Request::Shard(Shard::Run { position: 1_000, prev: 0, settled: 0, time: 0, role: String::new(), part: w.buf });
+    let word = |answer: Vec<Response>| match answer.into_iter().next() {
+        Some(Response::Chunk(word)) => word,
+        other => panic!("{other:?}"),
+    };
+    let first = word(shard.ask(run.clone(), 1).await?);
+    assert_eq!(first.first(), Some(&1), "the shard votes yes");
+    shard.ask(Request::Shard(Shard::Decide { position: 1_000, commit: true }), 1).await?;
+    // Brought again, by whoever comes second: the same word, answers and all.
+    assert_eq!(word(shard.ask(run, 1).await?), first);
+    assert_eq!(balance(&shop, id).await?, 5);
+    Ok(())
+}
