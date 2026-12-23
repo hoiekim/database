@@ -3743,7 +3743,9 @@ async fn what_an_analysis_over_servers_costs() -> DbResult<()> {
 /// copied to every shard (`docs/SCALING.md`, section 1).
 fn tpch_tables() -> Vec<(TableDef, Vec<&'static str>)> {
     use Type::*;
-    let tables: [(&str, &[(&str, Type)], &[&str], &[&str]); 8] = [
+    // A table's name, its columns, its primary key and its shard key.
+    type Shape = (&'static str, &'static [(&'static str, Type)], &'static [&'static str], &'static [&'static str]);
+    let tables: [Shape; 8] = [
         ("region", &[("r_regionkey", Int), ("r_name", Text), ("r_comment", Text)], &["r_regionkey"], &[]),
         ("nation", &[("n_nationkey", Int), ("n_name", Text), ("n_regionkey", Int), ("n_comment", Text)], &["n_nationkey"], &[]),
         ("supplier", &[("s_suppkey", Int), ("s_name", Text), ("s_address", Text), ("s_nationkey", Int), ("s_phone", Text), ("s_acctbal", Float), ("s_comment", Text)], &["s_suppkey"], &[]),
