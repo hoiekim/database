@@ -2775,11 +2775,11 @@ the most:
 
 | Woken, and a row read, each request held 20 ms | Before | Now |
 |---|---:|---:|
-| From the archive, 1 MB | 832 ms (625 to 997) | 358 ms (318 to 360) |
-| From the archive, 98 MB | 1,293 ms (1,084 to 1,460) | 361 ms (335 to 362) |
-| From the archive, 980 MB | 1,433 ms (1,276 to 1,603) | 364 ms (322 to 376) |
+| From the archive, 1 MB | 832 ms (625 to 997) | 357 ms (315 to 360) |
+| From the archive, 98 MB | 1,293 ms (1,084 to 1,460) | 361 ms (317 to 363) |
+| From the archive, 980 MB | 1,433 ms (1,276 to 1,603) | 362 ms (318 to 368) |
 | From the file its server kept, 1 MB or 98 MB | 355 ms | 315 ms |
-| Let go | 148 ms | 148 ms |
+| Let go, a database whose server keeps none of it | 129 to 131 ms | 128 to 130 ms |
 
 So a database taken up by a server that has none of it answers its
 first request within G1's half second (`SCALING.md`) against a store
@@ -2802,9 +2802,9 @@ What is read after the wake, with each request held 20 ms, at 980 MB:
 
 | | Before | Now |
 |---|---:|---:|
-| 2,000 rows by their keys, from all over it, the first time | 0.09 ms each | 0.25 ms each |
-| The same rows again | 0.06 ms each | 0.06 ms each |
-| Every row counted | 1.1 s | 1.3 s |
+| 2,000 rows by their keys, from all over it, the first time | 0.09 ms each | 0.21 ms each |
+| The same rows again | 0.06 ms each | 0.05 ms each |
+| Every row counted | 1.1 s | 1.1 s |
 
 These rows are a kilobyte of one letter, which packs to almost nothing:
 every layer is under 8 MiB, and the build before fetched each whole as
