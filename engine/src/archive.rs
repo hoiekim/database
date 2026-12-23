@@ -194,6 +194,24 @@ impl Listing {
     }
 }
 
+/// The trailer of the base `name` of `history`, at the end of `file`.
+#[inline(always)]
+fn trailer_of(file: &dyn File, name: &str, history: &str, generation: u64) -> Result<Base> {
+    let len = file.len()?;
+    let bad = || damaged(format!("{name} of {history} in the archive is damaged: it does not end as a base ends"));
+    if len < TRAILER_LEN {
+        return Err(bad());
+    }
+    let mut trailer = vec![0u8; TRAILER_LEN as usize];
+    read_exact_at(file, &mut trailer, len - TRAILER_LEN)?;
+    let field = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap());
+    let base = Base { generation: field(8), time: field(16) as i64, len: field(24), crc: u32::from_le_bytes(trailer[32..36].try_into().unwrap()) };
+    if trailer != base.trailer() || base.generation != generation || base.len != len - TRAILER_LEN {
+        return Err(bad());
+    }
+    Ok(base)
+}
+
 /// What a base's trailer says of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Base {
@@ -295,6 +313,7 @@ impl Archive {
         self.list_with(history, |vfs, dir| vfs.list_before(dir, "wal-"))
     }
 
+    #[inline(always)]
     fn list_with(&self, history: &str, list: impl Fn(&dyn Vfs, &Path) -> std::io::Result<Vec<String>>) -> Result<Listing> {
         let mut listing = Listing::default();
         let files = match list(&*self.vfs, &self.history_dir(history)) {
@@ -538,27 +557,18 @@ impl Archive {
     /// Reads a base's trailer. The bytes before it are not read: see
     /// `copy_base`.
     pub fn base(&self, history: &str, generation: u64) -> Result<Base> {
-        Ok(self.base_opened(history, generation)?.0)
+        let name = base_file(generation);
+        let file = self.open(history, &name)?;
+        trailer_of(&*file, &name, history, generation)
     }
 
     /// `base`, and the file opened to read it, for whoever reads its
     /// pages next: in an object store each opening is a request.
+    #[cfg(feature = "cluster")]
     pub fn base_opened(&self, history: &str, generation: u64) -> Result<(Base, Arc<dyn File>)> {
         let name = base_file(generation);
         let file = self.open(history, &name)?;
-        let len = file.len()?;
-        let bad = || damaged(format!("{name} of {history} in the archive is damaged: it does not end as a base ends"));
-        if len < TRAILER_LEN {
-            return Err(bad());
-        }
-        let mut trailer = vec![0u8; TRAILER_LEN as usize];
-        read_exact_at(&*file, &mut trailer, len - TRAILER_LEN)?;
-        let field = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap());
-        let base = Base { generation: field(8), time: field(16) as i64, len: field(24), crc: u32::from_le_bytes(trailer[32..36].try_into().unwrap()) };
-        if trailer != base.trailer() || base.generation != generation || base.len != len - TRAILER_LEN {
-            return Err(bad());
-        }
-        Ok((base, file))
+        Ok((trailer_of(&*file, &name, history, generation)?, file))
     }
 
     /// Reads a base whole, giving its bytes to `out` in order if there

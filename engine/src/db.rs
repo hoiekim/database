@@ -433,6 +433,9 @@ impl Database {
         Self::open_with(vfs, dir, name, cache, store_id, options, Some(pages))
     }
 
+    // Inlined into `open`, so that a build without `cluster` is what it
+    // was before there was a second way in.
+    #[cfg_attr(not(feature = "cluster"), inline(always))]
     fn open_with(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, cache: Arc<PageCache>, store_id: u32, options: Options, #[cfg(feature = "cluster")] opened: Option<Arc<crate::layer::Pages>>, #[cfg(not(feature = "cluster"))] _opened: Option<()>) -> Result<Arc<Database>> {
         let file = vfs.open(&data_path(dir, name), false)?;
         #[cfg(feature = "cluster")]
