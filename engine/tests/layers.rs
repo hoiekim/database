@@ -808,3 +808,76 @@ fn a_history_two_carry_on_is_ended_once_neither_needs_it() {
     engine.database("right").unwrap().base_copy().unwrap();
     assert!(ended(), "neither needs it");
 }
+
+// R-O23: the file that says which history a history taken up carries
+// on also names, in what it holds, every history under that one, each
+// with the log file it is read as of, so that whoever takes it up next
+// lists them all at once. What it names is only where to look: a file
+// an earlier build wrote names nothing, and one that names what the
+// histories do not lead to is passed over. The pages read are the same
+// whatever it names.
+#[test]
+fn a_history_names_each_it_carries_on_and_is_read_alike_whatever_it_names() {
+    for named in ["as written", "nothing", "what is not there"] {
+        let vfs = MemVfs::new();
+        let (mut rng, mut model) = (Rng::new(37), Model::new());
+        let mut engine = server(&vfs, "/s0", 0);
+        let mut db = create(&engine);
+        add(&db, &mut model, &mut rng, 100);
+        db.checkpoint().unwrap();
+        // Carried on through four servers, rows added on each.
+        for n in 1..=4 {
+            let history = engine.detach_database(&db, false).unwrap();
+            drop(db);
+            let next = server(&vfs, &format!("/s{n}"), 0);
+            assert!(next.take_up(&history, "test").unwrap(), "{named}");
+            db = next.database("test").unwrap();
+            add(&db, &mut model, &mut rng, 50);
+            db.checkpoint().unwrap();
+            engine = next;
+        }
+        let history = engine.detach_database(&db, false).unwrap();
+        drop(db);
+        let archive = archive_of(&vfs);
+        // What each history carries on, in turn, as the listings say.
+        let mut chain = Vec::new();
+        let mut at = history.clone();
+        while let Some((generation, parent)) = archive.list(&at).unwrap().from {
+            chain.push((at, generation, parent.clone()));
+            at = parent;
+        }
+        assert_eq!(chain.len(), 4, "{named}");
+        let from_file = |history: &str| {
+            let dir = Path::new(ARCHIVE).join(history);
+            dir.join(vfs.list(&dir).unwrap().into_iter().find(|name| name.starts_with("from-")).expect("a history taken up says what it carries on"))
+        };
+        // Each names those under it, as the listings lead to them.
+        for (n, (history, ..)) in chain.iter().enumerate() {
+            let file = vfs.open(&from_file(history), false).unwrap();
+            let mut said = vec![0u8; file.len().unwrap() as usize];
+            hoie_database_engine::vfs::read_exact_at(&*file, &mut said, 0).unwrap();
+            let expected: String = chain[n..].iter().map(|(_, generation, parent)| format!("{generation} {parent}\n")).collect();
+            assert_eq!(String::from_utf8(said).unwrap(), expected, "{named}");
+        }
+        let say = |what: &[u8]| {
+            for (history, ..) in &chain {
+                let file = vfs.open(&from_file(history), true).unwrap();
+                file.set_len(0).unwrap();
+                file.write_at(what, 0).unwrap();
+            }
+        };
+        match named {
+            "nothing" => say(b""),
+            "what is not there" => say(format!("7 test.{}\nnot a line\n", "0".repeat(32)).as_bytes()),
+            _ => {}
+        }
+        // Taken up once more, with every history under it.
+        let last = server(&vfs, "/s5", 0);
+        assert!(last.take_up(&history, "test").unwrap(), "{named}");
+        let db = last.database("test").unwrap();
+        verify(&db, &model);
+        db.check().unwrap();
+        let pages = Pages::open(&archive, &last.history_of("test").unwrap(), None).unwrap().expect("its pages");
+        assert_eq!(pages.histories.len(), 6, "{named}");
+    }
+}
