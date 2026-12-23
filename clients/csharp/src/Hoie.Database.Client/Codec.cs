@@ -1448,6 +1448,15 @@ internal static class Codec
                     w.Zigzag(at);
                 }
                 break;
+            case ShardRequest.BeginWith b:
+                w.U8(13);
+                w.Flag(b.At is not null);
+                if (b.At is long from)
+                {
+                    w.Zigzag(from);
+                }
+                PutRequest(w, b.Statement);
+                break;
             case ShardRequest.Seal:
                 w.U8(7);
                 break;

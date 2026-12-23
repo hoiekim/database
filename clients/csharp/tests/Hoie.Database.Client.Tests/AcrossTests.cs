@@ -75,11 +75,29 @@ public sealed class AcrossTests
         public DbClient Client(int optimisticRuns = 2) =>
             DbClient.Lazy(new Config("", 0, "shop", "pw") { OptimisticRuns = optimisticRuns }, _ => Task.FromResult<ITransport>(new Transport(this)));
 
-        private byte[] Answer(string database, Request request)
+        private byte[] Answer(string database, Request request, bool noted = true)
         {
+            // Begun with a statement: the statement, as it would be alone.
+            Request? within = request switch
+            {
+                Request.BeginWith b => b.Statement,
+                Request.Shard { Asked: ShardRequest.BeginWith b } => b.Statement,
+                _ => null,
+            };
+            string? statement = within switch
+            {
+                null => null,
+                Request.Query => "query",
+                Request.Insert => "insert",
+                Request.Update => "update",
+                Request.Delete => "delete",
+                _ => within.GetType().Name,
+            };
             string asked = request switch
             {
                 Request.Begin b => $"begin {b.Txn.ToString().ToLowerInvariant()}",
+                Request.BeginWith b => $"begin_with {b.Txn.ToString().ToLowerInvariant()} {statement}",
+                Request.Shard { Asked: ShardRequest.BeginWith b } => (b.At is long at ? $"shard begin_with at {at}" : "shard begin_with") + $" {statement}",
                 Request.Commit => "commit",
                 Request.Rollback => "rollback",
                 Request.Savepoint s => $"savepoint {s.Name}",
@@ -98,6 +116,8 @@ public sealed class AcrossTests
             string named = request switch
             {
                 Request.Begin => "begin",
+                Request.BeginWith => "begin_with",
+                Request.Shard { Asked: ShardRequest.BeginWith } => "shard begin_with",
                 Request.Savepoint => "savepoint",
                 Request.RollbackTo => "rollback_to",
                 Request.Release => "release",
@@ -108,12 +128,17 @@ public sealed class AcrossTests
             ErrorCode? error;
             lock (_log)
             {
-                _log.Add($"{database} {asked}");
+                if (noted)
+                {
+                    _log.Add($"{database} {asked}");
+                }
                 if (Closing.Remove($"{database} {named}"))
                 {
                     throw new System.IO.IOException("the connection closed");
                 }
-                error = Errors.TryGetValue($"{database} {named}", out ErrorCode code) ? code : null;
+                error = Errors.TryGetValue($"{database} {named}", out ErrorCode code) ? code
+                    : statement is not null && Errors.TryGetValue($"{database} {statement}", out ErrorCode failed) ? failed
+                    : null;
             }
             if (error is ErrorCode refused)
             {
@@ -143,6 +168,12 @@ public sealed class AcrossTests
                     w.U8(6);
                     w.Zigzag(BegunAt);
                 }),
+                Request.Shard { Asked: ShardRequest.BeginWith } => [.. Framed(w =>
+                {
+                    w.U8(6);
+                    w.Zigzag(BegunAt);
+                }), .. Answer(database, within!, noted: false)],
+                Request.BeginWith => Answer(database, within!, noted: false),
                 Request.Shard { Asked: ShardRequest.Seal } => Framed(w =>
                 {
                     w.U8(9);
@@ -221,10 +252,11 @@ public sealed class AcrossTests
         // Begun, it has been sent nowhere.
         Transaction tx = await db.BeginOptimisticAsync();
         Assert.Equal(["shop shard map", "shop describe"], s.Noted());
-        // Its first statement begins it on its shard, with no time: the one
-        // that shard answers is the transaction's clock. Each further shard
-        // is begun at that time, and given the savepoints that stand, oldest
-        // first, before anything else.
+        // Its first statement begins it on its shard, in the same round trip,
+        // with no time: the one that shard answers is the transaction's
+        // clock. Each further shard is begun at that time, and given the
+        // savepoints that stand, oldest first, before anything else: then it
+        // is begun on its own.
         await tx.QueryAsync(Of(1));
         await tx.SavepointAsync("a");
         await tx.SavepointAsync("b");
@@ -240,8 +272,7 @@ public sealed class AcrossTests
         await tx.CommitAsync();
         Assert.Equal(
         [
-            "shop--2 shard begin",
-            "shop--2 query",
+            "shop--2 shard begin_with query",
             "shop--2 savepoint a",
             "shop--2 savepoint b",
             "shop--2 release b",
@@ -260,16 +291,17 @@ public sealed class AcrossTests
         ], s.Noted());
         // On one shard it is that shard's transaction, and commits there.
         await db.TransactionAsync(t => t.QueryAsync(Of(1)));
-        Assert.Equal(["shop--2 shard begin", "shop--2 query", "shop--2 commit"], s.Noted());
+        Assert.Equal(["shop--2 shard begin_with query", "shop--2 commit"], s.Noted());
         // A transaction that sent nothing has nothing to end.
         await (await db.BeginOptimisticAsync()).CommitAsync();
         Assert.Empty(s.Noted());
-        // Rolled back, on each shard.
+        // Rolled back, on each shard; a later shard is begun with its first
+        // statement at the first shard's time.
         Transaction rolled = await db.BeginOptimisticAsync();
         await rolled.QueryAsync(Of(1));
         await rolled.QueryAsync(Of(2));
         await rolled.RollbackAsync();
-        Assert.Equal(["shop--2 shard begin", "shop--2 query", $"shop--1 shard begin {At}", "shop--1 query", "shop--2 rollback", "shop--1 rollback"], s.Noted());
+        Assert.Equal(["shop--2 shard begin_with query", $"shop--1 shard begin_with {At} query", "shop--2 rollback", "shop--1 rollback"], s.Noted());
         await Refused(ErrorCode.TransactionAborted, () => rolled.QueryAsync(Of(1)));
         // A reading transaction is begun with Begin on each shard, and committed on each.
         tx = await db.BeginReadAsync();
@@ -286,9 +318,10 @@ public sealed class AcrossTests
         await Refused(ErrorCode.Conflict, () => conflicting.CommitAsync());
         Assert.True(conflicting.Conflicted);
         s.Clear();
-        Assert.Equal(["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"], s.Noted()[4..]);
-        // A shard that cannot seal its part: the rest are rolled back, and
-        // the database is asked nothing.
+        Assert.Equal(["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"], s.Noted()[2..]);
+        // A shard that cannot seal its part: every shard is asked at once,
+        // the one that could not is rolled back, and the database is asked
+        // nothing.
         ShardMap map = ShardMap.Parse(Map, [Orders().Spec, Items().Spec]);
         long third = 3;
         while (map.ShardOf([third]) is 1 or 2)
@@ -302,7 +335,7 @@ public sealed class AcrossTests
         await sealing.QueryAsync(Of(third));
         await Refused(ErrorCode.TransactionAborted, () => sealing.CommitAsync());
         s.Clear();
-        Assert.Equal(["shop--2 shard seal", "shop--1 shard seal", "shop--1 rollback", $"shop--{map.ShardOf([third])} rollback"], s.Noted()[6..]);
+        Assert.Equal(["shop--2 shard seal", "shop--1 shard seal", $"shop--{map.ShardOf([third])} shard seal", "shop--1 rollback"], s.Noted()[3..]);
     }
 
     [Fact]
@@ -319,7 +352,7 @@ public sealed class AcrossTests
         await Refused(ErrorCode.SeveralShards, () => alone.QueryAsync(Of(2)), "one shard");
         await Refused(ErrorCode.TransactionAborted, () => alone.QueryAsync(Of(1)));
         await Refused(ErrorCode.TransactionAborted, () => alone.CommitAsync());
-        Assert.Equal(["shop shard map", "shop describe", "shop--2 begin exclusive", "shop--2 query", "shop--2 rollback"], s.Noted());
+        Assert.Equal(["shop shard map", "shop describe", "shop--2 begin_with exclusive query", "shop--2 rollback"], s.Noted());
 
         // A statement that names no one shard is refused before any shard
         // hears of it, and the transaction can then only be rolled back, or
@@ -336,8 +369,7 @@ public sealed class AcrossTests
         await Refused(ErrorCode.TransactionAborted, () => tx.CommitAsync());
         Assert.Equal(
         [
-            "shop--2 shard begin",
-            "shop--2 query",
+            "shop--2 shard begin_with query",
             "shop--2 savepoint s",
             "shop--2 rollback_to s",
             $"shop--1 shard begin {At}",
@@ -357,7 +389,7 @@ public sealed class AcrossTests
         await reading.QueryAsync(Of(1));
         await reading.CommitAsync();
         s.Clear();
-        Assert.Equal(["shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"], s.Noted());
+        Assert.Equal(["shop--2 shard begin_with update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"], s.Noted());
 
         // A shard whose connection kept in the pool was closed by its server
         // (it was let go there, as a move does): the transaction is begun
@@ -368,12 +400,22 @@ public sealed class AcrossTests
         s.Noted();
         lock (s)
         {
-            s.Closing.Add("shop--1 shard begin");
+            s.Closing.Add("shop--1 shard begin_with");
         }
         Transaction again = await db.BeginOptimisticAsync();
         await again.QueryAsync(Of(2));
         await again.CommitAsync();
-        Assert.Equal(["shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"], s.Noted());
+        Assert.Equal(["shop--1 shard begin_with query", "shop--1 shard begin_with query", "shop--1 commit"], s.Noted());
+        // So does one begun on its own, where a savepoint stands.
+        lock (s)
+        {
+            s.Closing.Add("shop--1 shard begin");
+        }
+        Transaction saved = await db.BeginOptimisticAsync();
+        await saved.SavepointAsync("s");
+        await saved.QueryAsync(Of(2));
+        await saved.CommitAsync();
+        Assert.Equal(["shop--1 shard begin", "shop--1 shard begin", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"], s.Noted());
 
         // A shard that says the map is old: the map is read again, and the
         // transaction conflicts, to be run again by the map as it is now.
@@ -384,7 +426,7 @@ public sealed class AcrossTests
         Assert.True(moved.Conflicted);
         await moved.RollbackAsync();
         s.Clear();
-        Assert.Equal(["shop--2 shard begin", "shop--2 query", $"shop--1 shard begin {At}", "shop--1 query", "shop shard map", "shop describe", "shop--2 rollback", "shop--1 rollback"], s.Noted());
+        Assert.Equal(["shop--2 shard begin_with query", $"shop--1 shard begin_with {At} query", "shop shard map", "shop describe", "shop--2 rollback", "shop--1 rollback"], s.Noted());
     }
 
     [Fact]
@@ -400,7 +442,7 @@ public sealed class AcrossTests
             await tx.QueryAsync(Of(2));
             return runs;
         }
-        static bool Exclusive(string line) => line.EndsWith("begin exclusive", StringComparison.Ordinal);
+        static bool Exclusive(string line) => line.Contains(" exclusive", StringComparison.Ordinal);
         await using (DbClient db = s.Client())
         {
             // Every run conflicts at its commit. One that came to two shards
@@ -437,15 +479,15 @@ public sealed class AcrossTests
         Assert.Equal(3, runs);
         Assert.Equal(
         [
-            "shop--2 begin exclusive",
+            "shop--2 begin_with exclusive query",
             "shop--2 rollback",
-            "shop--2 shard begin",
-            $"shop--1 shard begin {At}",
+            "shop--2 shard begin_with query",
+            $"shop--1 shard begin_with {At} query",
             "shop--2 shard seal",
             "shop--1 shard seal",
             "shop shard commit 2:2,1:1",
-            "shop--2 shard begin",
-            $"shop--1 shard begin {At}",
+            "shop--2 shard begin_with query",
+            $"shop--1 shard begin_with {At} query",
             "shop--2 shard seal",
             "shop--1 shard seal",
             "shop shard commit 2:2,1:1",
@@ -465,5 +507,10 @@ public sealed class AcrossTests
         Assert.Equal(
             "e807170802" + "0010" + "0102030405060708090a0b0c0d0e0f10" + "0310" + "1112131415161718191a1b1c1d1e1f20",
             Bytes(new ShardRequest.Commit([(0, first), (3, second)])));
+        // "Requests of version 12, byte by byte": a shard begun with its
+        // first statement, prepared as 7 and sent by its number alone.
+        var statement = new Request.Prepared(7, null, [1L]);
+        Assert.Equal("e807170d00" + "13070001" + "0302", Bytes(new ShardRequest.BeginWith(null, statement)));
+        Assert.Equal("e807170d01" + "8080f28183898506" + "13070001" + "0302", Bytes(new ShardRequest.BeginWith(BegunAt, statement)));
     }
 }

@@ -674,6 +674,13 @@ namespace Hoie.Database.Client.Ast
         /// </summary>
         public sealed record Begin(long? At) : ShardRequest;
 
+        /// <summary>
+        /// <see cref="Begin"/> and the transaction's first statement on the
+        /// shard, in one round trip: answered with the time, then with the
+        /// statement's answer. From protocol version 12.
+        /// </summary>
+        public sealed record BeginWith(long? At, Request Statement) : ShardRequest;
+
         /// <summary>Ends a shard's part of a transaction across shards without committing it: answered with a ticket of 16 bytes.</summary>
         public sealed record Seal : ShardRequest;
 

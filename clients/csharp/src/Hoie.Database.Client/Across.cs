@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Hoie.Database.Client.Ast;
@@ -86,14 +87,7 @@ internal sealed class Across
                 return held.Conn;
             }
         }
-        if (_kind == TxnKind.Exclusive && _open.Count > 0)
-        {
-            _refused = true;
-            throw new DbException(
-                ErrorCode.SeveralShards,
-                "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
-                + "Run it with `TransactionAsync`, which runs beside other writers and may span shards");
-        }
+        Second();
         Pool pool = _shards.PoolOf(_whole, shard);
         Lease lease = await pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -129,6 +123,93 @@ internal sealed class Across
         return lease.Conn;
     }
 
+    /// <summary>Refuses an exclusive transaction a second shard.</summary>
+    private void Second()
+    {
+        if (_kind == TxnKind.Exclusive && _open.Count > 0)
+        {
+            _refused = true;
+            throw new DbException(
+                ErrorCode.SeveralShards,
+                "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
+                + "Run it with `TransactionAsync`, which runs beside other writers and may span shards");
+        }
+    }
+
+    /// <summary>
+    /// Whether the transaction is begun on <paramref name="shard"/> with
+    /// <paramref name="request"/>, its first statement there, in one round
+    /// trip: where it has not begun there yet, is not one that only reads,
+    /// which goes on past a statement that failed, and has no savepoint the
+    /// shard must be given first.
+    /// </summary>
+    private bool WithBegin(uint shard, Request request) =>
+        request is Request.Query or Request.Insert or Request.Update or Request.Delete or Request.Prepared
+        && _kind != TxnKind.Read
+        && _savepoints.Count == 0
+        && !_open.Exists(o => o.Shard == shard);
+
+    /// <summary>
+    /// Begins the transaction on <paramref name="shard"/> with its first
+    /// statement there, and answers what the statement does. Whatever the
+    /// answer, the shard holds the transaction from then on, unless the
+    /// connection was lost.
+    /// </summary>
+    private async Task<Response> BeginWithAsync(uint shard, Request request, CancellationToken cancellationToken)
+    {
+        Second();
+        Pool pool = _shards.PoolOf(_whole, shard);
+        try
+        {
+            return await FirstAsync(shard, await pool.AcquireAsync(cancellationToken).ConfigureAwait(false), request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (DbException e) when (e.Code == ErrorCode.Connection)
+        {
+            // As in OnAsync: the shard was let go where the connection was
+            // kept, and what was sent on it was undone with it.
+            pool.Clear();
+        }
+        return await FirstAsync(shard, await pool.AcquireAsync(cancellationToken).ConfigureAwait(false), request, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Sends a shard the transaction's begin and its first statement there.</summary>
+    private async Task<Response> FirstAsync(uint shard, Lease lease, Request statement, CancellationToken cancellationToken)
+    {
+        Response[] answers;
+        try
+        {
+            answers = _kind == TxnKind.Optimistic
+                ? await lease.Conn.CallBatchAsync(new Request.Shard(new ShardRequest.BeginWith(_time, statement)), 2, cancellationToken).ConfigureAwait(false)
+                : [await lease.Conn.CallAsync(new Request.BeginWith(_kind, _lockWaitMs, statement), cancellationToken).ConfigureAwait(false)];
+        }
+        catch (DbException e) when (e.Code != ErrorCode.Connection)
+        {
+            // The shard holds it, to be ended.
+            Held(shard, lease);
+            throw;
+        }
+        catch
+        {
+            // Lost, the connection took the transaction with it.
+            lease.Release();
+            throw;
+        }
+        Held(shard, lease);
+        if (_kind != TxnKind.Optimistic)
+        {
+            return answers[0];
+        }
+        _time = answers[0] is Response.Time time ? time.Micros : throw Unexpected("the beginning of a transaction");
+        return answers[1];
+    }
+
+    /// <summary>Notes a connection that holds the transaction on its shard.</summary>
+    private void Held(uint shard, Lease lease)
+    {
+        lease.Held = true;
+        _open.Add((shard, lease));
+    }
+
     /// <summary>Begins the transaction on a shard's connection.</summary>
     private async Task BeginAsync(Lease lease, CancellationToken cancellationToken)
     {
@@ -162,10 +243,7 @@ internal sealed class Across
             int from = request is Request.RollbackTo ? at + 1 : at;
             _savepoints.RemoveRange(from, _savepoints.Count - from);
         }
-        foreach ((_, Lease lease) in _open)
-        {
-            Db.Ok(await lease.Conn.CallAsync(request, cancellationToken).ConfigureAwait(false));
-        }
+        await AllAsync(_open.Select(async o => Db.Ok(await o.Lease.Conn.CallAsync(request, cancellationToken).ConfigureAwait(false)))).ConfigureAwait(false);
         return new Response.Ok();
     }
 
@@ -211,9 +289,14 @@ internal sealed class Across
 
     private async Task<Response> StatementAsync(Request request, CancellationToken cancellationToken)
     {
-        Conn conn = await OnAsync(ShardFor(request), cancellationToken).ConfigureAwait(false);
+        uint shard = ShardFor(request);
         try
         {
+            if (WithBegin(shard, request))
+            {
+                return await BeginWithAsync(shard, request, cancellationToken).ConfigureAwait(false);
+            }
+            Conn conn = await OnAsync(shard, cancellationToken).ConfigureAwait(false);
             return await conn.CallAsync(request, cancellationToken).ConfigureAwait(false);
         }
         catch (DbException e) when (e.Code == ErrorCode.WrongShard)
@@ -223,6 +306,41 @@ internal sealed class Across
             await _shards.ReadAgainAsync(_whole, cancellationToken).ConfigureAwait(false);
             throw new DbException(ErrorCode.Conflict, "the shards of the database changed while the transaction ran: nothing of it took effect, and it can be run again");
         }
+    }
+
+    /// <summary>
+    /// Waits for every one of <paramref name="tasks"/>, and throws the first
+    /// error of them, if any: one request to each of several shards takes
+    /// the time of the slowest, not of all.
+    /// </summary>
+    private static async Task AllAsync(IEnumerable<Task> tasks)
+    {
+        if (await FirstErrorAsync(tasks).ConfigureAwait(false) is DbException e)
+        {
+            throw e;
+        }
+    }
+
+    /// <summary>Waits for every one of <paramref name="tasks"/>, and gives the first error of them, in their order, or null.</summary>
+    private static async Task<DbException?> FirstErrorAsync(IEnumerable<Task> tasks)
+    {
+        Task[] all = tasks.ToArray();
+        try
+        {
+            await Task.WhenAll(all).ConfigureAwait(false);
+        }
+        catch (DbException)
+        {
+            // Each is looked at below, in order.
+        }
+        foreach (Task task in all)
+        {
+            if (task.Exception?.InnerException is DbException e)
+            {
+                return e;
+            }
+        }
+        return null;
     }
 
     /// <summary>Ends a shard's part with a commit or a rollback, and gives its connection back.</summary>
@@ -252,18 +370,9 @@ internal sealed class Across
         _open.Clear();
         if (!commit || open.Count < 2 || _kind != TxnKind.Optimistic)
         {
-            DbException? outcome = null;
-            foreach ((_, Lease lease) in open)
-            {
-                try
-                {
-                    await EndAsync(lease, commit ? new Request.Commit() : new Request.Rollback(), cancellationToken).ConfigureAwait(false);
-                }
-                catch (DbException e)
-                {
-                    outcome ??= e;
-                }
-            }
+            // Each shard ends its part at once.
+            Request end = commit ? new Request.Commit() : new Request.Rollback();
+            DbException? outcome = await FirstErrorAsync(open.Select(o => EndAsync(o.Lease, end, cancellationToken))).ConfigureAwait(false);
             if (refused)
             {
                 throw new DbException(ErrorCode.TransactionAborted, "the transaction was refused a second shard: nothing of it took effect");
@@ -278,38 +387,34 @@ internal sealed class Across
             }
             return;
         }
-        // On several shards: each seals its part, and the database commits
-        // them at one place in its order, or none of them.
-        List<(uint Shard, byte[] Ticket)> parts = [];
-        DbException? sealing = null;
-        foreach ((uint shard, Lease lease) in open)
+        // On several shards: each seals its part, all at once, and the
+        // database commits them at one place in its order, or none of them.
+        var parts = new (uint Shard, byte[] Ticket)[open.Count];
+        DbException? sealing = await FirstErrorAsync(open.Select(async (o, i) =>
         {
-            if (sealing is null)
-            {
-                try
-                {
-                    byte[] ticket = await lease.Conn.CallAsync(new Request.Shard(new ShardRequest.Seal()), cancellationToken).ConfigureAwait(false) is Response.Chunk chunk
-                        ? chunk.Bytes
-                        : throw Unexpected("the sealing of a transaction");
-                    lease.Held = false;
-                    lease.Release();
-                    parts.Add((shard, ticket));
-                    continue;
-                }
-                catch (DbException e)
-                {
-                    sealing = e;
-                }
-            }
             try
             {
-                await EndAsync(lease, new Request.Rollback(), cancellationToken).ConfigureAwait(false);
+                parts[i] = (o.Shard, await o.Lease.Conn.CallAsync(new Request.Shard(new ShardRequest.Seal()), cancellationToken).ConfigureAwait(false) is Response.Chunk chunk
+                    ? chunk.Bytes
+                    : throw Unexpected("the sealing of a transaction"));
+                o.Lease.Held = false;
+                o.Lease.Release();
             }
             catch (DbException)
             {
-                // The connection is closed, which ends it there too.
+                // What was sealed elsewhere is never committed, and is let go
+                // of in time; this one is rolled back.
+                try
+                {
+                    await EndAsync(o.Lease, new Request.Rollback(), cancellationToken).ConfigureAwait(false);
+                }
+                catch (DbException)
+                {
+                    // The connection is closed, which ends it there too.
+                }
+                throw;
             }
-        }
+        })).ConfigureAwait(false);
         if (sealing is not null)
         {
             throw sealing;

@@ -1213,8 +1213,9 @@ public sealed class ServersTests
             int[] Since(int[] before) => forwarder.Of(databases).Zip(before, (now, then) => now - then).ToArray();
 
             // Read on two shards, written on two, committed on both. Each
-            // shard is sent its statements alone, with the transaction's
-            // beginning and its seal; the database, the commit of the two.
+            // shard is sent its statements alone, the first with the
+            // transaction's beginning, and its seal; the database, the
+            // commit of the two.
             int[] before = forwarder.Of(databases);
             long moved = await bank.TransactionAsync(async tx =>
             {
@@ -1228,10 +1229,10 @@ public sealed class ServersTests
                 Assert.Equal(await Clock(here), await Clock(there));
                 return price;
             });
-            // Shard 2: begin, a read, the item, an update, a read, the clock,
-            // the seal. Shard 1: begin, a read, an update, a read, the clock,
-            // the seal. The database: the commit.
-            Assert.Equal([1, 0, 6, 7], Since(before));
+            // Shard 2: begin with a read, the item, an update, a read, the
+            // clock, the seal. Shard 1: begin with a read, an update, a read,
+            // the clock, the seal. The database: the commit.
+            Assert.Equal([1, 0, 5, 6], Since(before));
             Assert.Equal((5L, (95L, 105L)), (moved, await Balances()));
 
             // What it read on one shard is changed by another's commit before
@@ -1250,7 +1251,7 @@ public sealed class ServersTests
             await tx.UpdateAsync(To(here, 1L));
             await tx.UpdateAsync(To(there, 1L));
             await tx.RollbackAsync();
-            Assert.Equal([0, 0, 3, 3], Since(before));
+            Assert.Equal([0, 0, 2, 2], Since(before));
             Assert.Equal((95L, 0L), await Balances());
             // A savepoint stands on every shard it comes to, before and after.
             tx = await bank.BeginOptimisticAsync();
@@ -1268,7 +1269,7 @@ public sealed class ServersTests
             before = forwarder.Of(databases);
             await bank.TransactionAsync(t => t.UpdateAsync(To(elsewhere, Col("balance").Add(1))));
             await bank.ExclusiveAsync(t => t.UpdateAsync(To(elsewhere, Col("balance").Add(1))));
-            Assert.Equal([0, 6, 0, 0], Since(before));
+            Assert.Equal([0, 4, 0, 0], Since(before));
             Assert.Equal(102L, await Balance(bank, elsewhere));
             // The only writer of one shard is not the only writer of two.
             Transaction alone = await bank.BeginAsync();
