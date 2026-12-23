@@ -54,8 +54,9 @@ const WRITING: &str = "--writing";
 /// The least an upload's part may be, but for the last: the interface's
 /// rule is 5 MiB. Parts are this size.
 const PART: usize = 8 << 20;
-/// How far ahead of a read the bytes are fetched, where it goes on from
-/// the one before: a log file or a base read from front to back.
+/// How far ahead of a read the bytes are fetched, where it goes on
+/// forward from the one before: a log file or a base read from front to
+/// back, or a layer's pages in their order.
 const AHEAD: u64 = 8 << 20;
 /// How much is fetched as a file is opened, and for a read anywhere
 /// else: a page of a layer or a base, which is read where it is asked
@@ -918,16 +919,28 @@ impl File for Upload {
     }
 }
 
+/// How many stretches of an object that were fetched are kept: one for
+/// each of several readers of it at once, as a count over a database's
+/// pages reads a layer from every core.
+const WINDOWS: usize = 4;
+
 /// An object, read.
 struct Object {
     objects: Arc<Objects>,
     key: String,
     len: u64,
-    /// The bytes last fetched, and where in the object they begin.
-    window: Mutex<(u64, Vec<u8>)>,
+    /// The stretches last fetched, each with where in the object it
+    /// begins, the newest first.
+    windows: Mutex<Vec<(u64, Vec<u8>)>>,
     /// Its last bytes, where they were fetched as it was opened, and
     /// where they begin.
     tail: (u64, Vec<u8>),
+}
+
+impl Object {
+    fn new(objects: Arc<Objects>, key: String, len: u64, first: Vec<u8>, tail: (u64, Vec<u8>)) -> Object {
+        Object { objects, key, len, windows: Mutex::new(vec![(0, first)]), tail }
+    }
 }
 
 impl File for Object {
@@ -942,25 +955,37 @@ impl File for Object {
             return Ok(want);
         }
         let goes_on = {
-            let window = self.window.lock().unwrap();
-            let end = window.0 + window.1.len() as u64;
-            if offset >= window.0 && offset + want as u64 <= end {
-                let at = (offset - window.0) as usize;
-                buf[..want].copy_from_slice(&window.1[at..at + want]);
-                return Ok(want);
+            let windows = self.windows.lock().unwrap();
+            let mut goes_on = false;
+            for (start, bytes) in windows.iter() {
+                let end = start + bytes.len() as u64;
+                if offset >= *start && offset + want as u64 <= end {
+                    let at = (offset - start) as usize;
+                    buf[..want].copy_from_slice(&bytes[at..at + want]);
+                    return Ok(want);
+                }
+                // Forward of what was fetched, and not far: a file read
+                // from front to back, or a layer's pages read in order
+                // with others' between.
+                goes_on |= offset >= *start && offset <= end.saturating_add(AHEAD);
             }
-            offset == end
+            goes_on
         };
-        // Not held while the store is asked: other readers of the
+        // An object no larger than what is fetched ahead is fetched
+        // whole: one request, as one for a part of it would be, and none
+        // after. Not held while the store is asked: other readers of the
         // object read what is fetched already, or ask for their own.
-        let ahead = if goes_on { AHEAD } else { NEAR };
-        let last = (offset + (want as u64).max(ahead)).min(self.len) - 1;
-        let bytes = self.objects.get(&self.key, Some((offset, last)))?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} went from the object store while it was read", self.key)))?;
-        if bytes.len() < want {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("the object store gave {} bytes of {} where {want} were asked for", bytes.len(), self.key)));
+        let (from, ahead) = if self.len <= AHEAD { (0, self.len) } else if goes_on { (offset, AHEAD) } else { (offset, NEAR) };
+        let last = (offset + want as u64).max(from + ahead).min(self.len) - 1;
+        let bytes = self.objects.get(&self.key, Some((from, last)))?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} went from the object store while it was read", self.key)))?;
+        let at = (offset - from) as usize;
+        if bytes.len() < at + want {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("the object store gave {} bytes of {} where {} were asked for", bytes.len(), self.key, at + want)));
         }
-        buf[..want].copy_from_slice(&bytes[..want]);
-        *self.window.lock().unwrap() = (offset, bytes);
+        buf[..want].copy_from_slice(&bytes[at..at + want]);
+        let mut windows = self.windows.lock().unwrap();
+        windows.insert(0, (from, bytes));
+        windows.truncate(WINDOWS);
         Ok(want)
     }
 
@@ -997,7 +1022,7 @@ impl Vfs for ObjectVfs {
         // file of the archive is small more often than not, and is then
         // read whole by the request that found it.
         match self.objects.begin(&key, NEAR)? {
-            Some((first, len)) => Ok(Arc::new(Object { objects: self.objects.clone(), key, len, window: Mutex::new((0, first)), tail: (len, Vec::new()) })),
+            Some((first, len)) => Ok(Arc::new(Object::new(self.objects.clone(), key, len, first, (len, Vec::new())))),
             None => Err(io::Error::new(io::ErrorKind::NotFound, format!("no object {key}"))),
         }
     }
@@ -1015,10 +1040,10 @@ impl Vfs for ObjectVfs {
         match (first?, last?) {
             (Some((first, len)), Some((last, also))) if also == len => {
                 let at = len - last.len() as u64;
-                Ok(Arc::new(Object { objects: self.objects.clone(), key, len, window: Mutex::new((0, first)), tail: (at, last) }))
+                Ok(Arc::new(Object::new(self.objects.clone(), key, len, first, (at, last))))
             }
             // Written again between the two: read as `open` reads it.
-            (Some((first, len)), _) => Ok(Arc::new(Object { objects: self.objects.clone(), key, len, window: Mutex::new((0, first)), tail: (len, Vec::new()) })),
+            (Some((first, len)), _) => Ok(Arc::new(Object::new(self.objects.clone(), key, len, first, (len, Vec::new())))),
             (None, _) => Err(io::Error::new(io::ErrorKind::NotFound, format!("no object {key}"))),
         }
     }
