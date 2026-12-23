@@ -70,6 +70,20 @@ use crate::State;
 const AT_A_TIME: usize = 1 << 20;
 /// How often a primary with nothing to send says that it is there.
 const HEARTBEAT: Duration = Duration::from_millis(400);
+/// How often a primary looks at whether its followers answer.
+const LOOK_AFTER: Duration = Duration::from_millis(500);
+/// How often it reads the zones of the cluster's servers, to see
+/// whether its copies could be in more of them: one read of each
+/// server's file in the catalog, which in an object store is a request
+/// each.
+const ZONES_EVERY: Duration = Duration::from_secs(30);
+/// How long a new follower may take to have what was answered before
+/// it was sent anything: the log since the archive's newest pages,
+/// which a checkpoint keeps to some megabytes.
+const CATCH_UP_MOST: Duration = Duration::from_secs(120);
+/// The longest a primary waits to try again to replace a follower,
+/// after a try that came to nothing.
+const RETRY_MOST: Duration = Duration::from_secs(30);
 
 /// Where a copy of a log stands: the highest term it has promised, the
 /// history it holds the log of, and how far that log goes.
@@ -113,8 +127,44 @@ struct Sent {
     wanted: (u64, u64),
     /// Where each log file before the one being written ended.
     ends: BTreeMap<u64, u64>,
-    /// How far each follower has said it has it.
-    acked: Vec<(u64, u64)>,
+    /// The servers that keep the log, as the database's record names
+    /// them.
+    followers: Vec<String>,
+    /// While a follower is being replaced (`Following::replace`): the
+    /// servers the record is to name instead.
+    joining: Option<Vec<String>>,
+    /// How far each server it sends to has said it has the log.
+    acked: HashMap<String, (u64, u64)>,
+    /// When each last answered it.
+    answered: HashMap<String, Instant>,
+}
+
+impl Sent {
+    fn new(wanted: (u64, u64), followers: Vec<String>) -> Sent {
+        let answered = followers.iter().map(|follower| (follower.clone(), Instant::now())).collect();
+        Sent { wanted, ends: BTreeMap::new(), followers, joining: None, acked: HashMap::new(), answered }
+    }
+
+    /// Whether enough of the copies have the log as far as `at`: half of
+    /// the followers the record names, which with this server's own
+    /// disk is a majority of the three; and while one is replaced, half
+    /// of those the record is to name as well. So whichever of the two
+    /// the record names when a server would take the database over,
+    /// any majority of its copies holds it.
+    fn kept(&self, at: (u64, u64)) -> bool {
+        let enough = |nodes: &[String]| nodes.iter().filter(|node| self.acked.get(*node).is_some_and(|acked| *acked >= at)).count() >= nodes.len().div_ceil(2);
+        enough(&self.followers) && self.joining.as_deref().is_none_or(enough)
+    }
+
+    /// Whether the log is sent to `node`.
+    fn sends_to(&self, node: &str) -> bool {
+        self.followers.iter().chain(self.joining.iter().flatten()).any(|follower| follower == node)
+    }
+
+    fn ack(&mut self, node: &str, at: (u64, u64)) {
+        let acked = self.acked.entry(node.to_string()).or_default();
+        *acked = (*acked).max(at);
+    }
 }
 
 /// A database this server is the primary of, and has the log of kept
@@ -123,7 +173,6 @@ pub(crate) struct Leading {
     name: String,
     history: String,
     term: AtomicU64,
-    followers: Vec<String>,
     sent: Mutex<Sent>,
     /// Told when a follower has more, or the database is another's.
     acked: Condvar,
@@ -142,13 +191,14 @@ pub(crate) struct Leading {
     /// would take the database over: it commits nothing until it leads
     /// in a term past that, or finds the database another's.
     promised: AtomicU64,
+    /// A follower is being replaced.
+    replacing: AtomicBool,
 }
 
 impl Leading {
     /// Waits until enough of the followers have the log up to `offset`
     /// of file `generation`: what the engine asks after each sync.
     fn keep(&self, generation: u64, offset: u64) -> std::io::Result<()> {
-        let need = self.followers.len().div_ceil(2);
         let mut sent = self.sent.lock().unwrap();
         if generation > sent.wanted.0 {
             // The file before ended where it was last synced to.
@@ -173,7 +223,7 @@ impl Leading {
             // took from it before that may be what another server now
             // builds on, and nothing is added to it meanwhile.
             let leads = self.term.load(Ordering::Relaxed) > self.promised.load(Ordering::Relaxed);
-            if leads && sent.acked.iter().filter(|acked| **acked >= (generation, offset)).count() >= need {
+            if leads && sent.kept((generation, offset)) {
                 return Ok(());
             }
             sent = self.acked.wait_timeout(sent, Duration::from_millis(200)).unwrap().0;
@@ -219,6 +269,12 @@ pub(crate) struct Following {
     /// How long a copy hears nothing from its primary before the server
     /// that keeps it asks to take the database over.
     pub lead_after: Duration,
+    /// How long a follower of a database this server has goes without
+    /// answering before another server is given its copy.
+    replace_after: Duration,
+    /// Whether somebody looks after the copies of the logs this server
+    /// has (`look_after_copies`).
+    looking: AtomicBool,
 }
 
 fn io(e: std::io::Error) -> DbError {
@@ -263,8 +319,8 @@ fn load(dir: &Path, lead_after: Duration) -> Copy {
 }
 
 impl Following {
-    pub fn new(data: &Path, lead_after: Duration) -> std::io::Result<Following> {
-        Ok(Following { dir: data.join("followed"), copies: Mutex::new(HashMap::new()), leading: Mutex::new(HashMap::new()), nodes: Mutex::new(HashMap::new()), runtime: Default::default(), watched: Default::default(), watching: AtomicBool::new(false), lead_after })
+    pub fn new(data: &Path, lead_after: Duration, replace_after: Duration) -> std::io::Result<Following> {
+        Ok(Following { dir: data.join("followed"), copies: Mutex::new(HashMap::new()), leading: Mutex::new(HashMap::new()), nodes: Mutex::new(HashMap::new()), runtime: Default::default(), watched: Default::default(), watching: AtomicBool::new(false), lead_after, replace_after, looking: AtomicBool::new(false) })
     }
 
     fn runtime(&self) -> &tokio::runtime::Runtime {
@@ -497,22 +553,22 @@ impl Following {
             name: name.to_string(),
             history: record.history.clone(),
             term: AtomicU64::new(record.term),
-            followers: record.followers.clone(),
             began: at,
             heard: Mutex::new(Instant::now()),
-            sent: Mutex::new(Sent { wanted: at, ends: BTreeMap::new(), acked: vec![(0, 0); record.followers.len()] }),
+            sent: Mutex::new(Sent::new(at, record.followers.clone())),
             acked: Condvar::new(),
             more: tokio::sync::Notify::new(),
             deposed: AtomicBool::new(false),
             handed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             promised: AtomicU64::new(0),
+            replacing: AtomicBool::new(false),
         });
         self.leading.lock().unwrap().insert(name.to_string(), leading.clone());
-        for n in 0..leading.followers.len() {
-            let (following, state, leading) = (self.clone(), state.clone(), leading.clone());
-            self.runtime().spawn(async move { following.send(state, leading, n).await });
+        for follower in &record.followers {
+            self.send_to(state, &leading, follower);
         }
+        self.look_after_copies(state);
         let kept = leading.clone();
         db.keep_log_elsewhere(Arc::new(move |generation, offset| kept.keep(generation, offset)));
         // And it removes from the archive only while the database is
@@ -530,8 +586,8 @@ impl Following {
     /// so that nobody reads from it a commit its followers never had.
     pub fn caught_up(&self, name: &str) -> bool {
         let Some(leading) = self.leading.lock().unwrap().get(name).cloned() else { return true };
-        let sent = leading.sent.lock().unwrap();
-        sent.acked.iter().filter(|acked| **acked >= leading.began).count() >= leading.followers.len().div_ceil(2)
+        let kept = leading.sent.lock().unwrap().kept(leading.began);
+        kept
     }
 
     /// How long a follower waits without hearing from a primary before
@@ -581,17 +637,23 @@ impl Following {
         end
     }
 
+    /// Has the log of a database this server leads sent to `follower`
+    /// from here on.
+    fn send_to(self: &Arc<Self>, state: &Arc<State>, leading: &Arc<Leading>, follower: &str) {
+        let (following, state, leading, follower) = (self.clone(), state.clone(), leading.clone(), follower.to_string());
+        self.runtime().spawn(async move { following.send(state, leading, follower).await });
+    }
+
     /// Sends one follower the log as far as this server's disk has it,
-    /// for as long as this server leads.
-    async fn send(self: Arc<Self>, state: Arc<State>, leading: Arc<Leading>, n: usize) {
+    /// for as long as this server leads and the follower is one.
+    async fn send(self: Arc<Self>, state: Arc<State>, leading: Arc<Leading>, follower: String) {
         use std::os::unix::fs::FileExt;
-        let follower = leading.followers[n].clone();
         let data = state.config.data_dir.clone();
         // Where the follower's copy ends, once it has said.
         let mut at: Option<(u64, u64)> = None;
         let mut forgotten = 0;
         loop {
-            if leading.stopped.load(Ordering::Relaxed) || leading.deposed.load(Ordering::Relaxed) {
+            if leading.stopped.load(Ordering::Relaxed) || leading.deposed.load(Ordering::Relaxed) || !leading.sent.lock().unwrap().sends_to(&follower) {
                 return;
             }
             let term = leading.term.load(Ordering::Relaxed);
@@ -652,7 +714,11 @@ impl Following {
                 _ => None,
             };
             let asked_where = matches!(ask, Follow::Lead) && at.is_none();
-            match self.ask(&state, &follower, &leading.name, term, &leading.history, ask).await {
+            let asked = self.ask(&state, &follower, &leading.name, term, &leading.history, ask).await;
+            if asked.is_ok() {
+                leading.sent.lock().unwrap().answered.insert(follower.clone(), Instant::now());
+            }
+            match asked {
                 Ok(position) if position.promised > term => {
                     // A copy has promised a later term: the database is
                     // another server's, or soon will be, or the asking
@@ -668,9 +734,7 @@ impl Following {
                     match sent_from {
                         Some((generation, offset, len)) if theirs == (generation, offset + len) => {
                             at = Some(theirs);
-                            let mut sent = leading.sent.lock().unwrap();
-                            sent.acked[n] = sent.acked[n].max(theirs);
-                            drop(sent);
+                            leading.sent.lock().unwrap().ack(&follower, theirs);
                             leading.acked.notify_all();
                         }
                         // It was not where this server took it to be.
@@ -683,11 +747,17 @@ impl Following {
                             let known = position.history == leading.history && position.generation >= oldest && theirs <= wanted && position.offset <= self.end_here(&state, &leading, position.generation);
                             at = Some(if known { theirs } else { (oldest, 0) });
                             if known {
-                                let mut sent = leading.sent.lock().unwrap();
-                                sent.acked[n] = sent.acked[n].max(theirs);
-                                drop(sent);
-                                leading.acked.notify_all();
+                                leading.sent.lock().unwrap().ack(&follower, theirs);
                             }
+                            // A copy of this history has all that is needed
+                            // of the files before the archive's newest
+                            // pages, which is none of them: a new follower
+                            // of a database that wrote nothing since its
+                            // last checkpoint has, by that, all there is.
+                            if let Some(layered) = state.engine.database(&leading.name).ok().and_then(|db| db.log_kept().1).filter(|_| position.history == leading.history) {
+                                leading.sent.lock().unwrap().ack(&follower, (layered, 0));
+                            }
+                            leading.acked.notify_all();
                         }
                         None => {}
                     }
@@ -699,6 +769,207 @@ impl Following {
                 }
             }
         }
+    }
+
+    /// Looks, now and then, after the copies of the logs of the
+    /// databases this server has, for as long as it has any whose log
+    /// others keep: a follower that has not answered for
+    /// `replace_after` is replaced by another server (`replace`), and
+    /// so is one that shares a zone with another copy where a server in
+    /// a zone none of them is in could have it instead (looked at only by
+    /// a server that says its zone). A server that leads no database's
+    /// log has nothing that wakes for it.
+    fn look_after_copies(self: &Arc<Self>, state: &Arc<State>) {
+        if self.looking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (following, state) = (self.clone(), Arc::downgrade(state));
+        self.runtime().spawn(async move {
+            // The zones are read from the catalog only now and then.
+            let mut zones_read: Option<Instant> = None;
+            loop {
+                tokio::time::sleep(LOOK_AFTER).await;
+                let Some(state) = state.upgrade() else { return };
+                let Some(cluster) = &state.cluster else { return };
+                let leading: Vec<Arc<Leading>> = following.leading.lock().unwrap().values().cloned().collect();
+                if leading.is_empty() {
+                    // None led any more: this ends, and is begun again
+                    // with the next.
+                    following.looking.store(false, Ordering::Release);
+                    if following.leading.lock().unwrap().is_empty() || following.looking.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    continue;
+                }
+                // Only by a server that says its zone: in a cluster that
+                // says none there is nothing to read.
+                let zones = match zones_read {
+                    _ if cluster.zone.is_empty() => None,
+                    Some(read) if read.elapsed() < ZONES_EVERY => None,
+                    _ => {
+                        zones_read = Some(Instant::now());
+                        let catalog = cluster.catalog.clone();
+                        tokio::task::spawn_blocking(move || catalog.zones()).await.ok().and_then(Result::ok)
+                    }
+                };
+                for leading in leading {
+                    let busy = leading.stopped.load(Ordering::Relaxed) || leading.deposed.load(Ordering::Relaxed) || leading.handed.load(Ordering::Relaxed) || leading.promised.load(Ordering::Relaxed) >= leading.term.load(Ordering::Relaxed);
+                    if busy || leading.replacing.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let (followers, lost) = {
+                        let sent = leading.sent.lock().unwrap();
+                        let lost: Vec<String> = sent.followers.iter().filter(|follower| sent.answered.get(*follower).is_none_or(|at| at.elapsed() > following.replace_after)).cloned().collect();
+                        (sent.followers.clone(), lost)
+                    };
+                    let out = match (&zones, lost.is_empty()) {
+                        (_, false) => lost,
+                        (Some(zones), true) => {
+                            let others: Vec<(String, String)> = zones.iter().filter(|(node, _)| *node != cluster.node).cloned().collect();
+                            crate::cluster::out_of_place(&cluster.zone, &followers, &others).into_iter().collect()
+                        }
+                        (None, true) => continue,
+                    };
+                    if out.is_empty() || leading.replacing.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
+                    let (replacing, state) = (following.clone(), state.clone());
+                    following.runtime().spawn(async move {
+                        if let Err(e) = replacing.replace(&state, &leading, &out, None).await {
+                            eprintln!("database: cluster: the copies of {:?} on {} could not be given to another server yet: {}", leading.name, out.join(" and "), e.message);
+                            // Not tried again at once: what kept it from
+                            // being done is still so for a while.
+                            tokio::time::sleep(replacing.replace_after.min(RETRY_MOST)).await;
+                        }
+                        leading.replacing.store(false, Ordering::Release);
+                    });
+                }
+            }
+        });
+    }
+
+    /// Gives the copies of the log of a database this server leads that
+    /// `out` names to other servers: `to` where it is given, which then
+    /// keep the log in their place, and else those `followers_for`
+    /// chooses of the servers that take a connection. Returns whether
+    /// the record names the new followers.
+    ///
+    /// The new ones are sent the log from the oldest file this server
+    /// has, which is all a copy needs, since the pages before it are in
+    /// the archive. Meanwhile a commit waits for half of the followers
+    /// the record names and half of those it is to name (`Sent::kept`),
+    /// so it is on a majority of either; and once every new one has all
+    /// that was answered before (so on a majority of the new ones too),
+    /// the record is written, in one write that a server taking the
+    /// database over at the same moment would make first or not at all.
+    /// Only then does a commit wait for the new ones alone. A follower
+    /// that is replaced while it lives finds its copy named by no record
+    /// when it next looks, and forgets it (`take_over`).
+    ///
+    /// What a move of a database to a server that is to keep its log
+    /// first (and then take it over) is built on: with `to`, that server.
+    pub(crate) async fn replace(self: &Arc<Self>, state: &Arc<State>, leading: &Arc<Leading>, out: &[String], to: Option<Vec<String>>) -> DbResult<bool> {
+        let Some(cluster) = &state.cluster else { return Ok(false) };
+        let (catalog, name) = (cluster.catalog.clone(), leading.name.clone());
+        let record = tokio::task::spawn_blocking(move || catalog.read(&name)).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?.map_err(io)?;
+        let followers = leading.sent.lock().unwrap().followers.clone();
+        // Not as this server leads it: the record was written meanwhile,
+        // and what it says is looked at again.
+        let Some(record) = record.filter(|record| record.node == cluster.node && record.loaded && !record.dropped && record.history == leading.history && record.followers == followers) else { return Ok(false) };
+        let kept: Vec<String> = followers.iter().filter(|follower| !out.contains(follower)).cloned().collect();
+        let joining = match to {
+            Some(to) => kept.iter().cloned().chain(to.into_iter().filter(|node| !kept.contains(node) && *node != cluster.node)).collect::<Vec<String>>(),
+            None => self.choose(state, &kept, &followers, followers.len()).await?,
+        };
+        let added: Vec<String> = joining.iter().filter(|node| !followers.contains(node)).cloned().collect();
+        if added.is_empty() || joining.len() < followers.len() {
+            return Err(DbError::new(ErrorCode::Unavailable, format!("no other server of the cluster takes a connection to keep the log of {:?} in their place", leading.name)));
+        }
+        let wanted = {
+            let mut sent = leading.sent.lock().unwrap();
+            sent.joining = Some(joining.clone());
+            for node in &added {
+                sent.answered.insert(node.clone(), Instant::now());
+            }
+            sent.wanted
+        };
+        for node in &added {
+            self.send_to(state, leading, node);
+        }
+        let given_up = |why: String| {
+            let mut sent = leading.sent.lock().unwrap();
+            sent.joining = None;
+            for node in &added {
+                sent.acked.remove(node);
+                sent.answered.remove(node);
+            }
+            drop(sent);
+            leading.acked.notify_all();
+            Err(DbError::new(ErrorCode::Unavailable, why))
+        };
+        // Until each new one has what was answered before it was sent
+        // anything; and in the meantime each has answered.
+        let began = Instant::now();
+        loop {
+            if leading.stopped.load(Ordering::Relaxed) || leading.deposed.load(Ordering::Relaxed) {
+                return given_up("the database is not this server's any more".to_string());
+            }
+            let (caught_up, silent) = {
+                let sent = leading.sent.lock().unwrap();
+                (added.iter().all(|node| sent.acked.get(node).is_some_and(|acked| *acked >= wanted)), added.iter().find(|node| sent.answered.get(*node).is_none_or(|at| at.elapsed() > self.replace_after)).cloned())
+            };
+            if caught_up {
+                break;
+            }
+            if let Some(node) = silent {
+                return given_up(format!("{node} took the copy, and has not answered since"));
+            }
+            if began.elapsed() > CATCH_UP_MOST {
+                return given_up(format!("{} did not have the log in {} s", added.join(" and "), CATCH_UP_MOST.as_secs()));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let next = Record { epoch: record.epoch + 1, followers: joining.clone(), ..record.clone() };
+        let (catalog, name, written) = (cluster.catalog.clone(), leading.name.clone(), next.clone());
+        let won = tokio::task::spawn_blocking(move || catalog.swap(&name, record.epoch, &written)).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?;
+        if !matches!(won, Ok(true)) {
+            return given_up("its record was written meanwhile".to_string());
+        }
+        {
+            let mut sent = leading.sent.lock().unwrap();
+            sent.followers = joining.clone();
+            sent.joining = None;
+            sent.acked.retain(|node, _| joining.contains(node));
+            sent.answered.retain(|node, _| joining.contains(node));
+        }
+        leading.acked.notify_all();
+        let gone: Vec<&String> = followers.iter().filter(|follower| !joining.contains(follower)).collect();
+        eprintln!("database: cluster: the log of {:?} is kept on {} in place of {}", leading.name, added.join(" and "), gone.iter().map(|node| node.as_str()).collect::<Vec<_>>().join(" and "));
+        Ok(true)
+    }
+
+    /// `count` servers to keep the log of a database this server is to
+    /// lead, as `followers_for` chooses them: `kept` first where their
+    /// zones allow, and else of the servers that are neither `kept` nor
+    /// `not` those that take a connection now, since a server killed for
+    /// good is still on the cluster's list.
+    async fn choose(&self, state: &Arc<State>, kept: &[String], not: &[String], count: usize) -> DbResult<Vec<String>> {
+        let Some(cluster) = &state.cluster else { return Ok(Vec::new()) };
+        let catalog = cluster.catalog.clone();
+        let nodes = tokio::task::spawn_blocking(move || catalog.zones()).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?.map_err(io)?;
+        let mut open = tokio::task::JoinSet::new();
+        for (node, _) in nodes.iter().filter(|(node, _)| *node != cluster.node && !kept.contains(node) && !not.contains(node)) {
+            let node = node.clone();
+            open.spawn(async move { (tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(node.as_str())).await.is_ok_and(|connected| connected.is_ok()), node) });
+        }
+        let mut reached = Vec::new();
+        while let Some(Ok((up, node))) = open.join_next().await {
+            if up {
+                reached.push(node);
+            }
+        }
+        let candidates: Vec<(String, String)> = nodes.into_iter().filter(|(node, _)| kept.contains(node) || reached.contains(node)).collect();
+        Ok(crate::cluster::followers_for(&cluster.zone, count, kept, &candidates))
     }
 
     /// What a primary does when a copy has promised a term later than
@@ -839,7 +1110,7 @@ impl Following {
             return Ok(false);
         }
         let dir = self.copy_dir(name);
-        let (term, mine) = {
+        let (term, mine, holds) = {
             let mut copies = self.copies.lock().unwrap();
             let Some(copy) = copies.get_mut(name) else { return Ok(false) };
             // Heard from meanwhile.
@@ -848,8 +1119,8 @@ impl Following {
             }
             copy.promised = copy.promised.max(record.term) + 1;
             save(&dir, copy).map_err(io)?;
-            let end = if copy.history == record.history { end_of(&dir) } else { (0, 0) };
-            (copy.promised, end)
+            let holds = copy.history == record.history;
+            (copy.promised, if holds { end_of(&dir) } else { (0, 0) }, holds)
         };
         // The others that keep it: the server that has it, and the
         // other follower.
@@ -869,8 +1140,14 @@ impl Following {
                 _ => {}
             }
         }
-        // With its own, more than half of the copies there are.
-        if (promised.len() + 1) * 2 <= others.len() + 1 {
+        // With its own, more than half of the copies there are; or its
+        // own alone, of the history the record names, where an operator
+        // has said so of this very record (`database last-copy`): the
+        // others are lost, and what this copy lacks of what they held
+        // is lost with them.
+        let majority = (promised.len() + 1) * 2 > others.len() + 1;
+        let alone = !majority && holds && record.alone();
+        if !majority && !alone {
             return Ok(false);
         }
         // What the most advanced of them holds beyond this copy.
@@ -882,7 +1159,19 @@ impl Following {
         // and is told by this server that it is taking the database up
         // from before the record is written until it is taken up.
         let _arriving = crate::cluster::Cluster::arrive(state, name);
-        let followers: Vec<String> = others.clone();
+        // Those that kept it, which hold its log, to keep the next
+        // history's; taken up alone, those that answered and others in
+        // place of the lost ones.
+        let followers: Vec<String> = match alone {
+            false => others.clone(),
+            true => {
+                let answered: Vec<String> = promised.iter().map(|(node, _)| node.clone()).collect();
+                self.choose(state, &answered, &others, others.len()).await?
+            }
+        };
+        if alone {
+            eprintln!("database: cluster: {name:?} is taken up from the copy of its log on this server alone, as an operator said: a commit the lost copies held and this one did not is lost");
+        }
         let claim = Record { epoch: record.epoch + 1, node: me.clone(), loaded: false, term, followers, ..record.clone() };
         let (catalog, wanted, claimed) = (cluster.catalog.clone(), name.to_string(), claim.clone());
         let won = tokio::task::spawn_blocking(move || catalog.swap(&wanted, record.epoch, &claimed)).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?.map_err(io)?;
@@ -978,16 +1267,16 @@ mod tests {
             name: "shop--0".into(),
             history: "h".into(),
             term: AtomicU64::new(1),
-            followers: (0..followers).map(|n| format!("node-{n}")).collect(),
             began: (1, 0),
             heard: Mutex::new(Instant::now()),
-            sent: Mutex::new(Sent { wanted: (1, 0), ends: BTreeMap::new(), acked: vec![(0, 0); followers] }),
+            sent: Mutex::new(Sent::new((1, 0), (0..followers).map(|n| format!("node-{n}")).collect())),
             acked: Condvar::new(),
             more: tokio::sync::Notify::new(),
             deposed: AtomicBool::new(false),
             handed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             promised: AtomicU64::new(0),
+            replacing: AtomicBool::new(false),
         })
     }
 
@@ -1007,7 +1296,7 @@ mod tests {
     }
 
     fn ack(leading: &Arc<Leading>, follower: usize, at: (u64, u64)) {
-        leading.sent.lock().unwrap().acked[follower] = at;
+        leading.sent.lock().unwrap().acked.insert(format!("node-{follower}"), at);
         leading.acked.notify_all();
     }
 
@@ -1033,6 +1322,44 @@ mod tests {
         assert!(!answered(&one, 1, 10).1);
         let alone = leading(0);
         assert!(answered(&alone, 1, 10).1);
+    }
+
+    // R-O30. While a follower is replaced, a commit waits for one of the
+    // two followers the record names and one of the two it is to name:
+    // whichever names them when a server would take the database over,
+    // a majority of its copies has the commit. With both followers lost,
+    // only the new ones, once the record names them.
+    #[test]
+    fn while_a_follower_is_replaced_a_commit_waits_for_a_majority_of_both() {
+        let two = leading(2);
+        two.sent.lock().unwrap().joining = Some(vec!["node-0".into(), "node-9".into()]);
+        let (told, done) = answered(&two, 1, 100);
+        assert!(!done);
+        // The one being replaced has it, and the new one does not: a
+        // majority of the copies the record names, not of those it is to.
+        ack(&two, 1, (1, 100));
+        assert!(told.recv_timeout(Duration::from_millis(150)).is_err(), "only the follower that goes has it");
+        two.sent.lock().unwrap().acked.insert("node-9".into(), (1, 100));
+        two.acked.notify_all();
+        told.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        // The one that stays has it: one of each.
+        let (told, done) = answered(&two, 1, 200);
+        assert!(!done);
+        ack(&two, 0, (1, 200));
+        told.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        // Both followers lost: nothing is answered until the record
+        // names the new ones.
+        let lost = leading(2);
+        lost.sent.lock().unwrap().joining = Some(vec!["node-8".into(), "node-9".into()]);
+        lost.sent.lock().unwrap().acked.insert("node-9".into(), (1, 100));
+        assert!(!answered(&lost, 1, 100).1);
+        {
+            let mut sent = lost.sent.lock().unwrap();
+            sent.followers = sent.joining.take().unwrap();
+        }
+        lost.acked.notify_all();
+        assert!(answered(&lost, 1, 100).1);
+        assert!(!lost.sent.lock().unwrap().sends_to("node-0") && lost.sent.lock().unwrap().sends_to("node-8"));
     }
 
     // A primary that has promised its own term to a server that would
@@ -1120,7 +1447,7 @@ mod tests {
         let history = database_engine::archive::history_name("shop", &db.store().meta().uuid);
         let access = crate::access::Access::load(Path::new("/a-directory-that-is-not-there")).unwrap();
         let state = Arc::new(State::of(engine, access, crate::ServerConfig::new(&dir, "")));
-        let following = Following::new(&dir, Duration::from_millis(200)).unwrap();
+        let following = Following::new(&dir, Duration::from_millis(200), Duration::from_secs(30)).unwrap();
         let mut led = Arc::try_unwrap(leading(2)).ok().unwrap();
         (led.name, led.history) = ("shop".into(), history.clone());
         led.sent.lock().unwrap().wanted = newest;
@@ -1139,7 +1466,7 @@ mod tests {
     fn a_copy_keeps_what_its_primary_sends_and_no_other() {
         let dir = std::env::temp_dir().join(format!("database-follow-test-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let following = Following::new(&dir, Duration::from_millis(200)).unwrap();
+        let following = Following::new(&dir, Duration::from_millis(200), Duration::from_secs(30)).unwrap();
         let append = |term: u64, history: &str, generation: u64, offset: u64, bytes: &[u8]| position(following.answer_as_copy("shop--0", term, history, Follow::Append { generation, offset, bytes: bytes.to_vec() }));
         let at = |position: &Position| (position.promised, position.history.clone(), position.generation, position.offset);
         assert_eq!(at(&append(1, "h", 3, 0, b"abcd")), (1, "h".into(), 3, 4));
@@ -1170,7 +1497,7 @@ mod tests {
         assert_eq!(at(&append(2, "h", 4, 4, b"kept")), (2, "h".into(), 4, 8));
         // What is promised and held is there after a stop.
         drop(following);
-        let following = Following::new(&dir, Duration::from_millis(200)).unwrap();
+        let following = Following::new(&dir, Duration::from_millis(200), Duration::from_secs(30)).unwrap();
         assert_eq!(at(&position(following.answer_as_copy("shop--0", 2, "h", Follow::Lead))), (2, "h".into(), 4, 8));
         // Files that are needed no more go; another history's log
         // begins with nothing of this one's.
@@ -1187,3 +1514,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

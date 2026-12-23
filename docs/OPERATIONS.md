@@ -39,6 +39,8 @@ database create --shards <n> <name>  a database split into n shards (see "A shar
 database shard --shards <n> [--key <table>=<columns>]... [--reference <table>]... <name>
                                      make a database sharded where it is, or split its shards
                                      until it has n (see "From one process to a sharded database")
+database last-copy <name> [--yes]    take a part whose log is left on one server up from that copy
+                                     alone; without --yes, say what it risks (see "Its log on three servers")
 ```
 
 ## The server
@@ -314,6 +316,8 @@ database detach <name>               let a database go from this server
 | `DATABASE_PAGES_MB` | `0` | how much of its databases' pages a server keeps on its own volume, of those the archive holds too: past that, the pages not read lately are let go, and read from the archive when next asked for (see "A database larger than its server"); `0`: all of them |
 | `DATABASE_BALANCE_SECONDS` | `5` | how often a server counts the requests it answers, says so in the catalog, and gives some of its databases to the server that answers the fewest where it answers far more than the others ("Servers spread what they are asked by themselves"); `0`: never, and nothing is given to it for answering few |
 | `DATABASE_COPIES` | `3` | on how many servers the log of each part of a sharded database is kept, where the cluster has three or more when the database is made: the server that has the part and two others ("Its log on three servers"). `1`: on its own only, as any database's. It is read by the server that makes the database, and holds for that database from then on |
+| `DATABASE_ZONE` | (none) | the zone this server is in: whatever its servers fail together with, a building, a rack, a cloud's zone. The three copies of a part's log go to three zones where the cluster has servers in three ("Its log on three servers") |
+| `DATABASE_REPLACE_SECONDS` | `30` | how long a server that keeps a copy of a part's log goes without answering the part's server before another server is given the copy in its place; 1 to 86400 |
 
 A server built without the feature and given `DATABASE_CLUSTER` does
 not start, and says how it is built with.
@@ -627,21 +631,78 @@ shop--0	10.0.0.4:5432, its log also on 10.0.0.5:5432 and 10.0.0.6:5432
   was waiting there, the commit is answered as failed, and the log
   says that the copy is handed over when the server next starts: until
   then the server has the files, and answers nobody from them.
-- **With one of the three gone**, commits go on with the two that are
-  left, and wait for both of them. **With two gone**, the part's
-  writes wait until one is back: a single copy is never taken for the
-  whole log. If the two that are gone include the part's primary and
-  they do not come back, `database attach --force` takes the part as
-  the archive has it, as for any database.
 - **Three seconds** is how long a follower waits; it is not a setting.
   A follower that has only lost its own way to the primary gets no
   word from the other copy, which still hears the primary, and takes
   nothing over.
+- **A follower that does not answer for `DATABASE_REPLACE_SECONDS`**
+  (30) is replaced, with nobody acting. The part's server chooses
+  another that takes a connection and keeps no copy of the part yet,
+  and sends it the log from the oldest file it has: the log since the
+  archive last took the part's pages, a few megabytes, since the pages
+  are in the archive. Meanwhile a commit waits for one of the old two
+  and one of the new two, which with one follower gone is the one that
+  is left. Once the new one has everything that was answered before
+  it began, the part's record names it in place of the old one, and
+  the server logs `the log of "shop--0" is kept on <new> in place of
+  <old>`. In a test with five servers and the database written to all
+  the while, every part was on three servers again 5.1 to 6.1 seconds
+  after a follower was killed and its volume removed, at
+  `DATABASE_REPLACE_SECONDS=2` (`PERFORMANCE.md`, "When a server is
+  lost for good"). A server
+  that stops in good order is replaced the same way if it stays away
+  that long; one that comes back after it was replaced finds that no
+  record names it a follower, and removes its copy. In a cluster of
+  three servers there is nobody to give the copy to, and the part goes
+  on with two, as before.
+- **With one of the three gone**, until it is replaced, commits go on
+  with the two that are left, and wait for both of them. **A second
+  loss after the replacement** still leaves a majority: two of the
+  three, one of them the new follower, which takes the part over with
+  every answered commit as above if the second loss was the primary.
+- **A primary whose two followers are both lost** replaces both. It
+  answers nothing until the new ones have its whole log and the record
+  names them, and loses nothing: every commit it answered is on its
+  own disk.
+- **A follower left alone**, its primary and the other follower lost
+  together, is not used by itself: writes to the part wait until one
+  of the two is back, however long that is, because the one copy may
+  lack a commit that the two lost ones held. If they are lost for good,
+  an operator says so with `database last-copy`. Run as `database
+  where` is (it reads `DATABASE_CLUSTER`), it looks at each part of the
+  database it is given, or at the one part, and says for each what
+  taking it up from that one copy would lose:
+
+  ```text
+  $ database last-copy shop
+  shop--0: of the servers that keep its log (10.0.0.4:5432, 10.0.0.5:5432, 10.0.0.6:5432), only 10.0.0.6:5432 takes a connection. Taken up from 10.0.0.6:5432's copy alone, it keeps every commit that copy has, and loses any that was answered once 10.0.0.4:5432 and 10.0.0.5:5432 had it and 10.0.0.6:5432 did not yet. If 10.0.0.4:5432 or 10.0.0.5:5432 is not lost but only cut off from here, what it answered meanwhile is lost too, and it serves the part no more once it hears of this.
+  shop--1: 3 of the servers that keep its log take a connection (...): it is taken over, or its lost copy given to another server, with nobody acting
+  Nothing was changed. Run again with --yes to take each such part up from its last copy.
+  ```
+
+  With `--yes` it writes into each such part's record that its one
+  copy may be taken up alone, and that follower takes the part over
+  within a few seconds, choosing two other servers to keep its log.
+  What it writes is said of that record only: if the part's record
+  changes first, nothing is taken. Where no server that kept the log
+  takes a connection, it says so and changes nothing; `database
+  attach --force` then takes the part as the archive has it. Nothing
+  here happens by itself.
+- **Zones.** Each server says its zone (`DATABASE_ZONE`) in its file in
+  the catalog. The followers of a part are chosen in zones that none of
+  its copies is in yet, where there are such servers, so with servers
+  in three zones every part's three copies are in three, and the loss
+  of a zone leaves each part a majority. A part whose copies share a
+  zone while a server of a zone they are not in is there, as when the
+  third zone's servers come after the database was made, gives the
+  copy to that server as a lost one is given, within half a minute.
+  With fewer than three zones the copies are on three servers in as
+  many zones as there are. A server that says no zone does not look
+  again every half minute.
 
 What is not built: a database that is not sharded has no followers,
 and neither has a sharded database made while the cluster had fewer
-than three servers, or by a server told `DATABASE_COPIES=1`. A follower that is gone for good is not replaced by
-another server: the part goes on with two copies. The servers send
+than three servers, or by a server told `DATABASE_COPIES=1`. The servers send
 one another the logs as they ask one another anything: as the
 administrator, under TLS where the cluster has a certificate.
 
