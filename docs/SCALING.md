@@ -1333,9 +1333,10 @@ with the same cases as tests and shown against a cluster to reach that
 shard alone. A read so sent is the request the Rust client sends, and
 costs the shard's server what it does. Their transactions are run on
 the shards as the Rust client runs them: begun on each shard a
-statement comes to, the savepoints that stand given to a shard reached
-later, committed on one shard there or sealed on each and committed by
-the database, and run again as the Rust client's are, up to 24 runs;
+statement comes to, with that statement in the same round trip
+(`Shard::BeginWith`), the savepoints that stand given to a shard reached
+later, committed on one shard there or sealed on every shard at once and
+committed by the database, and run again as the Rust client's are, up to 24 runs;
 each client has the Rust client's cases as tests and one against a
 cluster that shows a transaction's statements reaching their shards
 alone and committing on all of them or on none. G8 is met in every

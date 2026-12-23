@@ -1164,15 +1164,20 @@ which sends it on. A shard that has been split since says so, and the
 client reads the map again and sends that statement the long way once.
 Every client begins a transaction on each shard it comes to, and sends
 each statement of it straight to its shard, so a statement inside a
-transaction is one round trip as well. One that stayed on one shard
-commits there; one that came to several seals its part on each and is
-committed by the server it is connected to, in one request more. A
-shard that has been split since the transaction began says so, and the
-transaction conflicts, to be run again by the map as it is now. A shard
-whose server let it go since the client last used it (a move does)
-closed the connections kept to it: the transaction's beginning there,
-refused so with `Connection`, is sent once more on a new connection,
-which finds the shard where it is now. The
+transaction is one round trip as well. The beginning on a shard goes
+with the transaction's first statement there, in the same round trip,
+unless savepoints stand, which the shard is given first, or the
+transaction only reads. One that stayed on one shard commits there; one
+that came to several seals its part on each, all at once, and is
+committed by the server it is connected to, in one request more; a
+rollback, and a savepoint, go to every shard at once too. A shard that
+has been split since the transaction began says so, and the transaction
+conflicts, to be run again by the map as it is now. A shard whose server
+let it go since the client last used it (a move does) closed the
+connections kept to it: the transaction's beginning there, refused so
+with `Connection`, is sent once more on a new connection, which finds
+the shard where it is now; what went with it was undone with the
+connection. The
 other clients' names for the
 four requests: `createShardedDatabase`, `createShardedTable`,
 `createReferenceTable` and `shardDatabase` in TypeScript, Java and

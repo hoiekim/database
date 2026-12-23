@@ -3422,40 +3422,44 @@ machine, not the number of writers, sets that rate.
 
 Every client runs a transaction of a sharded database on its shards
 itself, as the Rust client did first: it begins the transaction on each
-shard a statement comes to (`Shard::Begin`), sends each statement
+shard a statement comes to, with that statement in the same round trip
+(`Shard::BeginWith`, protocol version 12), sends each later statement
 straight there, and commits on one shard there or, on several, seals
-each part (`Shard::Seal`) and asks the database to commit them
+every part at once (`Shard::Seal`) and asks the database to commit them
 (`Shard::Commit`). Before, the TypeScript, Python, Go, Java, C# and C++
 clients sent every statement of a transaction to the server they were
 connected to, which did all that on their behalf over connections of
-its own. `bench/clients/across.py` measured both, each client of `main`
-against the same client with this change: one connection, 2,000
-transactions one after another after 300 to warm up, three rounds taken
-in turn and the middle given. Two shapes: one that reads two accounts
-in two shards and writes both, and one that reads and writes one
-account. Swift was not measured (no toolchain on the machine); it sends
-the same requests. The machine is the 4-core one of "Against rqlite",
-with the servers, the router and the client on its cores, release
-builds, `DATABASE_BALANCE_SECONDS=0` so that no shard moved during a
-round.
+its own; the Rust client began each shard in a round trip of its own
+and sealed the shards one after another.
+
+`bench/clients/across.py` measured it: each client of `main`, against a
+server built from `main`, and the same client with this change, against
+a server built with it; one connection, 2,000 transactions one after
+another after 300 to warm up, five rounds taken in turn and the middle
+given. Two shapes: one that reads two accounts in two shards and writes
+both, and one that reads and writes one account. Swift was not measured
+(no toolchain on the machine); it sends the same requests. The machine
+is the 4-core one of "Against rqlite", with the servers, the router and
+the client on its cores, release builds, `DATABASE_BALANCE_SECONDS=0` so
+that no shard moved during a round.
 
 ```sh
-python3 bench/clients/across.py --server target/release/database --checkout before=<main> --checkout after=.
-python3 bench/clients/across.py --server target/release/database --servers 2 --checkout before=<main> --checkout after=.
+python3 bench/clients/across.py --server target/release/database --server-of before=<main's server> --checkout before=<main> --checkout after=. --rounds 5
+python3 bench/clients/across.py --server target/release/database --server-of before=<main's server> --checkout before=<main> --checkout after=. --rounds 5 --servers 2
 ```
 
-One server with all four shards, the client connected to it: the
-median of a transaction, before → after, and the CPU the server spent on
-one.
+One server with all four shards, the client connected to it: the median
+of a transaction, before → after, and the CPU the server spent on one.
 
 | Client | two shards | its server | one shard | its server |
 |---|---:|---:|---:|---:|
-| TypeScript | 1,400 → 1,631 µs | 1,204 → 1,204 µs | 321 → 321 µs | 157 → 122 µs |
-| Python | 1,342 → 1,603 µs | 1,083 → 1,070 µs | 335 → 360 µs | 135 → 109 µs |
-| Go | 1,201 → 1,247 µs | 1,091 → 1,030 µs | 262 → 244 µs | 139 → 109 µs |
-| Java | 1,282 → 1,333 µs | 1,187 → 1,113 µs | 238 → 233 µs | 139 → 109 µs |
-| C# | 1,401 → 1,402 µs | 1,109 → 1,061 µs | 380 → 408 µs | 157 → 126 µs |
-| C++ | 1,303 → 1,346 µs | 1,204 → 1,165 µs | 232 → 220 µs | 135 → 109 µs |
+| Rust | 1,486 → 1,396 µs (0.94) | 1,313 → 1,335 µs | 230 → 200 µs | 117 → 109 µs |
+| TypeScript | 1,811 → 1,924 µs (1.06) | 1,543 → 1,504 µs | 381 → 371 µs | 191 → 143 µs |
+| Python | 1,887 → 2,092 µs (1.11) | 1,522 → 1,543 µs | 412 → 369 µs | 183 → 122 µs |
+| Go | 1,792 → 1,887 µs (1.05) | 1,617 → 1,609 µs | 328 → 257 µs | 183 → 122 µs |
+| Java | 1,490 → 1,490 µs (1.00) | 1,378 → 1,352 µs | 307 → 274 µs | 183 → 135 µs |
+| C# | 1,712 → 1,704 µs (1.00) | 1,400 → 1,365 µs | 450 → 416 µs | 196 → 139 µs |
+| C++ | 1,499 → 1,538 µs (1.03) | 1,422 → 1,430 µs | 280 → 216 µs | 174 → 113 µs |
 
 Two servers behind a router, the shards spread over them, the client
 connected through the router: the same, the CPU that of both servers
@@ -3463,44 +3467,45 @@ and the router.
 
 | Client | two shards | the servers | one shard | the servers |
 |---|---:|---:|---:|---:|
-| TypeScript | 2,446 → 2,153 µs | 2,083 → 1,678 µs | 712 → 544 µs | 504 → 300 µs |
-| Python | 2,629 → 2,415 µs | 2,113 → 1,739 µs | 656 → 586 µs | 457 → 270 µs |
-| Go | 1,818 → 2,141 µs | 1,630 → 1,774 µs | 607 → 434 µs | 448 → 283 µs |
-| Java | 1,809 → 2,076 µs | 1,670 → 1,809 µs | 638 → 467 µs | 509 → 296 µs |
-| C# | 2,031 → 2,475 µs | 1,696 → 1,904 µs | 627 → 665 µs | 335 → 313 µs |
-| C++ | 1,953 → 2,064 µs | 1,800 → 1,822 µs | 545 → 398 µs | 443 → 274 µs |
+| Rust | 2,084 → 1,922 µs (0.92) | 1,874 → 1,813 µs | 396 → 317 µs | 274 → 222 µs |
+| TypeScript | 2,025 → 2,158 µs (1.07) | 1,752 → 1,778 µs | 620 → 483 µs | 457 → 265 µs |
+| Python | 2,043 → 2,110 µs (1.03) | 1,670 → 1,643 µs | 497 → 456 µs | 278 → 226 µs |
+| Go | 2,134 → 1,915 µs (0.90) | 1,930 → 1,700 µs | 436 → 382 µs | 317 → 226 µs |
+| Java | 1,756 → 1,699 µs (0.97) | 1,665 → 1,561 µs | 549 → 404 µs | 457 → 248 µs |
+| C# | 1,989 → 1,906 µs (0.96) | 1,613 → 1,552 µs | 656 → 512 µs | 417 → 222 µs |
+| C++ | 1,679 → 1,671 µs (1.00) | 1,574 → 1,596 µs | 392 → 326 µs | 278 → 217 µs |
 
 **On one shard** a transaction now costs what it costs on any
-database: its server spends a fifth less on it with one server (109 to
-126 µs against 135 to 157), and the servers about two fifths less
-with two (0.58 to 0.63 of it; 0.93 for C#), where the server the
-client was connected to no longer carries it; and with two servers it
-takes 0.7 to 0.9 of the time in every client but C#, whose figure was
-1.06.
+database, in one round trip less than before: the begin goes with its
+first statement. Its server spends a quarter to a third less on it with
+one server (Rust, which began a shard in its own round trip before,
+0.93 of it), and the servers a fifth to a half less with two; it takes
+0.74 to 0.97 of the time.
 
-**On two shards** it is about even, and which way depends on the
-client and on where the shards are. The client makes nine round trips
-where it made five: a beginning and a seal on each shard, which the
-server that carried the transaction made for it inside its own process
-or to another server directly. With one server those are cheap for it,
-and the TypeScript and Python clients, which spend more of their own
-time on each round trip, take 1.16 and 1.19 times as long; the others
-1.00 to 1.05. With two servers the hop the server made is gone and the
-servers spend less for the TypeScript and Python clients (0.81 and
-0.82), which then take 0.88 and 0.92 of the time; for Go, Java, C# and
-C++, whose own round trips are cheap, the four more through the router
-cost more than the hop saved: 1.06 to 1.22 of the time, and 1.01 to
-1.12 of the servers' CPU. The router is on the same cores as the
-servers here, so each round trip through it costs them CPU that a
-separate router would not. These figures move by a tenth from run to
-run: earlier runs of the two-server case on the same machine, with
-balancing on, gave the TypeScript client 0.92 to 0.99 of the time on
-two shards, and the Python client 1.10 once.
+**On two shards** the client makes six round trips one after another,
+where the server that carried the transaction made five for it: the
+two statements on each shard, the first of each with its shard's
+begin, the seals of both at once, and the commit. Before this change it
+made nine. The servers spend about what they did (0.94 to 1.02 of it,
+0.88 for Go with two servers). Where a client's own round trip is cheap
+the transaction now takes no longer than it did: Rust 0.92 to 0.94,
+Java, C# and C++ 0.96 to 1.03, and Go 0.90 with two servers. The sixth
+round trip, the seals, must come back before the commit can go, since
+the commit names their tickets; it is the one the server used to make
+inside its own process, and a client that spends more of its own time on
+each round trip pays it: Python 1.11 with one server and 1.03 with two,
+TypeScript 1.06 and 1.07, Go 1.05 with one. These figures move by about
+a twentieth from run to run: other runs on the same machine gave
+TypeScript 0.99 and 1.01 with one server, Go 1.03, and Python 1.05 to
+1.13, the last before its client read each answer in as few reads as
+the socket allowed (two a frame before, one an answer or less after).
+Python stays above 1.00 with one server in every run.
 
-What would take the two-shard case past the old path everywhere is
-fewer round trips: the beginning sent with a shard's first statement,
-and the seals sent to all the shards at once rather than one after
-another. Neither is built, in this client or the Rust one.
+What would take every client below the old path is the seals sent with
+the commit, in the same round trip: a ticket given out when the shard
+begins, and a shard that waits, while the transaction is still open on
+its connection, for a seal that is on its way. That is a change to how
+a shard runs its part of the order's entry, and is not built.
 
 ### A server added under load
 
@@ -3876,7 +3881,7 @@ BENCH_TLS=1 BENCH_WORKLOADS=session ./target/release/bench --only ours   # this 
 ./target/release/bench-standard --ycsb --only ours,postgres   # YCSB A, B, C, F: BENCH_YCSB_RECORDS and BENCH_YCSB_OPERATIONS (100,000)
 BENCH_TPCC_BATCH=1 ./target/release/bench-standard --tpcc --only ours   # TPC-C's writing transactions sent to this server as batches
 ./target/release/bench-standard --order   # transactions across shards, on a model of the cluster's order: see BENCH_ORDER_* in bench/src/bin/bench-standard/order.rs
-python3 bench/clients/across.py --server <a server built with cluster> --checkout before=<a checkout> --checkout after=.   # what a transaction across shards costs each client: --servers 2 for two behind a router
+python3 bench/clients/across.py --server <a server built with cluster> --server-of before=<that checkout's server> --checkout before=<a checkout> --checkout after=.   # what a transaction across shards costs each client: --servers 2 for two behind a router
 ./target/release/bench --accounts      # one user's account list, over the rows and from a summary index
 BENCH_SERVER_LOG=server.log ./target/release/bench --only ours
 BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each server on one CPU, under 256 MB
