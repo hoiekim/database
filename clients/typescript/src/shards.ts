@@ -10,8 +10,9 @@
 // each table decide a row's shard, and from then on sends a statement
 // that names those columns straight to its shard: it then costs what it
 // costs on any database. Whatever names no one shard still goes to a
-// server that answers for the whole database, and so does every
-// statement of a transaction.
+// server that answers for the whole database. A transaction is begun on
+// each shard a statement of it comes to, and its statements go straight
+// to their shards too (`Across`, below).
 //
 // A shard that is sent a row that is not its own, or a statement for
 // rows by a key that is not its own, refuses it (`ErrorCode.WrongShard`):
@@ -25,7 +26,7 @@
 
 import type * as ast from "./ast.js";
 import { Writer, putValue } from "./codec.js";
-import type { Pool } from "./conn.js";
+import type { Lease, Pool } from "./conn.js";
 import { DbError, ErrorCode } from "./errors.js";
 import type { WireValue } from "./values.js";
 
@@ -645,6 +646,19 @@ export class Shards {
     return one(route);
   }
 
+  /**
+   * Where a statement of a transaction is to run: the shard that holds
+   * every row it names, or `first` (else any shard) for what reads only
+   * tables every shard holds whole; `null` where it is for several shards
+   * or for all of them.
+   */
+  async shardInTransaction(request: ast.Request, first: number | null): Promise<number | null> {
+    const map = await this.current();
+    const route = map.route(request);
+    if (route.kind === "any") return first ?? this.next++ % map.bits.length;
+    return one(route);
+  }
+
   /** The connections to shard `n`, the database `<database>--<n>`, made as those to the database itself are. */
   pool(n: number): Pool {
     let pool = this.pools.get(n);
@@ -659,4 +673,201 @@ export class Shards {
   clear(): void {
     for (const pool of this.pools.values()) pool.clear();
   }
+}
+
+function failedBefore(): DbError {
+  return new DbError(ErrorCode.TransactionAborted, "an earlier statement failed: the transaction can only be rolled back");
+}
+
+function unexpected(what: string): DbError {
+  return new DbError(ErrorCode.Internal, `a shard gave an unexpected answer to ${what}`);
+}
+
+/**
+ * A transaction of a sharded database: begun on each shard a statement
+ * of it comes to, with the one clock, and ended on all of them at once.
+ *
+ * A statement inside it names its shard, or reads tables every shard
+ * holds whole. A transaction that stays on one shard is that shard's,
+ * and commits there as on any database. One that came to several
+ * commits through the database's order: each shard **seals** its part
+ * (ends it without committing, keeping its requests), and a server that
+ * answers for the database has every shard run its part again at one
+ * place in the order, where each request must answer as it did.
+ */
+export class Across {
+  /** What `now()` reads in it, once it has begun somewhere. */
+  private time: bigint | null = null;
+  /** The shards it has begun on, each with the connection it holds, in the order it came to them. */
+  private readonly open: [number, Lease][] = [];
+  /** The savepoints that stand, the oldest first: a shard it comes to later is given them before anything else. */
+  private readonly savepoints: string[] = [];
+  /** It was refused a second shard, as its first shard's only writer: it can only be ended, and nothing of it takes effect. */
+  private refused = false;
+  /** A statement of it failed: only a rollback is left. */
+  private failed = false;
+
+  constructor(
+    private readonly shards: Shards,
+    private readonly whole: Pool,
+    private readonly txn: ast.TxnKind,
+    private readonly lockWaitMs: bigint,
+  ) {}
+
+  /** Whether it has begun on more than one shard. */
+  get spans(): boolean {
+    return this.open.length > 1;
+  }
+
+  /** The shard a request of the transaction is for. */
+  private async shardFor(request: ast.Request): Promise<number> {
+    if (request.kind === "ddl") throw new DbError(ErrorCode.InvalidRequest, "the tables of a sharded database are changed outside a transaction");
+    const shard = await this.shards.shardInTransaction(request, this.open[0]?.[0] ?? null);
+    if (shard === null) {
+      throw new DbError(
+        ErrorCode.InvalidRequest,
+        "inside a transaction on a sharded database a statement names the shard key of its rows, or reads only reference tables: this one is for several shards, or for all of them. Send it on its own, or in a batch",
+      );
+    }
+    return shard;
+  }
+
+  /** The transaction's connection to a shard, begun there if it has not been. */
+  private async on(shard: number): Promise<Lease> {
+    const open = this.open.find(([n]) => n === shard);
+    if (open !== undefined) return open[1];
+    if (this.txn === "exclusive" && this.open.length > 0) {
+      this.refused = true;
+      throw new DbError(
+        ErrorCode.SeveralShards,
+        "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards",
+      );
+    }
+    const lease = await this.shards.pool(shard).acquire();
+    try {
+      if (this.txn === "optimistic") {
+        const answer = await lease.conn.call({ kind: "shard", shard: { kind: "begin", at: this.time } });
+        if (answer.kind !== "time") throw unexpected("the beginning of a transaction");
+        this.time = answer.micros;
+      } else {
+        const answer = await lease.conn.call({ kind: "begin", txn: this.txn, lockWaitMs: this.lockWaitMs });
+        if (answer.kind !== "ok") throw unexpected("the beginning of a transaction");
+      }
+      lease.held = true;
+      for (const name of this.savepoints) await lease.conn.call({ kind: "savepoint", name });
+    } catch (e) {
+      // Still held, the connection is closed, and the shard ends what it began.
+      lease.release();
+      throw e;
+    }
+    this.open.push([shard, lease]);
+    return lease;
+  }
+
+  /** A savepoint made, gone back to or let go of: on every shard the transaction has begun on. */
+  private async savepoint(request: ast.Request & { kind: "savepoint" | "rollback_to" | "release" }): Promise<ast.Response> {
+    if (request.kind === "savepoint") {
+      this.savepoints.push(request.name);
+    } else {
+      const at = this.savepoints.lastIndexOf(request.name);
+      if (at < 0) throw new DbError(ErrorCode.NotFound, `no savepoint ${JSON.stringify(request.name)}`);
+      this.savepoints.length = request.kind === "rollback_to" ? at + 1 : at;
+    }
+    for (const [, lease] of this.open) await lease.conn.call(request);
+    return { kind: "ok" };
+  }
+
+  async call(request: ast.Request): Promise<ast.Response> {
+    // After a statement that failed, only a rollback is left, to the
+    // transaction's beginning or to a savepoint: as on one database,
+    // where the server holds to it. Here a statement can fail before any
+    // shard is sent it, and no shard knows.
+    if (this.failed && request.kind !== "rollback_to") throw failedBefore();
+    if (request.kind === "savepoint" || request.kind === "rollback_to" || request.kind === "release") {
+      const answer = await this.savepoint(request);
+      // Every savepoint that stands was made before anything failed:
+      // back at one, nothing has.
+      if (request.kind === "rollback_to") this.failed = false;
+      return answer;
+    }
+    try {
+      return await this.statement(request);
+    } catch (e) {
+      // One that only reads has nothing to commit, and goes on.
+      if (this.txn !== "read") this.failed = true;
+      throw e;
+    }
+  }
+
+  private async statement(request: ast.Request): Promise<ast.Response> {
+    const lease = await this.on(await this.shardFor(request));
+    try {
+      return await lease.conn.call(request);
+    } catch (e) {
+      if (!(e instanceof DbError && e.code === ErrorCode.WrongShard)) throw e;
+      // The shards changed under it: nothing was run, and the
+      // transaction can be run again by the map as it is now.
+      await this.shards.readAgain();
+      throw new DbError(ErrorCode.Conflict, "the shards of the database changed while the transaction ran: nothing of it took effect, and it can be run again");
+    }
+  }
+
+  /** Commits the transaction, or rolls it back, on every shard it has begun on. */
+  async finish(commit: boolean): Promise<void> {
+    const failedEarlier = commit && this.failed && !this.refused;
+    const refused = commit && this.refused;
+    // Refused a second shard, what it did on the first is undone: also
+    // for whoever goes on to commit regardless.
+    commit = commit && !this.refused && !this.failed;
+    const open = this.open.splice(0);
+    // Whatever the answer, the shard has ended it.
+    const end = async (lease: Lease, kind: "commit" | "rollback"): Promise<void> => {
+      try {
+        const answer = await lease.conn.call({ kind });
+        if (answer.kind !== "ok") throw unexpected(`a ${kind}`);
+      } finally {
+        lease.held = false;
+        lease.release();
+      }
+    };
+    if (!commit || open.length < 2 || this.txn !== "optimistic") {
+      let outcome: unknown = null;
+      for (const [, lease] of open) {
+        try {
+          await end(lease, commit ? "commit" : "rollback");
+        } catch (e) {
+          outcome ??= e;
+        }
+      }
+      if (refused) throw new DbError(ErrorCode.TransactionAborted, "the transaction was refused a second shard: nothing of it took effect");
+      if (failedEarlier) throw failedBefore();
+      if (outcome !== null) throw outcome;
+      return;
+    }
+    // On several shards: each seals its part, and the database commits
+    // them at one place in its order, or none of them.
+    const parts: [number, Uint8Array][] = [];
+    let failed: unknown = null;
+    for (const [shard, lease] of open) {
+      if (failed === null) {
+        try {
+          const answer = await lease.conn.call({ kind: "shard", shard: { kind: "seal" } });
+          if (answer.kind !== "chunk") throw unexpected("the sealing of a transaction");
+          lease.held = false;
+          lease.release();
+          parts.push([shard, answer.bytes]);
+          continue;
+        } catch (e) {
+          failed = e;
+        }
+      }
+      await end(lease, "rollback").catch(() => undefined);
+    }
+    if (failed !== null) throw failed;
+    ok(await this.whole.with((conn) => conn.call({ kind: "shard", shard: { kind: "commit", parts } })));
+  }
+}
+
+function ok(answer: ast.Response): void {
+  if (answer.kind !== "ok") throw unexpected("the commit of a transaction");
 }

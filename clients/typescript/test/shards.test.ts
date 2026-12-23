@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { Reader, Writer, putTable } from "../src/codec.js";
-import { Batch, Bound, Client, ColumnDef, Delete, Expr, IndexDef, Insert, KeyRange, Prepared, Query, TableDef, Type, Update, all, col, config, count, float, param, scalar, toWire, val, type ast, type Connector, type Value, type WireValue } from "../src/index.js";
+import { Batch, Bound, Client, ColumnDef, DbError, Delete, ErrorCode, Expr, IndexDef, Insert, KeyRange, Prepared, Query, TableDef, Type, Update, all, col, config, count, float, param, scalar, toWire, val, type ast, type Connector, type Transaction, type Value, type WireValue } from "../src/index.js";
 import { type Route, ShardMap, hash, one, shardOf, together } from "../src/shards.js";
 import { load, unhex } from "./describe.js";
 
@@ -187,16 +187,31 @@ function written(put: (w: Writer) => void): Uint8Array {
 const answer = (name: string): Uint8Array => framed(unhex(vectors.get(name)!.hex));
 
 /** What the requests are called in what the fake servers note down, by their tags. */
-const ASKED: Record<number, string> = { 2: "ping", 4: "commit", 9: "query", 10: "insert", 11: "update", 12: "delete", 14: "describe", 19: "prepared", 20: "begin_with", 21: "batch", 23: "shard map" };
+const ASKED: Record<number, string> = { 2: "ping", 3: "begin", 4: "commit", 5: "rollback", 6: "savepoint", 7: "rollback_to", 8: "release", 9: "query", 10: "insert", 11: "update", 12: "delete", 14: "describe", 17: "now", 19: "prepared", 20: "begin_with", 21: "batch" };
+/** And the requests of a sharded database, by the tag after `Shard`'s. */
+const SHARD_ASKED: Record<number, string> = { 1: "shard map", 6: "shard begin", 7: "shard seal", 8: "shard commit" };
+
+/** The time a shard's fake begins a transaction at, when it is given none. */
+const BEGUN_AT = 1_700_000_000_000_000n;
+
+/** The ticket a shard's fake seals its part of a transaction with: 16 bytes, each its number. */
+const ticket = (shard: number): Uint8Array => new Uint8Array(16).fill(shard);
+
+/** What the fake servers answer otherwise than they would: each, while it is set, to the request it names (as `ASKED` and `SHARD_ASKED` name them). */
+type Answers = Map<string, string>;
 
 /**
  * Connections to a database, `shop`, and to its shards, each `shop--<n>`:
  * each request after the greeting is noted in `log` as `<database>
- * <request>`. The greeting of `shop` says it is sharded where `sharded`
- * says so, the map is `MAP`, and a shard named in `refusing` answers a
- * statement with `WrongShard`.
+ * <request>`, with what a transaction's requests carry: `shard begin at
+ * <time>`, `shard commit <shard>:<ticket's first byte>,...`, the kind of a
+ * `begin` and a savepoint's name. The greeting of `shop` says it is
+ * sharded where `sharded` says so, the map is `MAP`, a shard named in
+ * `refusing` answers a statement with `WrongShard`, and a request named
+ * in `errors` as `<database> <request>` is answered with the error the
+ * golden vector `response.error.<value>` holds.
  */
-function servers(log: string[], sharded: boolean, refusing: Set<string>): Connector {
+function servers(log: string[], sharded: boolean, refusing: Set<string>, errors: Answers = new Map()): Connector {
   return () => {
     let database = "";
     return {
@@ -213,10 +228,20 @@ function servers(log: string[], sharded: boolean, refusing: Set<string>): Connec
             w.text(sharded && database === "shop" ? "database 0.2 (sharded)" : "database 0.2");
           });
         }
-        log.push(`${database} ${ASKED[tag]}`);
-        if (tag === 23) return written((w) => (w.u8(8), w.text(MAP)));
+        const asked = tag === 23 ? SHARD_ASKED[r.u8()]! : ASKED[tag]!;
+        let noted = `${database} ${asked}`;
+        if (asked === "shard begin" && r.flag()) noted += ` at ${r.zigzag()}`;
+        if (asked === "shard commit") noted += ` ${r.list(() => `${r.varint()}:${r.blob()[0]}`).join(",")}`;
+        if (asked === "begin") noted += ` ${["read", "exclusive", "optimistic"][r.u8()]}`;
+        if (asked === "savepoint" || asked === "rollback_to" || asked === "release") noted += ` ${r.text()}`;
+        log.push(noted);
+        const error = errors.get(`${database} ${asked}`);
+        if (error !== undefined) return answer(`response.error.${error}`);
+        if (asked === "shard map") return written((w) => (w.u8(8), w.text(MAP)));
+        if (asked === "shard begin") return written((w) => (w.u8(6), w.zigzag(BEGUN_AT)));
+        if (asked === "shard seal") return written((w) => (w.u8(9), w.blob(ticket(Number(database.split("--")[1]!)))));
         if (tag === 14) return written((w) => (w.u8(4), w.list([ORDERS.spec, ITEMS.spec], putTable)));
-        if (tag === 2 || tag === 4) return answer("response.ok");
+        if (asked !== "query" && asked !== "insert" && asked !== "update" && asked !== "delete" && asked !== "prepared" && asked !== "batch" && asked !== "begin_with") return answer("response.ok");
         if (refusing.has(database)) return answer("response.error.WrongShard");
         // A batch is answered for each of its statements.
         const answers = tag === 21 ? r.count() : 1;
@@ -242,8 +267,7 @@ test("a client sends a statement for one shard to that shard, and on WrongShard 
     await db.query(Query.table("orders").planned());
     await db.update(Update.table("items").key([3]).set("price", 1));
     await db.insert(Insert.into("orders").set("customer", "1").set("n", 1));
-    await db.transaction((tx) => tx.get("orders", [1, 1]));
-    assert.deepEqual(log.splice(0), ["shop--1 insert", "shop--1 prepared", "shop--2 batch", "shop query", "shop update", "shop insert", "shop begin_with", "shop commit"]);
+    assert.deepEqual(log.splice(0), ["shop--1 insert", "shop--1 prepared", "shop--2 batch", "shop query", "shop update", "shop insert"]);
     // What any shard can answer goes to each in turn.
     for (let i = 0; i < 4; i++) await db.get("items", [3]);
     assert.deepEqual(log.splice(0).sort(), ["shop--0 query", "shop--1 query", "shop--2 query", "shop--3 query"]);
@@ -267,6 +291,239 @@ test("a client of a database that is not sharded asks for no map, and sends ever
     await db.get("orders", [1, 1]);
     await db.batch(new Batch().add(Delete.from("orders").key([2, 1])));
     assert.deepEqual(log, ["shop ping", "shop query", "shop batch"]);
+  } finally {
+    db.close();
+  }
+});
+
+test("a transaction of a sharded database begins on each shard it comes to, and commits on one there and on several through the database", async () => {
+  const log: string[] = [];
+  const errors: Answers = new Map();
+  const db = await Client.connect(config("", 0, "shop", "pw"), servers(log, true, new Set(), errors));
+  try {
+    // Begun, it has been sent nowhere.
+    let tx = await db.beginOptimistic();
+    assert.deepEqual(log.splice(0), ["shop ping"]);
+    // Its first statement begins it on its shard, with no time: the one
+    // that shard answers is the transaction's clock. Each further shard
+    // is begun at that time, and given the savepoints that stand, oldest
+    // first, before anything else.
+    await tx.get("orders", [1, 1]);
+    await tx.savepoint("a");
+    await tx.savepoint("b");
+    await tx.release("b");
+    await tx.savepoint("c");
+    await tx.update(Update.table("orders").key([2, 1]).set("item", 4));
+    // What any shard answers goes to one it is on already.
+    await tx.get("items", [3]);
+    await tx.rollbackTo("a");
+    await tx.insert(Insert.into("orders").set("customer", 1).set("n", 2).set("item", 5));
+    assert.equal(tx.spansShards, true);
+    // Each seals its part, and the database commits the parts by their tickets.
+    await tx.commit();
+    assert.deepEqual(log.splice(0), [
+      "shop shard map",
+      "shop describe",
+      "shop--2 shard begin",
+      "shop--2 query",
+      "shop--2 savepoint a",
+      "shop--2 savepoint b",
+      "shop--2 release b",
+      "shop--2 savepoint c",
+      `shop--1 shard begin at ${BEGUN_AT}`,
+      "shop--1 savepoint a",
+      "shop--1 savepoint c",
+      "shop--1 update",
+      "shop--2 query",
+      "shop--2 rollback_to a",
+      "shop--1 rollback_to a",
+      "shop--2 insert",
+      "shop--2 shard seal",
+      "shop--1 shard seal",
+      "shop shard commit 2:2,1:1",
+    ]);
+    // On one shard it is that shard's transaction, and commits there.
+    await db.transaction((tx) => tx.get("orders", [1, 1]));
+    assert.deepEqual(log.splice(0), ["shop--2 shard begin", "shop--2 query", "shop--2 commit"]);
+    // A transaction that sent nothing has nothing to end.
+    await (await db.beginOptimistic()).commit();
+    assert.deepEqual(log.splice(0), []);
+    // Rolled back, on each shard.
+    tx = await db.beginOptimistic();
+    await tx.get("orders", [1, 1]);
+    await tx.get("orders", [2, 1]);
+    await tx.rollback();
+    assert.deepEqual(log.splice(0), ["shop--2 shard begin", "shop--2 query", `shop--1 shard begin at ${BEGUN_AT}`, "shop--1 query", "shop--2 rollback", "shop--1 rollback"]);
+    await assert.rejects(tx.get("orders", [1, 1]), (e: unknown) => e instanceof DbError && e.code === ErrorCode.TransactionAborted);
+    // A reading transaction is begun with `Begin` on each shard, and
+    // committed on each.
+    await db.read(async (tx) => {
+      await tx.get("orders", [1, 1]);
+      await tx.get("orders", [2, 1]);
+    });
+    assert.deepEqual(log.splice(0), ["shop--2 begin read", "shop--2 query", "shop--1 begin read", "shop--1 query", "shop--2 rollback", "shop--1 rollback"]);
+    tx = await db.beginRead();
+    await tx.get("orders", [1, 1]);
+    await tx.get("orders", [2, 1]);
+    await tx.commit();
+    assert.deepEqual(log.splice(0), ["shop--2 begin read", "shop--2 query", "shop--1 begin read", "shop--1 query", "shop--2 commit", "shop--1 commit"]);
+
+    // The database's answer to the commit is the transaction's.
+    errors.set("shop shard commit", "Conflict");
+    tx = await db.beginOptimistic();
+    await tx.get("orders", [1, 1]);
+    await tx.get("orders", [2, 1]);
+    await assert.rejects(tx.commit(), (e: unknown) => e instanceof DbError && e.code === ErrorCode.Conflict);
+    assert.equal(tx.conflicted, true);
+    errors.clear();
+    assert.deepEqual(log.splice(4), ["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"]);
+    log.length = 0;
+    // A shard that cannot seal its part: the rest are rolled back, and
+    // the database is asked nothing.
+    const map = ShardMap.parse(MAP, [ORDERS.spec, ITEMS.spec]);
+    let third = 3;
+    while (map.shardOf(key(third)) === 1 || map.shardOf(key(third)) === 2) third++;
+    errors.set("shop--1 shard seal", "TransactionAborted");
+    tx = await db.beginOptimistic();
+    await tx.get("orders", [1, 1]);
+    await tx.get("orders", [2, 1]);
+    await tx.get("orders", [third, 1]);
+    await assert.rejects(tx.commit(), (e: unknown) => e instanceof DbError && e.code === ErrorCode.TransactionAborted);
+    errors.clear();
+    assert.deepEqual(log.splice(6), ["shop--2 shard seal", "shop--1 shard seal", "shop--1 rollback", `shop--${map.shardOf(key(third))} rollback`]);
+    log.length = 0;
+  } finally {
+    db.close();
+  }
+});
+
+test("a transaction of a sharded database refuses what it cannot run on its shards, and after a failed statement only ends", async () => {
+  const log: string[] = [];
+  const refusing = new Set<string>();
+  const errors: Answers = new Map();
+  const db = await Client.connect(config("", 0, "shop", "pw"), servers(log, true, refusing, errors));
+  const code = (expected: ErrorCode) => (e: unknown) => e instanceof DbError && e.code === expected;
+  try {
+    // The only writer of one shard is not the only writer of two: the
+    // second is refused before it is sent anything, and the transaction
+    // can then only end, with nothing of it taking effect.
+    let tx = await db.begin();
+    await tx.get("orders", [1, 1]);
+    await assert.rejects(tx.get("orders", [2, 1]), (e: unknown) => code(ErrorCode.SeveralShards)(e) && /one shard/.test((e as Error).message));
+    assert.equal(tx.cameToSeveralShards, true);
+    await assert.rejects(tx.get("orders", [1, 1]), code(ErrorCode.TransactionAborted));
+    await assert.rejects(tx.commit(), code(ErrorCode.TransactionAborted));
+    assert.deepEqual(log.splice(0), ["shop ping", "shop shard map", "shop describe", "shop--2 begin exclusive", "shop--2 query", "shop--2 rollback"]);
+
+    // A statement that names no one shard is refused before any shard
+    // hears of it, and the transaction can then only be rolled back, or
+    // back to a savepoint made before.
+    tx = await db.beginOptimistic();
+    await tx.get("orders", [1, 1]);
+    await tx.savepoint("s");
+    await assert.rejects(tx.query(Query.table("orders").planned()), (e: unknown) => code(ErrorCode.InvalidRequest)(e) && /names the shard key/.test((e as Error).message));
+    await assert.rejects(tx.get("orders", [1, 1]), code(ErrorCode.TransactionAborted));
+    await assert.rejects(tx.savepoint("t"), code(ErrorCode.TransactionAborted));
+    await tx.rollbackTo("s");
+    await tx.get("orders", [2, 1]);
+    await assert.rejects(tx.createTable(new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"])), (e: unknown) => code(ErrorCode.InvalidRequest)(e) && /outside a transaction/.test((e as Error).message));
+    await assert.rejects(tx.commit(), code(ErrorCode.TransactionAborted));
+    assert.deepEqual(log.splice(0), [
+      "shop--2 shard begin",
+      "shop--2 query",
+      "shop--2 savepoint s",
+      "shop--2 rollback_to s",
+      `shop--1 shard begin at ${BEGUN_AT}`,
+      "shop--1 savepoint s",
+      "shop--1 query",
+      "shop--2 rollback",
+      "shop--1 rollback",
+    ]);
+    // A statement a shard refuses does the same; in a transaction that
+    // only reads, it leaves it reading.
+    errors.set("shop--2 update", "UniqueViolation");
+    tx = await db.beginOptimistic();
+    await assert.rejects(tx.update(Update.table("orders").key([1, 1]).set("item", 1)), code(ErrorCode.UniqueViolation));
+    await assert.rejects(tx.commit(), code(ErrorCode.TransactionAborted));
+    tx = await db.beginRead();
+    await assert.rejects(tx.update(Update.table("orders").key([1, 1]).set("item", 1)), code(ErrorCode.UniqueViolation));
+    await tx.get("orders", [1, 1]);
+    await tx.commit();
+    errors.clear();
+    assert.deepEqual(log.splice(0), ["shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"]);
+
+    // A shard that says the map is old: the map is read again, and the
+    // transaction conflicts, to be run again by the map as it is now.
+    refusing.add("shop--1");
+    tx = await db.beginOptimistic();
+    await tx.get("orders", [1, 1]);
+    await assert.rejects(tx.get("orders", [2, 1]), code(ErrorCode.Conflict));
+    assert.equal(tx.conflicted, true);
+    await tx.rollback();
+    refusing.clear();
+    assert.deepEqual(log.splice(0), ["shop--2 shard begin", "shop--2 query", `shop--1 shard begin at ${BEGUN_AT}`, "shop--1 query", "shop shard map", "shop describe", "shop--2 rollback", "shop--1 rollback"]);
+  } finally {
+    db.close();
+  }
+});
+
+test("`transaction` runs a transaction across shards again while it conflicts, up to 24 runs, and one refused a second shard as the only writer beside the others", async () => {
+  const log: string[] = [];
+  const errors: Answers = new Map([["shop shard commit", "Conflict"]]);
+  const db = await Client.connect(config("", 0, "shop", "pw"), servers(log, true, new Set(), errors));
+  const across = async (tx: Transaction): Promise<void> => {
+    await tx.get("orders", [1, 1]);
+    await tx.get("orders", [2, 1]);
+  };
+  try {
+    // Every run conflicts at its commit. One that came to two shards is
+    // never run as the only writer: 24 runs, each beside the others.
+    let runs = 0;
+    await assert.rejects(
+      db.transaction((tx) => (runs++, across(tx))),
+      (e: unknown) => e instanceof DbError && e.code === ErrorCode.Conflict,
+    );
+    assert.equal(runs, 24);
+    assert.equal(log.filter((line) => line.endsWith("begin exclusive")).length, 0);
+    assert.equal(log.filter((line) => line === "shop shard commit 2:2,1:1").length, 24);
+    log.length = 0;
+    // One that conflicts and stays on one shard goes on to the write lock.
+    errors.set("shop--2 commit", "Conflict");
+    runs = 0;
+    await db.transaction((tx) => {
+      if (++runs === 3) errors.delete("shop--2 commit");
+      return tx.get("orders", [1, 1]);
+    });
+    assert.deepEqual([runs, log.filter((line) => line.endsWith("begin exclusive"))], [3, ["shop--2 begin exclusive"]]);
+    errors.delete("shop--2 commit");
+    log.length = 0;
+    // Begun as the only writer, it is refused the second shard and run
+    // beside the others: then committed once the commits stop conflicting.
+    const writer = await Client.connect({ ...config("", 0, "shop", "pw"), optimisticRuns: 0 }, servers(log, true, new Set(), errors));
+    try {
+      runs = 0;
+      await writer.transaction(async (tx) => {
+        if (++runs === 3) errors.clear();
+        await across(tx);
+      });
+      assert.equal(runs, 3);
+      assert.deepEqual(log.filter((line) => /begin|commit|rollback|seal/.test(line)).slice(-12), [
+        "shop--2 begin exclusive",
+        "shop--2 rollback",
+        "shop--2 shard begin",
+        `shop--1 shard begin at ${BEGUN_AT}`,
+        "shop--2 shard seal",
+        "shop--1 shard seal",
+        "shop shard commit 2:2,1:1",
+        "shop--2 shard begin",
+        `shop--1 shard begin at ${BEGUN_AT}`,
+        "shop--2 shard seal",
+        "shop--1 shard seal",
+        "shop shard commit 2:2,1:1",
+      ]);
+    } finally {
+      writer.close();
+    }
   } finally {
     db.close();
   }

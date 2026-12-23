@@ -361,16 +361,30 @@ export type AdminRequest =
   | { kind: "shard"; name: string; shards: number; tables: [string, string[]][] };
 
 /**
- * What a sharded database is asked. The protocol has more under this
- * request than is here: the rest is for a transaction across shards,
- * and for the servers of a cluster.
+ * What a sharded database, or one of its shards, is asked. The protocol
+ * has more under this request than is here: the rest is for the servers
+ * of a cluster.
  *
  * `map` asks for the shard map, as text (docs/PROTOCOL.md, "The shard
  * map"). `key` is how many of the primary key's first columns are the
  * table's shard key: 0 for a reference table, copied whole into every
  * shard.
+ *
+ * The other three are a transaction across shards, as the client runs it
+ * itself (docs/PROTOCOL.md, "A client that sends statements to the
+ * shards"): `begin` begins an optimistic transaction on a shard, its
+ * clock set to `at` (microseconds since the epoch) or, with `null`, to
+ * the shard's own, and is answered with that time; `seal` ends one
+ * without committing it and is answered with a ticket of 16 bytes; and
+ * `commit`, asked of the database itself, commits each shard's part by
+ * its ticket, on every shard or on none.
  */
-export type ShardRequest = { kind: "map" } | { kind: "create_table"; def: TableSpec; key: number; ifNotExists: boolean };
+export type ShardRequest =
+  | { kind: "map" }
+  | { kind: "create_table"; def: TableSpec; key: number; ifNotExists: boolean }
+  | { kind: "begin"; at: bigint | null }
+  | { kind: "seal" }
+  | { kind: "commit"; parts: readonly (readonly [number, Uint8Array])[] };
 
 /** A moment of a database's history: what a recovery restores to. */
 export type MomentSpec =

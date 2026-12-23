@@ -1141,6 +1141,21 @@ function putShard(w: Writer, s: ast.ShardRequest): void {
       putTable(w, s.def);
       w.varint(fits(s.key, 0xffff_ffff));
       return w.flag(s.ifNotExists);
+    case "begin":
+      w.u8(6);
+      w.flag(s.at !== null);
+      if (s.at !== null) w.zigzag(s.at);
+      return;
+    case "seal":
+      return w.u8(7);
+    case "commit":
+      w.u8(8);
+      w.varint(s.parts.length);
+      for (const [shard, ticket] of s.parts) {
+        w.varint(fits(shard, 0xffff_ffff));
+        w.blob(ticket);
+      }
+      return;
   }
 }
 
