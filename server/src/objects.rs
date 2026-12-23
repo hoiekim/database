@@ -31,9 +31,10 @@
 //! `--writing`, syncs it and renames it. Here the bytes written are an
 //! upload that nobody sees, in parts once there are enough of them, and
 //! the rename completes it under the file's own name: whole or not at
-//! all, as on a disk, without a copy. A file is read with ranged `GET`s,
-//! a few megabytes ahead of what was asked for, since both a base and a
-//! log file are read from front to back.
+//! all, as on a disk, without a copy. A file is read with ranged `GET`s:
+//! a few megabytes ahead of what was asked for where a read goes on from
+//! the one before, as a base or a log file is read from front to back,
+//! and a little beyond it anywhere else, as a page of a layer is read.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -53,8 +54,14 @@ const WRITING: &str = "--writing";
 /// The least an upload's part may be, but for the last: the interface's
 /// rule is 5 MiB. Parts are this size.
 const PART: usize = 8 << 20;
-/// How far ahead of a read the bytes are fetched.
+/// How far ahead of a read the bytes are fetched, where it goes on from
+/// the one before: a log file or a base read from front to back.
 const AHEAD: u64 = 8 << 20;
+/// How much is fetched as a file is opened, and for a read anywhere
+/// else: a page of a layer or a base, which is read where it is asked
+/// for and not much beyond. At tens of megabytes a second from a store,
+/// fetching `AHEAD` for one page would take longer than the request.
+const NEAR: u64 = 128 << 10;
 /// How long a request may wait on the socket.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How many times a request is made again after an answer that says to
@@ -586,6 +593,29 @@ impl Objects {
         }
     }
 
+    /// The object's last `most` bytes, or all of it if it is shorter,
+    /// and its whole length. `None` if there is no such object.
+    #[cfg(feature = "cluster")]
+    pub fn end(&self, key: &str, most: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
+        let answer = self.ask(Request::new("GET", key).header("range", format!("bytes=-{}", most.max(1))))?;
+        match answer.status {
+            // `Content-Range: bytes 1134-1233/1234`.
+            206 => {
+                let len = answer.header("content-range").and_then(|range| range.rsplit_once('/')).and_then(|(_, len)| len.parse().ok());
+                let len = len.ok_or_else(|| io::Error::other(format!("the object store did not say how long {key} is")))?;
+                Ok(Some((answer.body, len)))
+            }
+            // The whole of it, from a store that gives no ranges.
+            200 => {
+                let len = answer.body.len() as u64;
+                Ok(Some((answer.body, len)))
+            }
+            404 => Ok(None),
+            416 => Ok(self.head(key)?.map(|len| (Vec::new(), len))),
+            _ => Err(answer.error(&format!("a read of {key}"))),
+        }
+    }
+
     /// The object's length, or `None` if there is no such object.
     pub fn head(&self, key: &str) -> io::Result<Option<u64>> {
         let answer = self.ask(Request::new("HEAD", key))?;
@@ -880,6 +910,9 @@ struct Object {
     len: u64,
     /// The bytes last fetched, and where in the object they begin.
     window: Mutex<(u64, Vec<u8>)>,
+    /// Its last bytes, where they were fetched as it was opened, and
+    /// where they begin.
+    tail: (u64, Vec<u8>),
 }
 
 impl File for Object {
@@ -888,18 +921,31 @@ impl File for Object {
             return Ok(0);
         }
         let want = (buf.len() as u64).min(self.len - offset) as usize;
-        let mut window = self.window.lock().unwrap();
-        let within = offset >= window.0 && offset + want as u64 <= window.0 + window.1.len() as u64;
-        if !within {
-            let last = (offset + (want as u64).max(AHEAD)).min(self.len) - 1;
-            let bytes = self.objects.get(&self.key, Some((offset, last)))?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} went from the object store while it was read", self.key)))?;
-            if bytes.len() < want {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("the object store gave {} bytes of {} where {want} were asked for", bytes.len(), self.key)));
-            }
-            *window = (offset, bytes);
+        if offset >= self.tail.0 && offset + want as u64 <= self.tail.0 + self.tail.1.len() as u64 {
+            let at = (offset - self.tail.0) as usize;
+            buf[..want].copy_from_slice(&self.tail.1[at..at + want]);
+            return Ok(want);
         }
-        let at = (offset - window.0) as usize;
-        buf[..want].copy_from_slice(&window.1[at..at + want]);
+        let goes_on = {
+            let window = self.window.lock().unwrap();
+            let end = window.0 + window.1.len() as u64;
+            if offset >= window.0 && offset + want as u64 <= end {
+                let at = (offset - window.0) as usize;
+                buf[..want].copy_from_slice(&window.1[at..at + want]);
+                return Ok(want);
+            }
+            offset == end
+        };
+        // Not held while the store is asked: other readers of the
+        // object read what is fetched already, or ask for their own.
+        let ahead = if goes_on { AHEAD } else { NEAR };
+        let last = (offset + (want as u64).max(ahead)).min(self.len) - 1;
+        let bytes = self.objects.get(&self.key, Some((offset, last)))?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} went from the object store while it was read", self.key)))?;
+        if bytes.len() < want {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("the object store gave {} bytes of {} where {want} were asked for", bytes.len(), self.key)));
+        }
+        buf[..want].copy_from_slice(&bytes[..want]);
+        *self.window.lock().unwrap() = (offset, bytes);
         Ok(want)
     }
 
@@ -935,9 +981,30 @@ impl Vfs for ObjectVfs {
         // Its length, and with it the bytes a reader begins with: a
         // file of the archive is small more often than not, and is then
         // read whole by the request that found it.
-        match self.objects.begin(&key, AHEAD)? {
-            Some((first, len)) => Ok(Arc::new(Object { objects: self.objects.clone(), key, len, window: Mutex::new((0, first)) })),
+        match self.objects.begin(&key, NEAR)? {
+            Some((first, len)) => Ok(Arc::new(Object { objects: self.objects.clone(), key, len, window: Mutex::new((0, first)), tail: (len, Vec::new()) })),
             None => Err(io::Error::new(io::ErrorKind::NotFound, format!("no object {key}"))),
+        }
+    }
+
+    /// Its first bytes and its last at once: two requests that take
+    /// about as long as one.
+    #[cfg(feature = "cluster")]
+    fn open_with_tail(&self, path: &Path, tail: u64) -> io::Result<Arc<dyn File>> {
+        let key = key_of(path)?;
+        let (first, last) = std::thread::scope(|scope| {
+            let last = scope.spawn(|| self.objects.end(&key, tail));
+            let first = self.objects.begin(&key, NEAR);
+            (first, last.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        });
+        match (first?, last?) {
+            (Some((first, len)), Some((last, also))) if also == len => {
+                let at = len - last.len() as u64;
+                Ok(Arc::new(Object { objects: self.objects.clone(), key, len, window: Mutex::new((0, first)), tail: (at, last) }))
+            }
+            // Written again between the two: read as `open` reads it.
+            (Some((first, len)), _) => Ok(Arc::new(Object { objects: self.objects.clone(), key, len, window: Mutex::new((0, first)), tail: (len, Vec::new()) })),
+            (None, _) => Err(io::Error::new(io::ErrorKind::NotFound, format!("no object {key}"))),
         }
     }
 

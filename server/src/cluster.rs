@@ -348,6 +348,18 @@ impl Catalog {
         Ok(self.newest(name)?.filter(|record| !record.dropped))
     }
 
+    /// `record`, read a moment ago, if it is still the newest of its
+    /// database, and else the newest as `read` gives it. A record is
+    /// only ever made as the one after the newest (`swap`), so where no
+    /// record has the number after this one, this is the newest: one
+    /// request to know that, where `read` makes two.
+    pub fn still(&self, name: &str, record: &Record) -> io::Result<Option<Record>> {
+        match self.shelf.text(name, record.epoch + 1)? {
+            None if !record.dropped => Ok(Some(record.clone())),
+            _ => self.read(name),
+        }
+    }
+
     /// Makes `to` the record after the one numbered `after` (0: the
     /// first of that name). False, with nothing changed, if a record
     /// after that one exists already: somebody else decided first.
@@ -444,10 +456,18 @@ impl Catalog {
         let texts: Vec<String> = match &self.shelf {
             Shelf::Dir(dir) => std::fs::read_dir(dir.join("nodes"))?.flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).filter_map(|entry| std::fs::read_to_string(entry.path()).ok()).collect(),
             #[cfg(feature = "objects")]
+            // Each server's record read at once: a request each, which
+            // made one after another would take as long as the servers
+            // are many.
             Shelf::Objects(objects, prefix) => {
+                let files = objects.list(&format!("{prefix}nodes/"))?.0;
+                let read: Vec<io::Result<Option<Vec<u8>>>> = std::thread::scope(|scope| {
+                    let reading: Vec<_> = files.iter().map(|file| scope.spawn(move || objects.get(&format!("{prefix}nodes/{file}"), None))).collect();
+                    reading.into_iter().map(|read| read.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+                });
                 let mut texts = Vec::new();
-                for file in objects.list(&format!("{prefix}nodes/"))?.0 {
-                    if let Some(text) = objects.get(&format!("{prefix}nodes/{file}"), None)? {
+                for text in read {
+                    if let Some(text) = text? {
                         texts.push(String::from_utf8_lossy(&text).into_owned());
                     }
                 }
@@ -844,7 +864,7 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     if record.sharded() {
         return Ok(true);
     }
-    attach(state, name, true, false).await?;
+    attach_known(state, name, true, false, Some(record)).await?;
     Ok(false)
 }
 
@@ -886,6 +906,12 @@ fn denied() -> DbError {
 /// would be of a database that is not there. With `force`, also when the record gives it to another
 /// server.
 pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force: bool) -> DbResult<()> {
+    attach_known(state, name, greeting, force, None).await
+}
+
+/// `attach`, by whoever has just read the database's record: it is
+/// read again only if a newer one has been made since.
+async fn attach_known(state: &Arc<State>, name: &str, greeting: bool, force: bool, known: Option<Record>) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
     if database_engine::engine::check_stored_name(name).is_err() {
         return Err(DbError::not_found(format!("no database {name:?}")));
@@ -913,9 +939,13 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
             crate::split::finish_split(cluster, database)?;
         }
         // Until the record gives the database to this server.
-        let mut record = None;
+        let (mut record, mut known) = (None, known);
         for _ in 0..16 {
-            let Some(now) = cluster.catalog.read(&name).map_err(io_error)? else { return Err(unknown()) };
+            let now = match known.take() {
+                Some(known) => cluster.catalog.still(&name, &known),
+                None => cluster.catalog.read(&name),
+            };
+            let Some(now) = now.map_err(io_error)? else { return Err(unknown()) };
             // A sharded database has no files of its own to take up.
             if now.sharded() {
                 return Err(sharded(&name));

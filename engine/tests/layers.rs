@@ -555,8 +555,8 @@ impl Vfs for Counting {
 }
 
 // R-O23: a server that takes a database up opens each layer of the
-// history it carries on once to do so, and once more for each database
-// opened on them: the one it then has, and before it the one that
+// history it carries on once to do so, and the database it then has
+// reads them as they were opened; once more only for the database that
 // applies a copy of the log, where there is one. In an object store
 // each is a request every time.
 #[test]
@@ -596,14 +596,12 @@ fn a_database_is_taken_up_with_each_layer_of_the_archive_opened_once() {
         let second = Engine::open_with(Arc::new(vfs.clone()), Path::new("/b"), options, None).expect("the engine starts");
         assert!(second.take_up_with(&history, "test", with_log.then_some(copy)).unwrap());
         let opened = layers_opened.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(opened, layers * 2, "with a copy of its log: {with_log}");
-        // And not again for all that is then read from it; but for
-        // the database that had a copy of the log applied, which was
-        // opened with what the other had brought, and reads the
-        // archive now for the first time.
+        let times = if with_log { 2 } else { 1 };
+        assert_eq!(opened, layers * times, "with a copy of its log: {with_log}");
+        // And not again for all that is then read from it.
         let taken = second.database("test").unwrap();
         verify(&taken, &model);
-        assert_eq!(layers_opened.load(std::sync::atomic::Ordering::Relaxed), layers * if with_log { 3 } else { 2 }, "with a copy of its log: {with_log}");
+        assert_eq!(layers_opened.load(std::sync::atomic::Ordering::Relaxed), layers * times, "with a copy of its log: {with_log}");
     }
 }
 

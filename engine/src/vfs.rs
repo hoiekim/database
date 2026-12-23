@@ -71,6 +71,14 @@ pub trait Vfs: Send + Sync {
     /// the file lies there until it is written again. For a file system
     /// that keeps something for a file while it is written.
     fn abandon(&self, _path: &Path) {}
+    /// Opens a file to read whose last `tail` bytes are read next, as a
+    /// layer's index is (`layer.rs`). As `open`, where nothing is gained:
+    /// a store across a network fetches its beginning and its end at
+    /// once.
+    #[cfg(feature = "cluster")]
+    fn open_with_tail(&self, path: &Path, _tail: u64) -> io::Result<Arc<dyn File>> {
+        self.open(path, false)
+    }
 }
 
 pub fn read_exact_at(file: &dyn File, buf: &mut [u8], offset: u64) -> io::Result<()> {

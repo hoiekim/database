@@ -262,6 +262,11 @@ impl Archive {
         &*self.vfs
     }
 
+    #[cfg(feature = "cluster")]
+    pub(crate) fn vfs_arc(&self) -> Arc<dyn Vfs> {
+        self.vfs.clone()
+    }
+
     pub(crate) fn history_dir(&self, history: &str) -> PathBuf {
         self.dir.join(history)
     }
@@ -508,9 +513,22 @@ impl Archive {
         Ok(self.vfs.open(&self.history_dir(history).join(name), false)?)
     }
 
+    /// `open`, of a file whose last `tail` bytes are read next
+    /// (`Vfs::open_with_tail`).
+    #[cfg(feature = "cluster")]
+    pub(crate) fn open_with_tail(&self, history: &str, name: &str, tail: u64) -> Result<Arc<dyn File>> {
+        Ok(self.vfs.open_with_tail(&self.history_dir(history).join(name), tail)?)
+    }
+
     /// Reads a base's trailer. The bytes before it are not read: see
     /// `copy_base`.
     pub fn base(&self, history: &str, generation: u64) -> Result<Base> {
+        Ok(self.base_opened(history, generation)?.0)
+    }
+
+    /// `base`, and the file opened to read it, for whoever reads its
+    /// pages next: in an object store each opening is a request.
+    pub fn base_opened(&self, history: &str, generation: u64) -> Result<(Base, Arc<dyn File>)> {
         let name = base_file(generation);
         let file = self.open(history, &name)?;
         let len = file.len()?;
@@ -525,7 +543,7 @@ impl Archive {
         if trailer != base.trailer() || base.generation != generation || base.len != len - TRAILER_LEN {
             return Err(bad());
         }
-        Ok(base)
+        Ok((base, file))
     }
 
     /// Reads a base whole, giving its bytes to `out` in order if there
