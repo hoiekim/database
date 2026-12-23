@@ -2920,5 +2920,219 @@ class IntegrationTest {
             assertEquals(List.of(31L, 32L), List.of(itemOf(shop, 1), itemOf(shop, 2)));
             assertTrue(shop.get("orders", List.of(2, 2)).isEmpty());
         }
+
+        /** A forwarder to a server, which counts the requests each database is sent after the greeting. */
+        final class Counting implements AutoCloseable {
+            final ServerSocket listener;
+            final Map<String, Integer> asked = new java.util.concurrent.ConcurrentHashMap<>();
+
+            Counting(int port) throws IOException {
+                listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+                Thread accepting = new Thread(() -> {
+                    while (true) {
+                        Socket client;
+                        Socket upstream;
+                        try {
+                            client = listener.accept();
+                            upstream = new Socket(InetAddress.getLoopbackAddress(), port);
+                        } catch (IOException e) {
+                            return;
+                        }
+                        Thread back = new Thread(() -> {
+                            try (client; upstream) {
+                                upstream.getInputStream().transferTo(client.getOutputStream());
+                            } catch (IOException e) {
+                                // Either side closed.
+                            }
+                        });
+                        back.setDaemon(true);
+                        back.start();
+                        Thread forth = new Thread(() -> {
+                            try (client; upstream) {
+                                InputStream in = client.getInputStream();
+                                OutputStream out = upstream.getOutputStream();
+                                String database = null;
+                                while (true) {
+                                    byte[] length = in.readNBytes(4);
+                                    if (length.length < 4) {
+                                        return;
+                                    }
+                                    int size = (length[0] & 0xff) | (length[1] & 0xff) << 8 | (length[2] & 0xff) << 16 | (length[3] & 0xff) << 24;
+                                    byte[] payload = in.readNBytes(size);
+                                    if (database == null) {
+                                        // The greeting: its timeout_ms, its tag, the version, then the database.
+                                        Codec.Reader r = new Codec.Reader(payload, false);
+                                        r.varintBits();
+                                        r.u8();
+                                        r.u32();
+                                        database = r.text();
+                                    } else {
+                                        asked.merge(database, 1, Integer::sum);
+                                    }
+                                    out.write(length);
+                                    out.write(payload);
+                                    out.flush();
+                                }
+                            } catch (IOException e) {
+                                // Either side closed.
+                            }
+                        });
+                        forth.setDaemon(true);
+                        forth.start();
+                    }
+                });
+                accepting.setDaemon(true);
+                accepting.start();
+            }
+
+            List<Integer> of(String... databases) {
+                return Arrays.stream(databases).map(d -> asked.getOrDefault(d, 0)).toList();
+            }
+
+            @Override
+            public void close() throws IOException {
+                listener.close();
+            }
+        }
+
+        /**
+         * A transaction of a sharded database is begun on each shard it comes
+         * to, and its statements go straight to their shards; it commits on
+         * all of them or on none.
+         */
+        @Test
+        void aTransactionsStatementsGoStraightToTheirShardsAndItCommitsOnAllOfThemOrOnNone() throws IOException {
+            TestServer own = new TestServer(null, Map.of("DATABASE_CLUSTER", "{dir}/cluster", "DATABASE_ARCHIVE", "{dir}/archive",
+                    "DATABASE_NODE", "127.0.0.1:{port}", "DATABASE_IDLE_SECONDS", "0"));
+            later(own::stop);
+            later(own.admin()).admin().createShardedDatabase("bank", TestServer.PASSWORD, 4);
+            Counting forwarder = new Counting(own.port);
+            later(() -> {
+                try {
+                    forwarder.close();
+                } catch (IOException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            Client bank = later(Client.connect(own.config("bank").withPort(forwarder.listener.getLocalPort())));
+            bank.createShardedTable(new TableDef("accounts").column(new ColumnDef("id", Type.INT)).column(new ColumnDef("balance", Type.INT))
+                    .primaryKey(List.of("id")), List.of("id"));
+            bank.createReferenceTable(new TableDef("items").column(new ColumnDef("id", Type.INT)).column(new ColumnDef("price", Type.INT))
+                    .primaryKey(List.of("id")));
+            bank.insert(Insert.into("items").set("id", 1).set("price", 5));
+            // Accounts 1, 2 and 9 are in shards 2, 1 and 0 of the four.
+            long here = 1;
+            long there = 2;
+            long elsewhere = 9;
+            for (long id : List.of(here, there, elsewhere)) {
+                bank.insert(Insert.into("accounts").set("id", id).set("balance", 100));
+            }
+            String[] databases = {"bank", "bank--0", "bank--1", "bank--2"};
+            java.util.function.BiFunction<Db, Long, Long> balance = (db, id) -> (Long) db.queryOne(Query.table("accounts").key(List.of(id))).get("balance");
+            java.util.function.Supplier<List<Long>> balances = () -> List.of(balance.apply(bank, here), balance.apply(bank, there));
+            java.util.function.Function<List<Integer>, List<Integer>> since = before -> {
+                List<Integer> now = forwarder.of(databases);
+                return IntStream.range(0, now.size()).mapToObj(i -> now.get(i) - before.get(i)).toList();
+            };
+            java.util.function.BiFunction<Long, Object, Update> to = (id, value) -> Update.table("accounts").key(List.of(id)).set("balance", value);
+
+            // Read on two shards, written on two, committed on both. Each
+            // shard is sent its statements alone, with the transaction's
+            // beginning and its seal; the database, the commit of the two.
+            List<Integer> before = forwarder.of(databases);
+            long moved = bank.<Long>transaction(tx -> {
+                long from = balance.apply(tx, here);
+                long into = balance.apply(tx, there);
+                long price = (Long) tx.queryOne(Query.table("items").key(List.of(1))).get("price");
+                tx.update(to.apply(here, from - price));
+                tx.update(to.apply(there, into + price));
+                // It reads its own writes on each shard, and one clock on both.
+                assertEquals(List.of(95L, 105L), List.of(balance.apply(tx, here), balance.apply(tx, there)));
+                Function<Long, Object> clock = id -> tx.queryOne(Query.table("accounts").key(List.of(id)).select("at", Expr.now())).get("at");
+                assertEquals(clock.apply(here), clock.apply(there));
+                return price;
+            });
+            // Shard 2: begin, a read, the item, an update, a read, the clock,
+            // the seal. Shard 1: begin, a read, an update, a read, the clock,
+            // the seal. The database: the commit.
+            assertEquals(List.of(1, 0, 6, 7), since.apply(before));
+            assertEquals(5L, moved);
+            assertEquals(List.of(95L, 105L), balances.get());
+
+            // What it read on one shard is changed by another's commit before
+            // it commits: it conflicts as a whole, and its write on the other
+            // shard is not made.
+            Transaction tx = bank.beginOptimistic();
+            long seen = balance.apply(tx, there);
+            tx.update(to.apply(here, seen + 1000));
+            bank.update(to.apply(there, 0L));
+            code(ErrorCode.CONFLICT, tx::commit);
+            assertEquals(List.of(95L, 0L), balances.get());
+            // Rolled back, it leaves nothing on any shard, and the database
+            // itself is asked nothing.
+            before = forwarder.of(databases);
+            tx = bank.beginOptimistic();
+            tx.update(to.apply(here, 1L));
+            tx.update(to.apply(there, 1L));
+            tx.rollback();
+            assertEquals(List.of(0, 0, 3, 3), since.apply(before));
+            assertEquals(List.of(95L, 0L), balances.get());
+            // A savepoint stands on every shard it comes to, before and after.
+            tx = bank.beginOptimistic();
+            tx.update(to.apply(here, 96L));
+            tx.savepoint("s");
+            tx.update(to.apply(here, 1L));
+            tx.update(to.apply(there, 1L));
+            tx.rollbackTo("s");
+            tx.update(to.apply(there, 2L));
+            tx.commit();
+            assertEquals(List.of(96L, 2L), balances.get());
+
+            // On one shard it is that shard's transaction, of any kind, and
+            // the database itself hears nothing of it.
+            before = forwarder.of(databases);
+            bank.transaction(t -> t.update(to.apply(elsewhere, col("balance").add(val(1)))));
+            bank.exclusive(t -> t.update(to.apply(elsewhere, col("balance").add(val(1)))));
+            assertEquals(List.of(0, 6, 0, 0), since.apply(before));
+            assertEquals(102L, balance.apply(bank, elsewhere));
+            // The only writer of one shard is not the only writer of two.
+            Transaction alone = bank.begin();
+            alone.update(to.apply(here, 7L));
+            assertTrue(code(ErrorCode.SEVERAL_SHARDS, () -> alone.update(to.apply(there, 7L))).getMessage().contains("one shard"));
+            // Committed regardless, nothing of it takes effect.
+            code(ErrorCode.TRANSACTION_ABORTED, alone::commit);
+            assertEquals(96L, balance.apply(bank, here));
+            // A statement inside a transaction says which shard it is for.
+            Transaction keyless = bank.beginOptimistic();
+            assertTrue(code(ErrorCode.INVALID_REQUEST,
+                    () -> keyless.update(Update.table("accounts").planned().filter(col("balance").gt(val(0))).set("balance", 0)))
+                    .getMessage().contains("names the shard key"));
+            keyless.rollback();
+            // After a statement that failed, only a rollback is left, and a
+            // commit commits nothing.
+            Transaction failing = bank.beginOptimistic();
+            failing.update(to.apply(here, 1L));
+            failing.update(to.apply(there, 1L));
+            code(ErrorCode.UNIQUE_VIOLATION, () -> failing.insert(Insert.into("accounts").set("id", there).set("balance", 1)));
+            code(ErrorCode.TRANSACTION_ABORTED, () -> failing.update(to.apply(here, 2L)));
+            code(ErrorCode.TRANSACTION_ABORTED, failing::commit);
+            assertEquals(List.of(96L, 2L, 102L), List.of(balance.apply(bank, here), balance.apply(bank, there), balance.apply(bank, elsewhere)));
+            // One that only reads reads each shard as it was when it came to
+            // it, and a statement of it that is refused leaves it reading.
+            Transaction reading = bank.beginRead();
+            assertEquals(96L, balance.apply(reading, here));
+            bank.update(to.apply(here, 97L));
+            assertEquals(96L, balance.apply(reading, here));
+            assertThrows(DbException.class, () -> reading.update(to.apply(here, 1L)));
+            assertEquals(2L, balance.apply(reading, there));
+            reading.commit();
+            // No shard was left holding the rows: the next transaction on
+            // them commits at once.
+            bank.transaction(t -> {
+                t.update(to.apply(here, 90L));
+                return t.update(to.apply(there, 10L));
+            });
+            assertEquals(List.of(90L, 10L), balances.get());
+        }
     }
 }

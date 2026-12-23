@@ -618,7 +618,12 @@ final class Conn {
             case Codec.DESCRIBE:
                 return Codec.R_TABLES;
             case Codec.SHARD:
-                return (Integer) request.args[0] == Codec.SHARD_MAP ? Codec.R_TEXT : Codec.R_OK;
+                return switch ((Integer) request.args[0]) {
+                    case Codec.SHARD_MAP -> Codec.R_TEXT;
+                    case Codec.SHARD_BEGIN -> Codec.R_TIME;
+                    case Codec.SHARD_SEAL -> Codec.R_CHUNK;
+                    default -> Codec.R_OK;
+                };
             case Codec.LOCK:
                 return Codec.R_FLAG;
             case Codec.NOW:
