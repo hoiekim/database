@@ -7,7 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import unittest
-from typing import List
+from typing import Any, List
 
 from hoie_database_client import (
     Batch,
@@ -179,6 +179,23 @@ class Administration(unittest.TestCase):
         # A sharded database names no tables.
         self.assertEqual(self.admin(codec.SHARD_DATABASE, "shop", 8, ()), hexed("e8 07 12 19 04 73 68 6f 70 08 00"))
         self.assertEqual(self.admin(codec.SHARD_DATABASE, "a", (1 << 32) - 1, ()), hexed("e8 07 12 19 01 61 ff ff ff ff 0f 00"))
+
+    def test_the_requests_of_a_transaction_across_shards(self) -> None:
+        # "Requests of version 11, byte by byte": the others a client sends.
+        def shard(*args: Any) -> bytes:
+            return encoded(codec.request(codec.SHARD, *args))
+
+        self.assertEqual(shard(codec.SHARD_BEGIN, None), hexed("e8 07 17 06 00"))
+        self.assertEqual(shard(codec.SHARD_BEGIN, 1_700_000_000_000_000), hexed("e8 07 17 06 01 80 80 f2 81 83 89 85 06"))
+        self.assertEqual(shard(codec.SHARD_SEAL), hexed("e8 07 17 07"))
+        parts = [(0, bytes(range(1, 17))), (3, bytes(range(17, 33)))]
+        self.assertEqual(
+            shard(codec.SHARD_COMMIT, parts),
+            hexed("e8 07 17 08 02 00 10 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 03 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20"),
+        )
+        # A shard's number is one the wire's 32 bits hold.
+        with self.assertRaises(ValueError):
+            shard(codec.SHARD_COMMIT, [(1 << 32, bytes(16))])
 
 
 def orders() -> TableDef:

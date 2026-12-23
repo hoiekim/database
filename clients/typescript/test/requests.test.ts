@@ -164,6 +164,21 @@ test("the requests of a sharded database", () => {
   assert.equal(sharded(2 ** 32 - 1, []), bytes("e8 07 12 19 04 73 68 6f 70 ff ff ff ff 0f 00"));
 });
 
+test("the requests of a transaction across shards", () => {
+  // "Requests of version 11, byte by byte": the others a client sends.
+  const shard = (request: ast.ShardRequest): string => encoded({ kind: "shard", shard: request });
+  assert.equal(shard({ kind: "begin", at: null }), bytes("e8 07 17 06 00"));
+  assert.equal(shard({ kind: "begin", at: 1_700_000_000_000_000n }), bytes("e8 07 17 06 01 80 80 f2 81 83 89 85 06"));
+  assert.equal(shard({ kind: "seal" }), bytes("e8 07 17 07"));
+  const ticket = (from: number): Uint8Array => Uint8Array.from({ length: 16 }, (_, i) => from + i);
+  assert.equal(
+    shard({ kind: "commit", parts: [[0, ticket(1)], [3, ticket(17)]] }),
+    bytes("e8 07 17 08 02 00 10 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 03 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20"),
+  );
+  // A shard's number is one the wire's 32 bits hold.
+  for (const n of [-1, 1.5, 2 ** 32]) assert.throws(() => shard({ kind: "commit", parts: [[n, ticket(0)]] }), RangeError, String(n));
+});
+
 test("a sharded database and its tables as the client asks for them, and the shard key it refuses", async () => {
   const written: string[] = [];
   const frame = (...payload: number[]): Uint8Array => {
