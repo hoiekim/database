@@ -1216,12 +1216,16 @@ const (
 	ddlDropIndex
 )
 
-// What this client asks in a SHARD request: the shard map, and that a
-// sharded database make a table. The others are for a client that runs
-// transactions across shards itself, and for the servers of a cluster.
+// What this client asks in a SHARD request: the shard map, that a sharded
+// database make a table, and a transaction across shards: begun on a
+// shard, sealed there, and committed by the database from every shard's
+// ticket. The others are for the servers of a cluster.
 const (
 	shardReadMap     uint8 = 1
 	shardCreateTable uint8 = 2
+	shardBegin       uint8 = 6
+	shardSeal        uint8 = 7
+	shardCommit      uint8 = 8
 )
 
 // The administration requests, in an ADMIN request.
@@ -1406,6 +1410,45 @@ func shardCreateTableRequest(t ast.TableSpec, key int, ifNotExists bool) request
 		putTable(w, t)
 		w.count(key)
 		w.flag(ifNotExists)
+	}}
+}
+
+// shardBeginRequest begins an optimistic transaction on a shard, its
+// clock at the microseconds since the epoch at says, or with at nil at
+// the shard's own; the shard answers with that time.
+func shardBeginRequest(at *int64) request {
+	return request{tag: reqShard, fields: func(w *writer) {
+		w.u8(shardBegin)
+		w.flag(at != nil)
+		if at != nil {
+			w.zigzag(*at)
+		}
+	}}
+}
+
+// shardSealRequest ends a shard's part of a transaction across shards
+// without committing it; the shard answers with a ticket.
+func shardSealRequest() request {
+	return request{tag: reqShard, fields: func(w *writer) { w.u8(shardSeal) }}
+}
+
+// sealed is a shard's part of a transaction across shards: the shard's
+// number and the ticket it sealed the part with.
+type sealed struct {
+	shard  uint32
+	ticket []byte
+}
+
+// shardCommitRequest asks the database to commit a transaction across
+// shards from every shard's sealed part, on all of them or on none.
+func shardCommitRequest(parts []sealed) request {
+	return request{tag: reqShard, fields: func(w *writer) {
+		w.u8(shardCommit)
+		w.count(len(parts))
+		for _, part := range parts {
+			w.varint(uint64(part.shard))
+			w.blob(part.ticket)
+		}
 	}}
 }
 

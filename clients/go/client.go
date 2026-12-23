@@ -389,6 +389,12 @@ type Transaction struct {
 	statements
 	mu    sync.Mutex
 	lease *lease
+	// across is, in a sharded database, the transaction as it is on each
+	// shard it has come to, in place of lease; nil once it has ended.
+	across *across
+	// spanned is whether it has come to more than one shard of a sharded
+	// database.
+	spanned bool
 	// pending is how to begin the transaction while it has not begun on
 	// the server: its first statement takes the begin along.
 	pending *beginning
@@ -426,6 +432,12 @@ func (tx *Transaction) note(err error) {
 func (tx *Transaction) call(ctx context.Context, req request) (response, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	if a := tx.across; a != nil {
+		res, err := a.call(ctx, req)
+		tx.spanned = tx.spanned || a.spans()
+		tx.note(err)
+		return res, err
+	}
 	l := tx.lease
 	if l == nil {
 		return response{}, ended()
@@ -455,6 +467,12 @@ func (tx *Transaction) call(ctx context.Context, req request) (response, error) 
 func (tx *Transaction) finish(ctx context.Context, tag uint8) error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	if a := tx.across; a != nil {
+		tx.across = nil
+		err := a.finish(ctx, tag == reqCommit)
+		tx.note(err)
+		return err
+	}
 	l := tx.lease
 	if l == nil {
 		return ended()
@@ -499,11 +517,32 @@ func (tx *Transaction) spansShards() bool {
 	return tx.severalShards
 }
 
+// spans is whether, in a sharded database, the transaction has come to
+// more than one shard: no run of its work can then be the only writer.
+func (tx *Transaction) spans() bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.spanned
+}
+
 // Ended is whether the transaction was committed or rolled back.
 func (tx *Transaction) Ended() bool {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	return tx.lease == nil
+	return tx.lease == nil && tx.across == nil
+}
+
+// savepoint sends a request about a savepoint: tag, of the one named.
+func (tx *Transaction) savepoint(ctx context.Context, tag uint8, name string) error {
+	tx.mu.Lock()
+	if a := tx.across; a != nil {
+		defer tx.mu.Unlock()
+		err := a.savepoint(ctx, tag, name)
+		tx.note(err)
+		return err
+	}
+	tx.mu.Unlock()
+	return ok(tx.call(ctx, named(tag, name)))
 }
 
 // Commit makes the transaction's changes permanent and visible. When it
@@ -515,18 +554,18 @@ func (tx *Transaction) Rollback(ctx context.Context) error { return tx.finish(ct
 
 // Savepoint marks a point to return to with RollbackTo.
 func (tx *Transaction) Savepoint(ctx context.Context, name string) error {
-	return ok(tx.call(ctx, named(reqSavepoint, name)))
+	return tx.savepoint(ctx, reqSavepoint, name)
 }
 
 // RollbackTo undoes everything since the savepoint, which stays in
 // place. It also clears the failed state a statement error left behind.
 func (tx *Transaction) RollbackTo(ctx context.Context, name string) error {
-	return ok(tx.call(ctx, named(reqRollbackTo, name)))
+	return tx.savepoint(ctx, reqRollbackTo, name)
 }
 
 // Release forgets the savepoint, keeping what was done since.
 func (tx *Transaction) Release(ctx context.Context, name string) error {
-	return ok(tx.call(ctx, named(reqRelease, name)))
+	return tx.savepoint(ctx, reqRelease, name)
 }
 
 // abandon rolls back a transaction that has not ended, on a context of
@@ -697,6 +736,10 @@ func (c *Client) begin(ctx context.Context, kind ast.TxnKind) (*Transaction, err
 	if err != nil {
 		return nil, err
 	}
+	if c.pool.sharded.Load() {
+		l.release()
+		return c.across(kind), nil
+	}
 	if err := ok(l.conn.call(ctx, beginRequest(kind, millis(c.config.LockWait)))); err != nil {
 		l.release()
 		return nil, err
@@ -713,9 +756,22 @@ func (c *Client) beginLater(ctx context.Context, kind ast.TxnKind) (*Transaction
 	if err != nil {
 		return nil, err
 	}
+	if c.pool.sharded.Load() {
+		l.release()
+		return c.across(kind), nil
+	}
 	tx := newTransaction(l)
 	tx.pending = &beginning{kind, millis(c.config.LockWait)}
 	return tx, nil
+}
+
+// across is a transaction of a sharded database, which has begun
+// nowhere: it begins on each shard its statements come to, and on none
+// before.
+func (c *Client) across(kind ast.TxnKind) *Transaction {
+	tx := newTransaction(nil)
+	tx.across = &across{whole: c.pool, shards: &c.shards, kind: kind, lockWaitMs: millis(c.config.LockWait)}
+	return tx
 }
 
 // Begin starts a transaction that is the database's only writer until it
@@ -769,8 +825,8 @@ func (c *Client) BeginRead(ctx context.Context) (*Transaction, error) {
 // answers from each other, Batch sends the whole transaction as one.)
 //
 // In a sharded database the only writer of one shard is not the only
-// writer of another. Work that writes on several, run as the only
-// writer, is refused there with CodeSeveralShards, and is then run
+// writer of another. Work whose run came to several shards, or that, run
+// as the only writer, is refused a second with CodeSeveralShards, is run
 // beside the other writers again for as long as it conflicts: 24 runs
 // in all, after which the last conflict is returned.
 func (c *Client) Transaction(ctx context.Context, work func(tx *Transaction) error) error {
@@ -780,12 +836,15 @@ func (c *Client) Transaction(ctx context.Context, work func(tx *Transaction) err
 	standsFor, first := c.pool.firstRun()
 	runs := 0
 	var conflict error
+	// spanned is whether a run came to several shards: none can then be
+	// the only writer.
+	spanned := false
 	for attempt := range c.config.OptimisticRuns {
 		if attempt == 0 && !first || attempt > 0 && c.pool.contended() {
 			break
 		}
 		runs++
-		conflicted, err := c.optimistic(ctx, work)
+		conflicted, across, err := c.optimistic(ctx, work)
 		if !conflicted {
 			if err == nil && attempt == 0 {
 				c.pool.noteFirstRun(false, standsFor)
@@ -796,14 +855,29 @@ func (c *Client) Transaction(ctx context.Context, work func(tx *Transaction) err
 		if attempt == 0 {
 			c.pool.noteFirstRun(true, 1)
 		}
+		if across {
+			spanned = true
+			break
+		}
 	}
-	runs++
-	severalShards, err := c.exclusive(ctx, work)
-	if !severalShards {
-		return err
+	if !spanned {
+		runs++
+		severalShards, err := c.exclusive(ctx, work)
+		if !severalShards {
+			return err
+		}
 	}
 	for ; runs < runsAcrossShards; runs++ {
-		conflicted, err := c.optimistic(ctx, work)
+		// After the second run each waits a moment first, more each time
+		// up to 10 ms, for the commits it conflicts with to be over.
+		if runs > 1 {
+			select {
+			case <-time.After(time.Duration(min(runs, 10)) * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		conflicted, _, err := c.optimistic(ctx, work)
 		if !conflicted {
 			return err
 		}
@@ -815,18 +889,20 @@ func (c *Client) Transaction(ctx context.Context, work func(tx *Transaction) err
 // optimistic runs work once beside the other writers and commits it.
 // conflicted is whether a commit made meanwhile changed something the
 // run was told: nothing of it took effect, and it can be run again.
-func (c *Client) optimistic(ctx context.Context, work func(tx *Transaction) error) (conflicted bool, err error) {
+// spanned is whether the run came to several shards of a sharded
+// database.
+func (c *Client) optimistic(ctx context.Context, work func(tx *Transaction) error) (conflicted, spanned bool, err error) {
 	tx, err := c.beginLater(ctx, ast.TxnOptimistic)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if err := run(tx, work); err != nil {
 		conflicted := tx.Conflicted()
 		tx.abandon()
-		return conflicted, err
+		return conflicted, tx.spans(), err
 	}
 	err = tx.Commit(ctx)
-	return isCode(err, CodeConflict), err
+	return isCode(err, CodeConflict), tx.spans(), err
 }
 
 // run calls work, rolling the transaction back if work panics.
@@ -864,7 +940,7 @@ func (c *Client) exclusive(ctx context.Context, work func(tx *Transaction) error
 		return severalShards, err
 	}
 	err = tx.Commit(ctx)
-	return isCode(err, CodeSeveralShards), err
+	return isCode(err, CodeSeveralShards) || err != nil && tx.spansShards(), err
 }
 
 // Serial runs work, once, in a transaction that is the database's only

@@ -24,10 +24,12 @@ import (
 // statement on. So a client whose greeting says the database is sharded
 // asks once for its map, which says how many shards there are and which
 // columns of each table decide a row's shard, and from then on sends a
-// statement outside a transaction that names those columns straight to
-// its shard: it then costs what it costs on any database. Whatever names
-// no one shard, and every transaction, still goes to the database itself
-// (docs/PROTOCOL.md, "A client that sends statements to the shards").
+// statement that names those columns straight to its shard: it then
+// costs what it costs on any database. Whatever names no one shard still
+// goes to the database itself (docs/PROTOCOL.md, "A client that sends
+// statements to the shards"). A transaction is begun on each shard a
+// statement of it comes to, and its statements go straight to their
+// shards too (across, below).
 //
 // A shard sent a statement for rows that are not its own refuses it with
 // CodeWrongShard, having run nothing: the map changed, as a split changes
@@ -1019,4 +1021,281 @@ func (c *Client) onItsShard(ctx context.Context, req request, send func(l *lease
 		return true, err
 	}
 	return false, nil
+}
+
+// ------------------------------------------------------------ transactions
+
+// across is a transaction of a sharded database: begun on each shard a
+// statement of it comes to, with the one clock, and ended on all of them
+// at once.
+//
+// A statement inside it names its shard, or reads tables every shard
+// holds whole. A transaction that stays on one shard is that shard's, and
+// commits there as on any database. One that came to several commits
+// through the database's order: each shard seals its part (ends it
+// without committing, keeping its requests), and a server that answers
+// for the database has every shard run its part again at one place in
+// the order, where each request must answer as it did.
+type across struct {
+	// whole is the connections to the database itself.
+	whole      *pool
+	shards     *shards
+	kind       ast.TxnKind
+	lockWaitMs uint64
+	// time is what now() reads in it, once it has begun somewhere.
+	time *int64
+	// open is the shards it has begun on, each with the connection it
+	// holds, in the order it came to them.
+	open []openShard
+	// savepoints is the savepoints that stand, the oldest first: a shard
+	// it comes to later is given them before anything else.
+	savepoints []string
+	// refused is whether it was refused a second shard, as its first
+	// shard's only writer: it can only be ended, and nothing of it takes
+	// effect.
+	refused bool
+	// failed is whether a statement of it failed: only a rollback is left.
+	failed bool
+}
+
+// openShard is a shard a transaction across shards has begun on.
+type openShard struct {
+	shard uint32
+	lease *lease
+}
+
+func failedBefore() *DbError {
+	return dbError(CodeTransactionAborted, "an earlier statement failed: the transaction can only be rolled back")
+}
+
+func unexpectedOfShard(what string) *DbError {
+	return dbError(CodeInternal, "a shard gave an unexpected answer to %s", what)
+}
+
+// spans is whether it has begun on more than one shard.
+func (a *across) spans() bool { return len(a.open) > 1 }
+
+// shardFor is the shard a request of the transaction is for.
+func (a *across) shardFor(ctx context.Context, req request) (uint32, error) {
+	if req.tag == reqDDL {
+		return 0, dbError(CodeInvalidRequest, "the tables of a sharded database are changed outside a transaction")
+	}
+	m, err := a.shards.read(ctx, a.whole)
+	if err != nil {
+		return 0, err
+	}
+	r := m.route(req, nil)
+	if r.isAny() {
+		// What any shard answers alike, a shard it is on already does.
+		if len(a.open) > 0 {
+			return a.open[0].shard, nil
+		}
+		return (a.shards.next.Add(1) - 1) % uint32(len(m.bits)), nil
+	}
+	if shard, one := r.one(); one {
+		return shard, nil
+	}
+	return 0, dbError(CodeInvalidRequest, "inside a transaction on a sharded database a statement names the shard key of its rows, or reads only reference tables: this one is for several shards, or for all of them. Send it on its own, or in a batch")
+}
+
+// on is the transaction's connection to a shard, begun there if it has
+// not been.
+func (a *across) on(ctx context.Context, shard uint32) (*lease, error) {
+	for _, o := range a.open {
+		if o.shard == shard {
+			return o.lease, nil
+		}
+	}
+	if a.kind == ast.TxnExclusive && len(a.open) > 0 {
+		a.refused = true
+		return nil, dbError(CodeSeveralShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with Transaction, which runs beside other writers and may span shards")
+	}
+	l, err := a.shards.pool(a.whole.config, shard).acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	begun := func() error {
+		if a.kind == ast.TxnOptimistic {
+			res, err := l.conn.call(ctx, shardBeginRequest(a.time))
+			if err != nil {
+				return err
+			}
+			if res.tag != resTime {
+				return unexpectedOfShard("the beginning of a transaction")
+			}
+			a.time = &res.micros
+		} else {
+			res, err := l.conn.call(ctx, beginRequest(a.kind, a.lockWaitMs))
+			if err != nil {
+				return err
+			}
+			if res.tag != resOk {
+				return unexpectedOfShard("the beginning of a transaction")
+			}
+		}
+		l.held = true
+		for _, name := range a.savepoints {
+			if err := ok(l.conn.call(ctx, named(reqSavepoint, name))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := begun(); err != nil {
+		// Still held, the connection is closed, and the shard ends what
+		// it began.
+		l.release()
+		return nil, err
+	}
+	a.open = append(a.open, openShard{shard, l})
+	return l, nil
+}
+
+// savepoint makes a savepoint, goes back to one or lets one go, by tag:
+// on every shard the transaction has begun on.
+func (a *across) savepoint(ctx context.Context, tag uint8, name string) error {
+	if a.failed && tag != reqRollbackTo {
+		return failedBefore()
+	}
+	if tag == reqSavepoint {
+		a.savepoints = append(a.savepoints, name)
+	} else {
+		at := -1
+		for i := len(a.savepoints) - 1; i >= 0; i-- {
+			if a.savepoints[i] == name {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			return dbError(CodeNotFound, "no savepoint %q", name)
+		}
+		if tag == reqRollbackTo {
+			a.savepoints = a.savepoints[:at+1]
+		} else {
+			a.savepoints = a.savepoints[:at]
+		}
+	}
+	for _, o := range a.open {
+		if err := ok(o.lease.conn.call(ctx, named(tag, name))); err != nil {
+			return err
+		}
+	}
+	// Every savepoint that stands was made before anything failed: back
+	// at one, nothing has.
+	if tag == reqRollbackTo {
+		a.failed = false
+	}
+	return nil
+}
+
+func (a *across) call(ctx context.Context, req request) (response, error) {
+	// After a statement that failed, only a rollback is left, to the
+	// transaction's beginning or to a savepoint: as on one database,
+	// where the server holds to it. Here a statement can fail before any
+	// shard is sent it, and no shard knows.
+	if a.failed {
+		return response{}, failedBefore()
+	}
+	res, err := a.statement(ctx, req)
+	// One that only reads has nothing to commit, and goes on.
+	if err != nil && a.kind != ast.TxnRead {
+		a.failed = true
+	}
+	return res, err
+}
+
+func (a *across) statement(ctx context.Context, req request) (response, error) {
+	shard, err := a.shardFor(ctx, req)
+	if err != nil {
+		return response{}, err
+	}
+	l, err := a.on(ctx, shard)
+	if err != nil {
+		return response{}, err
+	}
+	res, err := l.conn.call(ctx, req)
+	if !isCode(err, CodeWrongShard) {
+		return res, err
+	}
+	// The shards changed under it: nothing was run, and the transaction
+	// can be run again by the map as it is now.
+	if _, err := a.shards.readAgain(ctx, a.whole); err != nil {
+		return response{}, err
+	}
+	return response{}, dbError(CodeConflict, "the shards of the database changed while the transaction ran: nothing of it took effect, and it can be run again")
+}
+
+// end ends a shard's part of the transaction with tag, a commit or a
+// rollback, and gives its connection back.
+func end(ctx context.Context, l *lease, tag uint8) error {
+	err := ok(l.conn.call(ctx, plain(tag)))
+	if !l.conn.unsent {
+		// Sent, the shard has ended it, whatever the answer; never sent,
+		// it is still open there, and the connection is closed rather
+		// than pooled.
+		l.held = false
+	}
+	l.release()
+	return err
+}
+
+// finish commits the transaction, or rolls it back, on every shard it
+// has begun on.
+func (a *across) finish(ctx context.Context, commit bool) error {
+	failedEarlier := commit && a.failed && !a.refused
+	refused := commit && a.refused
+	// Refused a second shard, what it did on the first is undone: also
+	// for whoever goes on to commit regardless.
+	commit = commit && !a.refused && !a.failed
+	open := a.open
+	a.open = nil
+	if !commit || len(open) < 2 || a.kind != ast.TxnOptimistic {
+		tag := reqRollback
+		if commit {
+			tag = reqCommit
+		}
+		var outcome error
+		for _, o := range open {
+			if err := end(ctx, o.lease, tag); err != nil && outcome == nil {
+				outcome = err
+			}
+		}
+		switch {
+		case refused:
+			return dbError(CodeTransactionAborted, "the transaction was refused a second shard: nothing of it took effect")
+		case failedEarlier:
+			return failedBefore()
+		}
+		return outcome
+	}
+	// On several shards: each seals its part, and the database commits
+	// them at one place in its order, or none of them.
+	parts := make([]sealed, 0, len(open))
+	var failed error
+	for _, o := range open {
+		if failed == nil {
+			res, err := o.lease.conn.call(ctx, shardSealRequest())
+			if err == nil && res.tag != resChunk {
+				err = unexpectedOfShard("the sealing of a transaction")
+			}
+			if err == nil {
+				o.lease.held = false
+				o.lease.release()
+				parts = append(parts, sealed{o.shard, res.chunk})
+				continue
+			}
+			failed = err
+		}
+		end(ctx, o.lease, reqRollback)
+	}
+	if failed != nil {
+		return failed
+	}
+	l, err := a.whole.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer l.release()
+	return ok(l.conn.call(ctx, shardCommitRequest(parts)))
 }

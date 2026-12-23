@@ -276,7 +276,7 @@ func (p *played) requests() []string {
 
 // client is a client of a pool of one connection to the played server,
 // through its socket.
-func (p *played) client(t *testing.T) *Client {
+func (p *played) client(t *testing.T, set ...func(*Config)) *Client {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "played")
 	if err != nil {
@@ -316,6 +316,9 @@ func (p *played) client(t *testing.T) *Client {
 	config := NewConfig("played", 0, "test", "test")
 	config.PoolSize = 1
 	config.Socket = listener.Addr().String()
+	for _, f := range set {
+		f(&config)
+	}
 	return p.connect(t, config)
 }
 
