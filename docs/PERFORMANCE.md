@@ -2839,22 +2839,32 @@ hashed with SHA-256, by code that is written for size and does about
 250 MB a second. A wake sends nothing of the database's, so it has no
 body of that size to sign.
 
-The builds, by `cargo build --release --locked -p hoie-database`:
+The builds, by `cargo build --release --locked -p hoie-database`, before
+a wake asked the store what it could at once and since:
 
-| Features | Server binary |
-|---|---:|
-| none | 3,214,456 B |
-| `objects` | 3,309,712 B |
-| `cluster` | 5,136,472 B |
-| `cluster,objects` | 5,240,704 B |
-| `tls,cluster` | 7,157,288 B |
-| `tls,cluster,objects` | 7,266,216 B |
+| Features | Before | Now |
+|---|---:|---:|
+| none | 3,214,624 B | 3,214,592 B |
+| `objects` | 3,309,880 B | 3,311,064 B |
+| `cluster` | 5,417,968 B | 5,494,520 B |
+| `cluster,objects` | 5,520,664 B | 5,616,288 B |
+| `tls,cluster` | 7,486,976 B | 7,562,888 B |
+| `tls,cluster,objects` | 7,599,104 B | 7,689,912 B |
 
-A build without the feature was 1.2 kB larger than before it existed:
-the words it refuses an `s3://` place with. The feature is about 95 kB
-on a server of its own, 104 kB in a cluster's and 109 kB with TLS: the
-requests, their signing, and reading the answers. It adds no
-dependency.
+A build without `cluster` is what it was, to 32 bytes. With it, the
+wake that asks at once is 77 kB: the opening of a history's pages by
+listing and opening all at once (15 kB of code), the threads it runs
+them on, the new history's files written together, and the files a
+layer is read from when first asked. With `objects`, 19 kB more: an
+object's end fetched with its beginning, a listing that stops at a
+name, and the stretches an object keeps, of which a server with
+`objects` and no cluster has 1.2 kB.
+
+When `objects` came in, a build without the feature was 1.2 kB larger
+than before it existed: the words it refuses an `s3://` place with.
+The feature is about 95 kB on a server of its own, 104 kB in a
+cluster's and 109 kB with TLS: the requests, their signing, and reading
+the answers. It adds no dependency.
 
 ### On machines of their own: G1 and G2, ready to run
 
