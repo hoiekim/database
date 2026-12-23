@@ -892,16 +892,138 @@ final class Across {
         return shard
     }
 
+    /// Sends `request` on the connection of each of `parts`, every one
+    /// before any answer is read, then reads each answer: one request to
+    /// each of several shards takes the time of the slowest, not of all.
+    /// Each answer is the response, or the error in its place. For
+    /// requests answered in one frame that carry no prepared statement.
+    private static func each(_ parts: [(shard: UInt32, lease: Lease)], _ request: Request) -> [Result<Response, Error>] {
+        var answers: [Result<Response, Error>] = []
+        var sent: [Conn?] = []
+        for part in parts {
+            do {
+                let conn = try connOf(part.lease)
+                try conn.send(request)
+                sent.append(conn)
+                answers.append(.success(.ok))
+            } catch {
+                sent.append(nil)
+                answers.append(.failure(error))
+            }
+        }
+        for (i, conn) in sent.enumerated() {
+            guard let conn = conn else {
+                continue
+            }
+            do {
+                let response = try conn.receive()
+                conn.settle()
+                if case .error(let failure) = response {
+                    if failure.code == .unavailable {
+                        conn.gone = true
+                    }
+                    answers[i] = .failure(failure)
+                } else {
+                    answers[i] = .success(response)
+                }
+            } catch {
+                answers[i] = .failure(error)
+            }
+        }
+        return answers
+    }
+
+    /// The first error of several answers, if any.
+    private static func firstError(_ answers: [Result<Response, Error>]) -> Error? {
+        for answer in answers {
+            if case .failure(let error) = answer {
+                return error
+            }
+        }
+        return nil
+    }
+
+    /// Refuses an exclusive transaction a second shard.
+    private func second() throws {
+        if kind == .exclusive && !begun.isEmpty {
+            refused = true
+            throw DbError(.severalShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards")
+        }
+    }
+
+    /// Whether the transaction is begun on `shard` with `request`, its
+    /// first statement there, in one round trip: where it has not begun
+    /// there yet, is not one that only reads, which goes on past a
+    /// statement that failed, and has no savepoint the shard must be given
+    /// first.
+    private func withBegin(_ shard: UInt32, _ request: Request) -> Bool {
+        switch request {
+        case .query, .insert, .update, .delete, .prepared:
+            return kind != .read && savepoints.isEmpty && !begun.contains(where: { $0.shard == shard })
+        default:
+            return false
+        }
+    }
+
+    /// Begins the transaction on `shard` with its first statement there,
+    /// and answers what the statement does. Whatever the answer, the shard
+    /// holds the transaction from then on, unless the connection was lost.
+    private func beginWith(_ shard: UInt32, _ request: Request) throws -> Response {
+        try second()
+        let pool = shards.pool(whole, shard)
+        do {
+            return try first(shard, pool.acquire(), request)
+        } catch let failure as DbError where failure.code == .connection {
+            // As in `on`: the shard was let go where the connection was
+            // kept, and what was sent on it was undone with it.
+            pool.clear()
+            return try first(shard, pool.acquire(), request)
+        }
+    }
+
+    /// Sends a shard the transaction's begin and its first statement there.
+    private func first(_ shard: UInt32, _ lease: Lease, _ statement: Request) throws -> Response {
+        let answers: [Response]
+        do {
+            let conn = try Across.connOf(lease)
+            if kind == .optimistic {
+                answers = try conn.callBatch(.shard(.beginWith(at: time, statement: statement)), statements: 2)
+            } else {
+                answers = try [conn.call(.beginWith(kind, lockWaitMs: lockWaitMs, statement: statement))]
+            }
+        } catch let failure as DbError where failure.code != .connection {
+            // The shard holds it, to be ended.
+            held(shard, lease)
+            throw failure
+        } catch {
+            // Lost, the connection took the transaction with it.
+            lease.release()
+            throw error
+        }
+        held(shard, lease)
+        if kind != .optimistic {
+            return answers[0]
+        }
+        guard case .time(let micros) = answers[0] else {
+            throw Across.unexpectedOfShard("the beginning of a transaction")
+        }
+        time = micros
+        return answers[1]
+    }
+
+    /// Notes a connection that holds the transaction on its shard.
+    private func held(_ shard: UInt32, _ lease: Lease) {
+        lease.held = true
+        begun.append((shard: shard, lease: lease))
+    }
+
     /// The transaction's connection to a shard, begun there if it has not
     /// been.
     private func on(_ shard: UInt32) throws -> Conn {
         if let found = begun.first(where: { $0.shard == shard }) {
             return try Across.connOf(found.lease)
         }
-        if kind == .exclusive && !begun.isEmpty {
-            refused = true
-            throw DbError(.severalShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards")
-        }
+        try second()
         let pool = shards.pool(whole, shard)
         var lease = try pool.acquire()
         do {
@@ -959,8 +1081,8 @@ final class Across {
             }
             savepoints.removeSubrange((back ? at + 1 : at)...)
         }
-        for part in begun {
-            try Across.ok(Across.connOf(part.lease).call(request))
+        for answer in Across.each(begun, request) {
+            try Across.ok(answer.get())
         }
         return .ok
     }
@@ -1005,9 +1127,12 @@ final class Across {
     }
 
     private func statement(_ request: Request) throws -> Response {
-        let conn = try on(try shardFor(request))
+        let shard = try shardFor(request)
         do {
-            return try conn.call(request)
+            if withBegin(shard, request) {
+                return try beginWith(shard, request)
+            }
+            return try on(shard).call(request)
         } catch let failure as DbError where failure.code == .wrongShard {
             // The shards changed under it: nothing was run, and the
             // transaction can be run again by the map as it is now.
@@ -1016,15 +1141,23 @@ final class Across {
         }
     }
 
-    /// Ends a shard's part with a commit or a rollback, and gives its
-    /// connection back.
-    private static func end(_ lease: Lease, _ request: Request) throws {
-        defer {
+    /// Ends each shard's part with a commit or a rollback, all at once,
+    /// and gives their connections back. The first error, if any.
+    private static func end(_ parts: [(shard: UInt32, lease: Lease)], _ request: Request) -> Error? {
+        let answers = each(parts, request)
+        for part in parts {
             // Whatever the answer, the shard has ended it.
-            lease.held = false
-            lease.release()
+            part.lease.held = false
+            part.lease.release()
         }
-        try ok(connOf(lease).call(request))
+        for answer in answers {
+            do {
+                try ok(answer.get())
+            } catch {
+                return error
+            }
+        }
+        return nil
     }
 
     /// Commits the transaction, or rolls it back, on every shard it has
@@ -1038,16 +1171,8 @@ final class Across {
         let ending = begun
         begun = []
         if !commit || ending.count < 2 || kind != .optimistic {
-            var outcome: Error? = nil
-            for part in ending {
-                do {
-                    try Across.end(part.lease, commit ? .commit : .rollback)
-                } catch {
-                    if outcome == nil {
-                        outcome = error
-                    }
-                }
-            }
+            // Each shard ends its part at once.
+            let outcome = Across.end(ending, commit ? .commit : .rollback)
             if refusedCommit {
                 throw DbError(.transactionAborted, "the transaction was refused a second shard: nothing of it took effect")
             }
@@ -1059,28 +1184,28 @@ final class Across {
             }
             return
         }
-        // On several shards: each seals its part, and the database commits
-        // them at one place in its order, or none of them.
+        // On several shards: each seals its part, all at once, and the
+        // database commits them at one place in its order, or none of them.
+        let sealed = Across.each(ending, .shard(.seal))
         var parts: [SealedPart] = []
+        var unsealed: [(shard: UInt32, lease: Lease)] = []
         var sealing: Error? = nil
-        for part in ending {
-            if sealing == nil {
-                do {
-                    guard case .chunk(let ticket) = try Across.connOf(part.lease).call(.shard(.seal)) else {
-                        throw Across.unexpectedOfShard("the sealing of a transaction")
-                    }
-                    part.lease.held = false
-                    part.lease.release()
-                    parts.append(SealedPart(shard: part.shard, ticket: ticket))
-                    continue
-                } catch {
-                    sealing = error
-                }
+        for (part, answer) in zip(ending, sealed) {
+            if case .success(.chunk(let ticket)) = answer {
+                part.lease.held = false
+                part.lease.release()
+                parts.append(SealedPart(shard: part.shard, ticket: ticket))
+                continue
             }
-            // A failure here closes the connection, which ends it there too.
-            _ = try? Across.end(part.lease, .rollback)
+            if sealing == nil {
+                sealing = Across.firstError([answer]) ?? Across.unexpectedOfShard("the sealing of a transaction")
+            }
+            unsealed.append(part)
         }
         if let sealing = sealing {
+            // What was sealed is never committed, and is let go of in
+            // time; what was not is rolled back.
+            _ = Across.end(unsealed, .rollback)
             throw sealing
         }
         let lease = try whole.acquire()

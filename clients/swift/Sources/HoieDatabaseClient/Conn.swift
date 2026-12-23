@@ -107,6 +107,8 @@ private func preparedIn(_ request: Request, _ change: (UInt64, Request?) -> Requ
         return .beginWith(kind, lockWaitMs: lockWaitMs, statement: preparedIn(statement, change))
     case .explain(let statement):
         return .explain(preparedIn(statement, change))
+    case .shard(.beginWith(let at, let statement)):
+        return .shard(.beginWith(at: at, statement: preparedIn(statement, change)))
     case .batch(let items):
         return .batch(items.map { BatchItemSpec(statement: preparedIn($0.statement, change), expect: $0.expect) })
     default:
@@ -407,6 +409,9 @@ final class Conn {
                     gone = true
                 }
                 throw failure
+            case .time where answers.isEmpty && Conn.beginsShard(request):
+                // A shard begun with a statement: the time comes first.
+                answers.append(response)
             default:
                 // Not an answer a batch has: what comes after it cannot
                 // be told apart, and the connection stays broken.
@@ -415,6 +420,15 @@ final class Conn {
         }
         settle()
         return answers
+    }
+
+    /// Whether `request` begins a transaction on a shard with its first
+    /// statement.
+    private static func beginsShard(_ request: Request) -> Bool {
+        if case .shard(.beginWith) = request {
+            return true
+        }
+        return false
     }
 
     /// Sends a request and reads its whole answer. An error from the

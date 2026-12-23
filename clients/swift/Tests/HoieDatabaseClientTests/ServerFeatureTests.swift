@@ -1092,8 +1092,8 @@ final class ClusterTests: OwnServerCase {
         }
 
         // Read on two shards, written on two, committed on both. Each shard
-        // is sent its statements alone, with the transaction's beginning
-        // and its seal; the database, the commit of the two.
+        // is sent its statements alone, the first with the transaction's
+        // beginning, and its seal; the database, the commit of the two.
         var before = forwarder.of(databases)
         let moved = try bank.transaction { tx -> Int64 in
             let from = try balance(tx, here)
@@ -1108,10 +1108,10 @@ final class ClusterTests: OwnServerCase {
             XCTAssertEqual(clockHere, clockThere)
             return price
         }
-        // Shard 2: begin, a read, the item, an update, a read, the clock,
-        // the seal. Shard 1: begin, a read, an update, a read, the clock,
-        // the seal. The database: the commit.
-        XCTAssertEqual(since(before), [1, 0, 6, 7])
+        // Shard 2: begin with a read, the item, an update, a read, the
+        // clock, the seal. Shard 1: begin with a read, an update, a read,
+        // the clock, the seal. The database: the commit.
+        XCTAssertEqual(since(before), [1, 0, 5, 6])
         XCTAssertEqual(moved, 5)
         XCTAssertEqual(try balances(), [95, 105])
 
@@ -1131,7 +1131,7 @@ final class ClusterTests: OwnServerCase {
         _ = try rolled.update(to(here, 1))
         _ = try rolled.update(to(there, 1))
         try rolled.rollback()
-        XCTAssertEqual(since(before), [0, 0, 3, 3])
+        XCTAssertEqual(since(before), [0, 0, 2, 2])
         XCTAssertEqual(try balances(), [95, 0])
         // A savepoint stands on every shard it comes to, before and after.
         let saved = try bank.beginOptimistic()
@@ -1153,7 +1153,7 @@ final class ClusterTests: OwnServerCase {
         try bank.exclusive { t -> Void in
             _ = try t.update(to(elsewhere, col("balance").add(1)))
         }
-        XCTAssertEqual(since(before), [0, 6, 0, 0])
+        XCTAssertEqual(since(before), [0, 4, 0, 0])
         XCTAssertEqual(try balance(bank, elsewhere), 102)
         // The only writer of one shard is not the only writer of two.
         let alone = try bank.begin()

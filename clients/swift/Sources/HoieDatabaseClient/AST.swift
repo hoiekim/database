@@ -672,6 +672,10 @@ enum ShardRequest: Equatable {
     /// shard it came to) or, with nil, at the shard's own: answered with
     /// that time.
     case begin(at: Int64?)
+    /// `begin` and the transaction's first statement on the shard, in one
+    /// round trip: answered with the time, then with the statement's
+    /// answer. From protocol version 12.
+    indirect case beginWith(at: Int64?, statement: Request)
     /// Ends a shard's part of a transaction across shards without
     /// committing it: answered with a ticket of 16 bytes.
     case seal
