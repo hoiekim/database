@@ -661,4 +661,199 @@ void Shards::clear() {
     for (const std::shared_ptr<Pool>& pool : pools) pool->clear();
 }
 
+// ------------------------------------------------------- transactions
+
+namespace {
+
+DbError failed_before() {
+    return DbError(ErrorCode::TransactionAborted, "an earlier statement failed: the transaction can only be rolled back");
+}
+
+DbError unexpected_of_shard(const std::string& what) {
+    return DbError(ErrorCode::Internal, "a shard gave an unexpected answer to " + what);
+}
+
+void answered_ok(const codec::Response& response) {
+    if (!std::holds_alternative<codec::response::Ok>(response)) {
+        throw unexpected_of_shard("a command");
+    }
+}
+
+/// Ends a shard's part with a commit or a rollback, and gives its
+/// connection back.
+void end(Lease& lease, const codec::Request& request) {
+    // Whatever the answer, the shard has ended it.
+    lease.held = false;
+    answered_ok(lease.conn().call(request));
+}
+
+}  // namespace
+
+Across::Across(std::shared_ptr<Pool> whole, std::shared_ptr<Shards> shards, TxnKind kind, std::int64_t lock_wait_ms)
+    : whole_(std::move(whole)), shards_(std::move(shards)), kind_(kind), lock_wait_ms_(lock_wait_ms) {}
+
+Across::~Across() = default;
+
+std::uint32_t Across::shard_for(const codec::Request& request) {
+    if (std::holds_alternative<rq::Ddl>(request)) {
+        throw DbError(ErrorCode::InvalidRequest, "the tables of a sharded database are changed outside a transaction");
+    }
+    const Route route = shards_->map()->route(request, {});
+    if (route.kind == Route::Kind::Any) {
+        // What any shard answers alike, a shard it is on already does.
+        return open_.empty() ? *shards_->shard_for(request) : open_.front().first;
+    }
+    if (std::optional<std::uint32_t> shard = route.one()) {
+        return *shard;
+    }
+    throw DbError(ErrorCode::InvalidRequest,
+                  "inside a transaction on a sharded database a statement names the shard key of its rows, or reads only reference tables: "
+                  "this one is for several shards, or for all of them. Send it on its own, or in a batch");
+}
+
+Lease& Across::on(std::uint32_t shard) {
+    for (auto& [open, lease] : open_) {
+        if (open == shard) return *lease;
+    }
+    if (kind_ == TxnKind::Exclusive && !open_.empty()) {
+        refused_ = true;
+        throw DbError(ErrorCode::SeveralShards,
+                      "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
+                      "Run it with `transaction`, which runs beside other writers and may span shards");
+    }
+    // Destroyed while still held, the connection is closed, and the shard
+    // ends what it began.
+    auto lease = std::make_unique<Lease>(shards_->pool(*whole_, shard)->acquire());
+    if (kind_ == TxnKind::Optimistic) {
+        const codec::Response answer = lease->conn().call(rq::Shard{rq::Shard::Begin{time_}});
+        const auto* time = std::get_if<codec::response::Time>(&answer);
+        if (time == nullptr) throw unexpected_of_shard("the beginning of a transaction");
+        time_ = time->micros;
+    } else {
+        answered_ok(lease->conn().call(rq::Begin{kind_, lock_wait_ms_}));
+    }
+    lease->held = true;
+    for (const std::string& name : savepoints_) {
+        answered_ok(lease->conn().call(rq::Savepoint{name}));
+    }
+    open_.emplace_back(shard, std::move(lease));
+    return *open_.back().second;
+}
+
+codec::Response Across::savepoint(const codec::Request& request, const std::string& name) {
+    if (std::holds_alternative<rq::Savepoint>(request)) {
+        savepoints_.push_back(name);
+    } else {
+        const auto at = std::find(savepoints_.rbegin(), savepoints_.rend(), name);
+        if (at == savepoints_.rend()) {
+            throw DbError(ErrorCode::NotFound, "no savepoint " + quoted(name));
+        }
+        const std::size_t kept = static_cast<std::size_t>(savepoints_.rend() - at) - (std::holds_alternative<rq::RollbackTo>(request) ? 0 : 1);
+        savepoints_.resize(kept);
+    }
+    for (auto& [shard, lease] : open_) {
+        answered_ok(lease->conn().call(request));
+    }
+    return codec::response::Ok{};
+}
+
+codec::Response Across::call(const codec::Request& request) {
+    // After a statement that failed, only a rollback is left, to the
+    // transaction's beginning or to a savepoint: as on one database, where
+    // the server holds to it. Here a statement can fail before any shard is
+    // sent it, and no shard knows.
+    const bool back = std::holds_alternative<rq::RollbackTo>(request);
+    if (failed_ && !back) {
+        throw failed_before();
+    }
+    const std::string* name = nullptr;
+    if (const auto* s = std::get_if<rq::Savepoint>(&request)) name = &s->name;
+    if (const auto* r = std::get_if<rq::RollbackTo>(&request)) name = &r->name;
+    if (const auto* r = std::get_if<rq::Release>(&request)) name = &r->name;
+    if (name != nullptr) {
+        codec::Response answer = savepoint(request, *name);
+        // Every savepoint that stands was made before anything failed: back
+        // at one, nothing has.
+        if (back) failed_ = false;
+        return answer;
+    }
+    try {
+        return statement(request);
+    } catch (...) {
+        // One that only reads has nothing to commit, and goes on.
+        if (kind_ != TxnKind::Read) failed_ = true;
+        throw;
+    }
+}
+
+codec::Response Across::statement(const codec::Request& request) {
+    Lease& lease = on(shard_for(request));
+    try {
+        return lease.conn().call(request);
+    } catch (const DbError& e) {
+        if (e.code() != ErrorCode::WrongShard) throw;
+    }
+    // The shards changed under it: nothing was run, and the transaction can
+    // be run again by the map as it is now.
+    shards_->read_again(*whole_);
+    throw DbError(ErrorCode::Conflict, "the shards of the database changed while the transaction ran: nothing of it took effect, and it can be run again");
+}
+
+void Across::finish(bool commit) {
+    const bool failed_earlier = commit && failed_ && !refused_;
+    const bool refused = commit && refused_;
+    // Refused a second shard, what it did on the first is undone: also for
+    // whoever goes on to commit regardless.
+    commit = commit && !refused_ && !failed_;
+    std::vector<std::pair<std::uint32_t, std::unique_ptr<Lease>>> open = std::move(open_);
+    open_.clear();
+    if (!commit || open.size() < 2 || kind_ != TxnKind::Optimistic) {
+        std::exception_ptr outcome;
+        for (auto& [shard, lease] : open) {
+            try {
+                if (commit) {
+                    end(*lease, rq::Commit{});
+                } else {
+                    end(*lease, rq::Rollback{});
+                }
+            } catch (const DbError&) {
+                if (!outcome) outcome = std::current_exception();
+            }
+            lease.reset();
+        }
+        if (refused) throw DbError(ErrorCode::TransactionAborted, "the transaction was refused a second shard: nothing of it took effect");
+        if (failed_earlier) throw failed_before();
+        if (outcome) std::rethrow_exception(outcome);
+        return;
+    }
+    // On several shards: each seals its part, and the database commits them
+    // at one place in its order, or none of them.
+    rq::Shard::Commit parts;
+    std::exception_ptr sealing;
+    for (auto& [shard, lease] : open) {
+        if (!sealing) {
+            try {
+                codec::Response answer = lease->conn().call(rq::Shard{rq::Shard::Seal{}});
+                auto* ticket = std::get_if<codec::response::Chunk>(&answer);
+                if (ticket == nullptr) throw unexpected_of_shard("the sealing of a transaction");
+                lease->held = false;
+                parts.parts.emplace_back(shard, std::move(ticket->chunk));
+                lease.reset();
+                continue;
+            } catch (const DbError&) {
+                sealing = std::current_exception();
+            }
+        }
+        try {
+            end(*lease, rq::Rollback{});
+        } catch (const DbError&) {
+            // The connection is closed, which ends it there too.
+        }
+        lease.reset();
+    }
+    if (sealing) std::rethrow_exception(sealing);
+    Lease lease = whole_->acquire();
+    answered_ok(lease.conn().call(rq::Shard{std::move(parts)}));
+}
+
 }  // namespace hoie::database::detail

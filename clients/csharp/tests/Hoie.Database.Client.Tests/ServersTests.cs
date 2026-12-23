@@ -1161,8 +1161,9 @@ public sealed class ServersTests
                                     _asked[database] = _asked.GetValueOrDefault(database) + 1;
                                 }
                             }
-                            await to.WriteAsync(length);
-                            await to.WriteAsync(payload);
+                            // In one piece, which a small write after another
+                            // would not be until the first was answered.
+                            await to.WriteAsync(length.Concat(payload).ToArray());
                         }
                     }
                     catch (Exception e) when (e is IOException or EndOfStreamException or ObjectDisposedException)

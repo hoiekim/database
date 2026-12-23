@@ -2969,8 +2969,11 @@ class IntegrationTest {
                                     } else {
                                         asked.merge(database, 1, Integer::sum);
                                     }
-                                    out.write(length);
-                                    out.write(payload);
+                                    // In one piece, which a small write after another
+                                    // would not be until the first was answered.
+                                    byte[] frame = Arrays.copyOf(length, 4 + payload.length);
+                                    System.arraycopy(payload, 0, frame, 4, payload.length);
+                                    out.write(frame);
                                     out.flush();
                                 }
                             } catch (IOException e) {

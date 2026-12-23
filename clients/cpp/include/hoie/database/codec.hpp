@@ -308,10 +308,10 @@ struct Admin {
                  CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach, CreateSharded, ShardDatabase>
         action;
 };
-/// What a sharded database is asked that another database is not. Of the
-/// kinds docs/PROTOCOL.md lists under "The request `Shard`", these are
-/// the ones the client sends: the others are for the transactions a
-/// client runs on the shards itself, and for the servers of a cluster.
+/// What a sharded database, or one of its shards, is asked that another
+/// database is not. Of the kinds docs/PROTOCOL.md lists under "The request
+/// `Shard`", these are the ones the client sends: the others are for the
+/// servers of a cluster.
 struct Shard {
     /// Asks for the shard map, which is answered as text: see "The shard
     /// map" in docs/PROTOCOL.md.
@@ -324,7 +324,23 @@ struct Shard {
         std::uint32_t key = 0;
         bool if_not_exists = false;
     };
-    std::variant<CreateTable, Map> asked;
+    /// Begins an optimistic transaction on a shard, its clock at `at`
+    /// (microseconds since the epoch, the time it began at on the first
+    /// shard it came to) or, with none, at the shard's own: answered with
+    /// that time.
+    struct Begin {
+        std::optional<std::int64_t> at;
+    };
+    /// Ends a shard's part of a transaction across shards without
+    /// committing it: answered with a ticket of 16 bytes.
+    struct Seal {};
+    /// Asked of the database itself: commits a transaction across shards
+    /// from each shard's number and the ticket it sealed its part with, on
+    /// every shard or on none.
+    struct Commit {
+        std::vector<std::pair<std::uint32_t, Bytes>> parts;
+    };
+    std::variant<CreateTable, Map, Begin, Seal, Commit> asked;
 };
 }  // namespace request
 

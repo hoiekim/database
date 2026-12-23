@@ -186,6 +186,58 @@ private:
     std::atomic<std::uint32_t> next_{0};
 };
 
+class Lease;
+
+/// A transaction of a sharded database: begun on each shard a statement of
+/// it comes to, with the one clock, and ended on all of them at once.
+///
+/// A statement inside it names its shard, or reads tables every shard
+/// holds whole. A transaction that stays on one shard is that shard's, and
+/// commits there as on any database. One that came to several commits
+/// through the database's order: each shard seals its part (ends it
+/// without committing, keeping its requests), and a server that answers
+/// for the database has every shard run its part again at one place in
+/// the order, where each request must answer as it did.
+class Across {
+public:
+    /// `whole` is the connections to the database itself.
+    Across(std::shared_ptr<Pool> whole, std::shared_ptr<Shards> shards, TxnKind kind, std::int64_t lock_wait_ms);
+    ~Across();
+    Across(const Across&) = delete;
+    Across& operator=(const Across&) = delete;
+
+    /// Whether it has begun on more than one shard.
+    bool spans() const noexcept { return open_.size() > 1; }
+    codec::Response call(const codec::Request& request);
+    /// Commits the transaction, or rolls it back, on every shard it has
+    /// begun on.
+    void finish(bool commit);
+
+private:
+    std::uint32_t shard_for(const codec::Request& request);
+    Lease& on(std::uint32_t shard);
+    codec::Response savepoint(const codec::Request& request, const std::string& name);
+    codec::Response statement(const codec::Request& request);
+
+    std::shared_ptr<Pool> whole_;
+    std::shared_ptr<Shards> shards_;
+    TxnKind kind_;
+    std::int64_t lock_wait_ms_;
+    /// What `now()` reads in it, once it has begun somewhere.
+    std::optional<std::int64_t> time_;
+    /// The shards it has begun on, each with the connection it holds, in
+    /// the order it came to them.
+    std::vector<std::pair<std::uint32_t, std::unique_ptr<Lease>>> open_;
+    /// The savepoints that stand, the oldest first: a shard it comes to
+    /// later is given them before anything else.
+    std::vector<std::string> savepoints_;
+    /// It was refused a second shard, as its first shard's only writer: it
+    /// can only be ended, and nothing of it takes effect.
+    bool refused_ = false;
+    /// A statement of it failed: only a rollback is left.
+    bool failed_ = false;
+};
+
 }  // namespace hoie::database::detail
 
 #endif
