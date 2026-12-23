@@ -1226,6 +1226,7 @@ const (
 	shardBegin       uint8 = 6
 	shardSeal        uint8 = 7
 	shardCommit      uint8 = 8
+	shardBeginWith   uint8 = 13
 )
 
 // The administration requests, in an ADMIN request.
@@ -1424,6 +1425,21 @@ func shardBeginRequest(at *int64) request {
 			w.zigzag(*at)
 		}
 	}}
+}
+
+// shardBeginWithRequest is shardBeginRequest and the transaction's
+// first statement on the shard, in one round trip; the shard answers
+// with the time, then with the statement's answer. From protocol
+// version 12.
+func shardBeginWithRequest(at *int64, statement request) request {
+	return request{tag: reqShard, fields: func(w *writer) {
+		w.u8(shardBeginWith)
+		w.flag(at != nil)
+		if at != nil {
+			w.zigzag(*at)
+		}
+		putRequest(w, statement)
+	}, prepared: statement.prepared}
 }
 
 // shardSealRequest ends a shard's part of a transaction across shards

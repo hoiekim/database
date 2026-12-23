@@ -383,6 +383,8 @@ export type ShardRequest =
   | { kind: "map" }
   | { kind: "create_table"; def: TableSpec; key: number; ifNotExists: boolean }
   | { kind: "begin"; at: bigint | null }
+  /** `begin` and the transaction's first statement on the shard, in one round trip. From protocol version 12. */
+  | { kind: "begin_with"; at: bigint | null; statement: Request }
   | { kind: "seal" }
   | { kind: "commit"; parts: readonly (readonly [number, Uint8Array])[] };
 

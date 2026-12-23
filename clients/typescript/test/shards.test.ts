@@ -189,7 +189,7 @@ const answer = (name: string): Uint8Array => framed(unhex(vectors.get(name)!.hex
 /** What the requests are called in what the fake servers note down, by their tags. */
 const ASKED: Record<number, string> = { 2: "ping", 3: "begin", 4: "commit", 5: "rollback", 6: "savepoint", 7: "rollback_to", 8: "release", 9: "query", 10: "insert", 11: "update", 12: "delete", 14: "describe", 17: "now", 19: "prepared", 20: "begin_with", 21: "batch" };
 /** And the requests of a sharded database, by the tag after `Shard`'s. */
-const SHARD_ASKED: Record<number, string> = { 1: "shard map", 6: "shard begin", 7: "shard seal", 8: "shard commit" };
+const SHARD_ASKED: Record<number, string> = { 1: "shard map", 6: "shard begin", 7: "shard seal", 8: "shard commit", 13: "shard begin_with" };
 
 /** The time a shard's fake begins a transaction at, when it is given none. */
 const BEGUN_AT = 1_700_000_000_000_000n;
@@ -231,12 +231,16 @@ function servers(log: string[], sharded: boolean, refusing: Set<string>, errors:
         }
         const asked = tag === 23 ? SHARD_ASKED[r.u8()]! : ASKED[tag]!;
         let noted = `${database} ${asked}`;
-        if (asked === "shard begin" && r.flag()) noted += ` at ${r.zigzag()}`;
+        if ((asked === "shard begin" || asked === "shard begin_with") && r.flag()) noted += ` at ${r.zigzag()}`;
         if (asked === "shard commit") noted += ` ${r.list(() => `${r.varint()}:${r.blob()[0]}`).join(",")}`;
-        if (asked === "begin") noted += ` ${["read", "exclusive", "optimistic"][r.u8()]}`;
+        if (asked === "begin" || asked === "begin_with") noted += ` ${["read", "exclusive", "optimistic"][r.u8()]}`;
+        if (asked === "begin_with") r.varint();
+        // Begun with a statement: the statement, as it would be alone.
+        const within = asked === "shard begin_with" || asked === "begin_with" ? ASKED[r.u8()]! : null;
+        if (within !== null) noted += ` ${within}`;
         if (asked === "savepoint" || asked === "rollback_to" || asked === "release") noted += ` ${r.text()}`;
         log.push(noted);
-        const error = errors.get(`${database} ${asked}`);
+        const error = errors.get(`${database} ${asked}`) ?? (within === null ? undefined : errors.get(`${database} ${within}`));
         // The connection lost, as when the server lets the database go: once.
         if (error === "closed") {
           errors.delete(`${database} ${asked}`);
@@ -245,6 +249,8 @@ function servers(log: string[], sharded: boolean, refusing: Set<string>, errors:
         if (error !== undefined) return answer(`response.error.${error}`);
         if (asked === "shard map") return written((w) => (w.u8(8), w.text(MAP)));
         if (asked === "shard begin") return written((w) => (w.u8(6), w.zigzag(BEGUN_AT)));
+        if (refusing.has(database) && within !== null) return answer("response.error.WrongShard");
+        if (asked === "shard begin_with") return Buffer.concat([written((w) => (w.u8(6), w.zigzag(BEGUN_AT))), answer("response.rows.empty")]);
         if (asked === "shard seal") return written((w) => (w.u8(9), w.blob(ticket(Number(database.split("--")[1]!)))));
         if (tag === 14) return written((w) => (w.u8(4), w.list([ORDERS.spec, ITEMS.spec], putTable)));
         if (asked !== "query" && asked !== "insert" && asked !== "update" && asked !== "delete" && asked !== "prepared" && asked !== "batch" && asked !== "begin_with") return answer("response.ok");
@@ -310,10 +316,11 @@ test("a transaction of a sharded database begins on each shard it comes to, and 
     // Begun, it has been sent nowhere.
     let tx = await db.beginOptimistic();
     assert.deepEqual(log.splice(0), ["shop ping"]);
-    // Its first statement begins it on its shard, with no time: the one
-    // that shard answers is the transaction's clock. Each further shard
-    // is begun at that time, and given the savepoints that stand, oldest
-    // first, before anything else.
+    // Its first statement begins it on its shard, in the same round trip,
+    // with no time: the one that shard answers is the transaction's
+    // clock. Each further shard is begun at that time, and given the
+    // savepoints that stand, oldest first, before anything else: then
+    // it is begun on its own.
     await tx.get("orders", [1, 1]);
     await tx.savepoint("a");
     await tx.savepoint("b");
@@ -330,8 +337,7 @@ test("a transaction of a sharded database begins on each shard it comes to, and 
     assert.deepEqual(log.splice(0), [
       "shop shard map",
       "shop describe",
-      "shop--2 shard begin",
-      "shop--2 query",
+      "shop--2 shard begin_with query",
       "shop--2 savepoint a",
       "shop--2 savepoint b",
       "shop--2 release b",
@@ -350,16 +356,17 @@ test("a transaction of a sharded database begins on each shard it comes to, and 
     ]);
     // On one shard it is that shard's transaction, and commits there.
     await db.transaction((tx) => tx.get("orders", [1, 1]));
-    assert.deepEqual(log.splice(0), ["shop--2 shard begin", "shop--2 query", "shop--2 commit"]);
+    assert.deepEqual(log.splice(0), ["shop--2 shard begin_with query", "shop--2 commit"]);
     // A transaction that sent nothing has nothing to end.
     await (await db.beginOptimistic()).commit();
     assert.deepEqual(log.splice(0), []);
-    // Rolled back, on each shard.
+    // Rolled back, on each shard; a later shard is begun with its first
+    // statement at the first shard's time.
     tx = await db.beginOptimistic();
     await tx.get("orders", [1, 1]);
     await tx.get("orders", [2, 1]);
     await tx.rollback();
-    assert.deepEqual(log.splice(0), ["shop--2 shard begin", "shop--2 query", `shop--1 shard begin at ${BEGUN_AT}`, "shop--1 query", "shop--2 rollback", "shop--1 rollback"]);
+    assert.deepEqual(log.splice(0), ["shop--2 shard begin_with query", `shop--1 shard begin_with at ${BEGUN_AT} query`, "shop--2 rollback", "shop--1 rollback"]);
     await assert.rejects(tx.get("orders", [1, 1]), (e: unknown) => e instanceof DbError && e.code === ErrorCode.TransactionAborted);
     // A reading transaction is begun with `Begin` on each shard, and
     // committed on each.
@@ -382,10 +389,11 @@ test("a transaction of a sharded database begins on each shard it comes to, and 
     await assert.rejects(tx.commit(), (e: unknown) => e instanceof DbError && e.code === ErrorCode.Conflict);
     assert.equal(tx.conflicted, true);
     errors.clear();
-    assert.deepEqual(log.splice(4), ["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"]);
+    assert.deepEqual(log.splice(2), ["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"]);
     log.length = 0;
-    // A shard that cannot seal its part: the rest are rolled back, and
-    // the database is asked nothing.
+    // A shard that cannot seal its part: every shard is asked at once, the
+    // one that could not is rolled back, and the database is asked
+    // nothing.
     const map = ShardMap.parse(MAP, [ORDERS.spec, ITEMS.spec]);
     let third = 3;
     while (map.shardOf(key(third)) === 1 || map.shardOf(key(third)) === 2) third++;
@@ -396,7 +404,7 @@ test("a transaction of a sharded database begins on each shard it comes to, and 
     await tx.get("orders", [third, 1]);
     await assert.rejects(tx.commit(), (e: unknown) => e instanceof DbError && e.code === ErrorCode.TransactionAborted);
     errors.clear();
-    assert.deepEqual(log.splice(6), ["shop--2 shard seal", "shop--1 shard seal", "shop--1 rollback", `shop--${map.shardOf(key(third))} rollback`]);
+    assert.deepEqual(log.splice(3), ["shop--2 shard seal", "shop--1 shard seal", `shop--${map.shardOf(key(third))} shard seal`, "shop--1 rollback"]);
     log.length = 0;
   } finally {
     db.close();
@@ -419,7 +427,7 @@ test("a transaction of a sharded database refuses what it cannot run on its shar
     assert.equal(tx.cameToSeveralShards, true);
     await assert.rejects(tx.get("orders", [1, 1]), code(ErrorCode.TransactionAborted));
     await assert.rejects(tx.commit(), code(ErrorCode.TransactionAborted));
-    assert.deepEqual(log.splice(0), ["shop ping", "shop shard map", "shop describe", "shop--2 begin exclusive", "shop--2 query", "shop--2 rollback"]);
+    assert.deepEqual(log.splice(0), ["shop ping", "shop shard map", "shop describe", "shop--2 begin_with exclusive query", "shop--2 rollback"]);
 
     // A statement that names no one shard is refused before any shard
     // hears of it, and the transaction can then only be rolled back, or
@@ -435,8 +443,7 @@ test("a transaction of a sharded database refuses what it cannot run on its shar
     await assert.rejects(tx.createTable(new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"])), (e: unknown) => code(ErrorCode.InvalidRequest)(e) && /outside a transaction/.test((e as Error).message));
     await assert.rejects(tx.commit(), code(ErrorCode.TransactionAborted));
     assert.deepEqual(log.splice(0), [
-      "shop--2 shard begin",
-      "shop--2 query",
+      "shop--2 shard begin_with query",
       "shop--2 savepoint s",
       "shop--2 rollback_to s",
       `shop--1 shard begin at ${BEGUN_AT}`,
@@ -456,7 +463,7 @@ test("a transaction of a sharded database refuses what it cannot run on its shar
     await tx.get("orders", [1, 1]);
     await tx.commit();
     errors.clear();
-    assert.deepEqual(log.splice(0), ["shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"]);
+    assert.deepEqual(log.splice(0), ["shop--2 shard begin_with update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"]);
 
     // A shard whose connection kept in the pool was closed by its server
     // (it was let go there, as a move does): the transaction is begun
@@ -465,11 +472,23 @@ test("a transaction of a sharded database refuses what it cannot run on its shar
     await tx.get("orders", [2, 1]);
     await tx.rollback();
     log.length = 0;
-    errors.set("shop--1 shard begin", "closed");
+    errors.set("shop--1 shard begin_with", "closed");
     tx = await db.beginOptimistic();
     await tx.get("orders", [2, 1]);
     await tx.commit();
-    assert.deepEqual(log.splice(0), ["shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"]);
+    assert.deepEqual(log.splice(0), ["shop--1 shard begin_with query", "shop--1 shard begin_with query", "shop--1 commit"]);
+    // So does one begun on its own, where a savepoint stands.
+    tx = await db.beginOptimistic();
+    await tx.savepoint("s");
+    await tx.get("orders", [2, 1]);
+    await tx.rollback();
+    log.length = 0;
+    errors.set("shop--1 shard begin", "closed");
+    tx = await db.beginOptimistic();
+    await tx.savepoint("s");
+    await tx.get("orders", [2, 1]);
+    await tx.commit();
+    assert.deepEqual(log.splice(0), ["shop--1 shard begin", "shop--1 shard begin", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"]);
 
     // A shard that says the map is old: the map is read again, and the
     // transaction conflicts, to be run again by the map as it is now.
@@ -480,7 +499,7 @@ test("a transaction of a sharded database refuses what it cannot run on its shar
     assert.equal(tx.conflicted, true);
     await tx.rollback();
     refusing.clear();
-    assert.deepEqual(log.splice(0), ["shop--2 shard begin", "shop--2 query", `shop--1 shard begin at ${BEGUN_AT}`, "shop--1 query", "shop shard map", "shop describe", "shop--2 rollback", "shop--1 rollback"]);
+    assert.deepEqual(log.splice(0), ["shop--2 shard begin_with query", `shop--1 shard begin_with at ${BEGUN_AT} query`, "shop shard map", "shop describe", "shop--2 rollback", "shop--1 rollback"]);
   } finally {
     db.close();
   }
@@ -503,7 +522,7 @@ test("`transaction` runs a transaction across shards again while it conflicts, u
       (e: unknown) => e instanceof DbError && e.code === ErrorCode.Conflict,
     );
     assert.equal(runs, 24);
-    assert.equal(log.filter((line) => line.endsWith("begin exclusive")).length, 0);
+    assert.equal(log.filter((line) => line.includes(" exclusive")).length, 0);
     assert.equal(log.filter((line) => line === "shop shard commit 2:2,1:1").length, 24);
     log.length = 0;
     // One that conflicts and stays on one shard goes on to the write lock.
@@ -513,7 +532,7 @@ test("`transaction` runs a transaction across shards again while it conflicts, u
       if (++runs === 3) errors.delete("shop--2 commit");
       return tx.get("orders", [1, 1]);
     });
-    assert.deepEqual([runs, log.filter((line) => line.endsWith("begin exclusive"))], [3, ["shop--2 begin exclusive"]]);
+    assert.deepEqual([runs, log.filter((line) => line.includes(" exclusive"))], [3, ["shop--2 begin_with exclusive query"]]);
     errors.delete("shop--2 commit");
     log.length = 0;
     // Begun as the only writer, it is refused the second shard and run
@@ -527,15 +546,15 @@ test("`transaction` runs a transaction across shards again while it conflicts, u
       });
       assert.equal(runs, 3);
       assert.deepEqual(log.filter((line) => /begin|commit|rollback|seal/.test(line)).slice(-12), [
-        "shop--2 begin exclusive",
+        "shop--2 begin_with exclusive query",
         "shop--2 rollback",
-        "shop--2 shard begin",
-        `shop--1 shard begin at ${BEGUN_AT}`,
+        "shop--2 shard begin_with query",
+        `shop--1 shard begin_with at ${BEGUN_AT} query`,
         "shop--2 shard seal",
         "shop--1 shard seal",
         "shop shard commit 2:2,1:1",
-        "shop--2 shard begin",
-        `shop--1 shard begin at ${BEGUN_AT}`,
+        "shop--2 shard begin_with query",
+        `shop--1 shard begin_with at ${BEGUN_AT} query`,
         "shop--2 shard seal",
         "shop--1 shard seal",
         "shop shard commit 2:2,1:1",

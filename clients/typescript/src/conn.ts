@@ -734,6 +734,11 @@ export class Conn {
   callBatch(request: ast.Request & { kind: "batch" }, statements: number): Promise<ast.Response[]> {
     return this.exchangeKept(request, statements);
   }
+
+  /** Sends a request answered with `answers` responses, such as a shard's begin with a statement, and reads them all. */
+  callAnswered(request: ast.Request, answers: number): Promise<ast.Response[]> {
+    return this.exchangeKept(request, answers);
+  }
 }
 
 /**

@@ -979,7 +979,7 @@ MOMENT_END, MOMENT_TIME, MOMENT_POSITION = 0, 1, 2
 #: on a shard at a time or at the shard's own (answered with that time),
 #: sealed there (answered with a ticket), and committed by the database
 #: itself from every shard's ticket.
-SHARD_MAP, SHARD_CREATE_TABLE, SHARD_BEGIN, SHARD_SEAL, SHARD_COMMIT = 1, 2, 6, 7, 8
+SHARD_MAP, SHARD_CREATE_TABLE, SHARD_BEGIN, SHARD_SEAL, SHARD_COMMIT, SHARD_BEGIN_WITH = 1, 2, 6, 7, 8, 13
 
 R_OK, R_HELLO, R_ROWS, R_TABLES, R_FLAG, R_TIME, R_NAMES, R_TEXT, R_CHUNK, R_ERROR = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 
@@ -1128,6 +1128,14 @@ def _put_shard(w: Writer, sub: int, args: Sequence[Any]) -> None:
         w.flag(at is not None)
         if at is not None:
             w.zigzag(at)
+    elif sub == SHARD_BEGIN_WITH:
+        # ``SHARD_BEGIN`` and the transaction's first statement on the
+        # shard, in one round trip. From protocol version 12.
+        at, statement = args
+        w.flag(at is not None)
+        if at is not None:
+            w.zigzag(at)
+        put_request(w, statement)
     elif sub == SHARD_SEAL:
         pass
     elif sub == SHARD_COMMIT:

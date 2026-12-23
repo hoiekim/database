@@ -641,10 +641,10 @@ func TestATransactionsStatementsGoStraightToTheirShardsAndItCommitsOnAllOfThemOr
 		same(clock(here), clock(there))
 		return nil
 	}))
-	// Shard 2: begin, a read, the item, an update, a read, the clock, the
-	// seal. Shard 1: begin, a read, an update, a read, the clock, the
-	// seal. The database: the commit.
-	same(since(before), []int{1, 0, 6, 7})
+	// Shard 2: begin with a read, the item, an update, a read, the clock,
+	// the seal. Shard 1: begin with a read, an update, a read, the clock,
+	// the seal. The database: the commit.
+	same(since(before), []int{1, 0, 5, 6})
 	same([]any{moved, balances()}, []any{5, [2]int64{95, 105}})
 
 	// What it read on one shard is changed by another's commit before it
@@ -667,7 +667,7 @@ func TestATransactionsStatementsGoStraightToTheirShardsAndItCommitsOnAllOfThemOr
 	must(t, update(tx, here, 1))
 	must(t, update(tx, there, 1))
 	must(t, tx.Rollback(ctx))
-	same(since(before), []int{0, 0, 3, 3})
+	same(since(before), []int{0, 0, 2, 2})
 	same(balances(), [2]int64{95, 0})
 	// A savepoint stands on every shard it comes to, before and after.
 	tx, err = bank.BeginOptimistic(ctx)
@@ -687,7 +687,7 @@ func TestATransactionsStatementsGoStraightToTheirShardsAndItCommitsOnAllOfThemOr
 	add := func(tx *database.Transaction) error { return update(tx, elsewhere, database.Col("balance").Add(1)) }
 	must(t, bank.Transaction(ctx, add))
 	must(t, bank.Exclusive(ctx, add))
-	same(since(before), []int{0, 6, 0, 0})
+	same(since(before), []int{0, 4, 0, 0})
 	same(balance(bank, elsewhere), 102)
 	code := func(err error, want database.ErrorCode, says string) {
 		t.Helper()

@@ -11,7 +11,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Protocol, Set, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Protocol, Sequence, Set, Tuple, TypeVar, Union
 from urllib.parse import unquote_to_bytes
 
 from . import ast, codec
@@ -1060,6 +1060,39 @@ def _greeting_database(config: Config) -> str:
     """What the greeting names: the database, and the role after it if
     the connection is a role's."""
     return config.database if config.role is None else f"{config.database}{_ROLE_SEPARATOR}{config.role}"
+
+
+def call_each(asks: Sequence[Tuple["Conn", ast.Request]]) -> List[Union[ast.Response, DbError]]:
+    """Sends each connection its request, every one before any answer is
+    read, then reads each answer: one request to each of several servers
+    takes the time of the slowest, not of all. An error is given in its
+    answer's place, not raised. For requests that carry no prepared
+    statement."""
+    sent: List[Optional[DbError]] = []
+    for conn, request in asks:
+        try:
+            conn.send(request, time.monotonic() + conn.patience)
+            sent.append(None)
+        except DbError as e:
+            sent.append(e)
+    answers: List[Union[ast.Response, DbError]] = []
+    for (conn, _), failed in zip(asks, sent):
+        if failed is not None:
+            answers.append(failed)
+            continue
+        try:
+            response = conn._answer(time.monotonic() + conn.patience)
+        except DbError as e:
+            answers.append(e)
+            continue
+        conn.settle()
+        if response.kind == codec.R_ERROR:
+            if response.value.code == ErrorCode.UNAVAILABLE:
+                conn.gone = True
+            answers.append(response.value)
+        else:
+            answers.append(response)
+    return answers
 
 
 class Conn:

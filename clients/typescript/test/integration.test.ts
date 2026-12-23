@@ -2812,8 +2812,8 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
 
       // A reference table is read on a shard, and so is a query whose
       // filter gives the shard key one value, on that value's shard, and
-      // a transaction on its shard: its beginning, its statement and its
-      // commit. A query that names no shard key goes to the database
+      // a transaction on its shard: its beginning with its statement, and
+      // its commit. A query that names no shard key goes to the database
       // itself.
       const sent = toShards();
       assert.equal((await db.get("items", [1]))?.get("price"), 10);
@@ -2824,7 +2824,7 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
       assert.deepEqual([count("market"), toShards()], [whole, sent + 2]);
       assert.equal((await db.query(Query.table("orders").planned())).length, customers.length);
       await db.transaction((tx) => tx.update(Update.table("orders").key([2, 1]).set("item", 21)));
-      assert.deepEqual([count("market"), toShards()], [whole + 1, sent + 5]);
+      assert.deepEqual([count("market"), toShards()], [whole + 1, sent + 4]);
       assert.equal((await db.get("orders", [2, 1]))?.get("item"), 21);
     } finally {
       await forwarder.close();
@@ -2853,8 +2853,9 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
       const since = (before: number[]): number[] => asked().map((n, at) => n - before[at]!);
 
       // Read on two shards, written on two, committed on both. Each
-      // shard is sent its statements alone, with the transaction's
-      // beginning and its seal; the database, the commit of the two.
+      // shard is sent its statements alone, the first with the
+      // transaction's beginning, and its seal; the database, the commit
+      // of the two.
       let before = asked();
       const moved = await db.transaction(async (tx) => {
         const [from, to] = [await balance(tx, here), await balance(tx, there)];
@@ -2867,10 +2868,10 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
         assert.deepEqual(await clock(here), await clock(there));
         return price;
       });
-      // Shard 2: begin, a read, the item, an update, a read, the clock,
-      // the seal. Shard 1: begin, a read, an update, a read, the clock,
-      // the seal. The database: the commit.
-      assert.deepEqual(since(before), [1, 0, 6, 7]);
+      // Shard 2: begin with a read, the item, an update, a read, the
+      // clock, the seal. Shard 1: begin with a read, an update, a read,
+      // the clock, the seal. The database: the commit.
+      assert.deepEqual(since(before), [1, 0, 5, 6]);
       assert.deepEqual([moved, ...(await balances())], [5, 95, 105]);
 
       // What it read on one shard is changed by another's commit before
@@ -2889,7 +2890,7 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
       await tx.update(Update.table("accounts").key([here]).set("balance", 1));
       await tx.update(Update.table("accounts").key([there]).set("balance", 1));
       await tx.rollback();
-      assert.deepEqual(since(before), [0, 0, 3, 3]);
+      assert.deepEqual(since(before), [0, 0, 2, 2]);
       assert.deepEqual(await balances(), [95, 0]);
       // A savepoint stands on every shard it comes to, before and after.
       tx = await db.beginOptimistic();
@@ -2907,7 +2908,7 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
       before = asked();
       await db.transaction((tx) => tx.update(Update.table("accounts").key([elsewhere]).set("balance", col("balance").add(1))));
       await db.exclusive((tx) => tx.update(Update.table("accounts").key([elsewhere]).set("balance", col("balance").add(1))));
-      assert.deepEqual(since(before), [0, 6, 0, 0]);
+      assert.deepEqual(since(before), [0, 4, 0, 0]);
       assert.equal(await balance(db, elsewhere), 102);
       // The only writer of one shard is not the only writer of two.
       tx = await db.begin();

@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from . import ast, codec
-from .conn import Lease, Pool
+from .conn import Lease, Pool, call_each
 from .errors import DbError, ErrorCode
 from .values import Date, Timestamp
 
@@ -711,6 +711,22 @@ def _failed() -> DbError:
     return DbError(ErrorCode.TRANSACTION_ABORTED, "an earlier statement failed: the transaction can only be rolled back")
 
 
+#: The statements a shard may be begun with.
+_FIRST = frozenset({codec.QUERY, codec.INSERT, codec.UPDATE, codec.DELETE, codec.PREPARED})
+
+
+def _conn(lease: Lease) -> Any:
+    assert lease.conn is not None
+    return lease.conn
+
+
+def _each(answers: List[Union[ast.Response, DbError]]) -> None:
+    """Raises the first error of several answers, if any."""
+    for answer in answers:
+        if isinstance(answer, DbError):
+            raise answer
+
+
 def _unexpected(what: str) -> DbError:
     return DbError(ErrorCode.INTERNAL, f"a shard gave an unexpected answer to {what}")
 
@@ -767,12 +783,8 @@ class Across:
             )
         return shard
 
-    def _on(self, shard: int) -> Lease:
-        """The transaction's connection to a shard, begun there if it has
-        not been."""
-        for n, lease in self._open:
-            if n == shard:
-                return lease
+    def _second(self) -> None:
+        """Refuses an exclusive transaction a second shard."""
         if self._kind == ast.TxnKind.EXCLUSIVE and self._open:
             self._refused = True
             raise DbError(
@@ -780,6 +792,79 @@ class Across:
                 "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
                 "Run it with `transaction`, which runs beside other writers and may span shards",
             )
+
+    def _with_begin(self, shard: int, request: ast.Request) -> bool:
+        """Whether the transaction is begun on ``shard`` with ``request``,
+        its first statement there, in one round trip: where it has not
+        begun there yet, is not one that only reads, which goes on past a
+        statement that failed, and has no savepoint the shard must be
+        given first."""
+        return (
+            request.kind in _FIRST
+            and self._kind != ast.TxnKind.READ
+            and not self._savepoints
+            and all(n != shard for n, _ in self._open)
+        )
+
+    def _begin_with(self, shard: int, request: ast.Request) -> ast.Response:
+        """Begins the transaction on ``shard`` with its first statement
+        there, and answers what the statement does. Whatever the answer,
+        the shard holds the transaction from then on, unless the
+        connection was lost."""
+        self._second()
+        pool = self._shards.pool(shard)
+        try:
+            return self._first(shard, pool.acquire(), request)
+        except DbError as e:
+            if e.code != ErrorCode.CONNECTION:
+                raise
+        # As in ``_on``: the shard was let go where the connection was
+        # kept, and what was sent on it was undone with it.
+        pool.clear()
+        return self._first(shard, pool.acquire(), request)
+
+    def _first(self, shard: int, lease: Lease, statement: ast.Request) -> ast.Response:
+        """Sends a shard the transaction's begin and its first statement
+        there."""
+        conn = lease.conn
+        assert conn is not None
+        try:
+            if self._kind == ast.TxnKind.OPTIMISTIC:
+                answers = conn.call_batch(codec.request(codec.SHARD, codec.SHARD_BEGIN_WITH, self._time, statement), 2)
+            else:
+                answers = [conn.call(codec.request(codec.BEGIN_WITH, self._kind, self._lock_wait_ms, statement))]
+        except DbError as e:
+            # Lost, the connection took the transaction with it; otherwise
+            # the shard holds it, to be ended.
+            if e.code == ErrorCode.CONNECTION:
+                lease.release()
+            else:
+                self._held(shard, lease)
+            raise
+        except BaseException:
+            lease.release()
+            raise
+        self._held(shard, lease)
+        if self._kind != ast.TxnKind.OPTIMISTIC:
+            return answers[0]
+        time, answer = answers
+        if time.kind != codec.R_TIME:
+            raise _unexpected("the beginning of a transaction")
+        self._time = time.value
+        return answer
+
+    def _held(self, shard: int, lease: Lease) -> None:
+        """Notes a connection that holds the transaction on its shard."""
+        lease.held = True
+        self._open.append((shard, lease))
+
+    def _on(self, shard: int) -> Lease:
+        """The transaction's connection to a shard, begun there if it has
+        not been."""
+        for n, lease in self._open:
+            if n == shard:
+                return lease
+        self._second()
         pool = self._shards.pool(shard)
         lease = pool.acquire()
         try:
@@ -834,9 +919,7 @@ class Across:
                 raise DbError(ErrorCode.NOT_FOUND, f"no savepoint {name!r}")
             at = len(self._savepoints) - 1 - self._savepoints[::-1].index(name)
             del self._savepoints[at + 1 if request.kind == codec.ROLLBACK_TO else at :]
-        for _, lease in self._open:
-            assert lease.conn is not None
-            lease.conn.call(request)
+        _each(call_each([(_conn(lease), request) for _, lease in self._open]))
         return ast.Response(codec.R_OK)
 
     def call(self, request: ast.Request) -> ast.Response:
@@ -862,10 +945,11 @@ class Across:
             raise
 
     def _statement(self, request: ast.Request) -> ast.Response:
-        lease = self._on(self._shard_for(request))
-        assert lease.conn is not None
+        shard = self._shard_for(request)
         try:
-            return lease.conn.call(request)
+            if self._with_begin(shard, request):
+                return self._begin_with(shard, request)
+            return _conn(self._on(shard)).call(request)
         except DbError as e:
             if e.code != ErrorCode.WRONG_SHARD:
                 raise
@@ -884,23 +968,22 @@ class Across:
         commit = commit and not self._refused and not self._failed
         open_, self._open = self._open, []
 
-        def end(lease: Lease, kind: int) -> None:
-            # Whatever the answer, the shard has ended it.
-            try:
-                assert lease.conn is not None
-                if lease.conn.call(codec.request(kind)).kind != codec.R_OK:
-                    raise _unexpected("the end of a transaction")
-            finally:
+        def end(leases: List[Lease], kind: int) -> Optional[DbError]:
+            # Each shard at once; whatever the answer, the shard has ended
+            # it. The first error, if any.
+            answers = call_each([(_conn(lease), codec.request(kind)) for lease in leases])
+            for lease in leases:
                 lease.held = False
                 lease.release()
+            for answer in answers:
+                if isinstance(answer, DbError):
+                    return answer
+                if answer.kind != codec.R_OK:
+                    return _unexpected("the end of a transaction")
+            return None
 
         if not commit or len(open_) < 2 or self._kind != ast.TxnKind.OPTIMISTIC:
-            outcome: Optional[BaseException] = None
-            for _, lease in open_:
-                try:
-                    end(lease, codec.COMMIT if commit else codec.ROLLBACK)
-                except DbError as e:
-                    outcome = outcome or e
+            outcome = end([lease for _, lease in open_], codec.COMMIT if commit else codec.ROLLBACK)
             if refused:
                 raise DbError(ErrorCode.TRANSACTION_ABORTED, "the transaction was refused a second shard: nothing of it took effect")
             if failed_before:
@@ -908,29 +991,24 @@ class Across:
             if outcome is not None:
                 raise outcome
             return
-        # On several shards: each seals its part, and the database commits
-        # them at one place in its order, or none of them.
+        # On several shards: each seals its part, all at once, and the
+        # database commits them at one place in its order, or none of them.
+        sealed = call_each([(_conn(lease), codec.request(codec.SHARD, codec.SHARD_SEAL)) for _, lease in open_])
         parts: List[Tuple[int, bytes]] = []
-        failed: Optional[BaseException] = None
-        for shard, lease in open_:
-            if failed is None:
-                try:
-                    assert lease.conn is not None
-                    answer = lease.conn.call(codec.request(codec.SHARD, codec.SHARD_SEAL))
-                    if answer.kind != codec.R_CHUNK:
-                        raise _unexpected("the sealing of a transaction")
-                except DbError as e:
-                    failed = e
-                else:
-                    lease.held = False
-                    lease.release()
-                    parts.append((shard, answer.value))
-                    continue
-            try:
-                end(lease, codec.ROLLBACK)
-            except DbError:
-                pass
+        failed: Optional[DbError] = None
+        unsealed: List[Lease] = []
+        for (shard, lease), answer in zip(open_, sealed):
+            if isinstance(answer, ast.Response) and answer.kind == codec.R_CHUNK:
+                lease.held = False
+                lease.release()
+                parts.append((shard, answer.value))
+                continue
+            failed = failed or (answer if isinstance(answer, DbError) else _unexpected("the sealing of a transaction"))
+            unsealed.append(lease)
         if failed is not None:
+            # What was sealed is never committed, and is let go of in
+            # time; what was not is rolled back.
+            end(unsealed, codec.ROLLBACK)
             raise failed
         with self._whole.acquire() as conn:
             if conn.call(codec.request(codec.SHARD, codec.SHARD_COMMIT, parts)).kind != codec.R_OK:

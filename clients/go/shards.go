@@ -1064,6 +1064,37 @@ type openShard struct {
 	lease *lease
 }
 
+// each calls f for every shard at once, and gives what each came to:
+// one request to each of several shards takes the time of the slowest,
+// not of all.
+func each(open []openShard, f func(i int, o openShard) error) []error {
+	errs := make([]error, len(open))
+	if len(open) == 1 {
+		errs[0] = f(0, open[0])
+		return errs
+	}
+	var wg sync.WaitGroup
+	for i, o := range open {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = f(i, o)
+		}()
+	}
+	wg.Wait()
+	return errs
+}
+
+// firstOf is the first of errs that is not nil, or nil.
+func firstOf(errs []error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func failedBefore() *DbError {
 	return dbError(CodeTransactionAborted, "an earlier statement failed: the transaction can only be rolled back")
 }
@@ -1098,6 +1129,95 @@ func (a *across) shardFor(ctx context.Context, req request) (uint32, error) {
 	return 0, dbError(CodeInvalidRequest, "inside a transaction on a sharded database a statement names the shard key of its rows, or reads only reference tables: this one is for several shards, or for all of them. Send it on its own, or in a batch")
 }
 
+// second refuses an exclusive transaction a second shard.
+func (a *across) second() error {
+	if a.kind == ast.TxnExclusive && len(a.open) > 0 {
+		a.refused = true
+		return dbError(CodeSeveralShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with Transaction, which runs beside other writers and may span shards")
+	}
+	return nil
+}
+
+// withBegin is whether the transaction is begun on shard with req, its
+// first statement there, in one round trip: where it has not begun there
+// yet, is not one that only reads, which goes on past a statement that
+// failed, and has no savepoint the shard must be given first.
+func (a *across) withBegin(shard uint32, req request) bool {
+	switch req.tag {
+	case reqQuery, reqInsert, reqUpdate, reqDelete, reqPrepared:
+	default:
+		return false
+	}
+	if a.kind == ast.TxnRead || len(a.savepoints) > 0 {
+		return false
+	}
+	for _, o := range a.open {
+		if o.shard == shard {
+			return false
+		}
+	}
+	return true
+}
+
+// beginWith begins the transaction on shard with its first statement
+// there, and answers what the statement does. Whatever the answer, the
+// shard holds the transaction from then on, unless the connection was
+// lost.
+func (a *across) beginWith(ctx context.Context, shard uint32, req request) (response, error) {
+	if err := a.second(); err != nil {
+		return response{}, err
+	}
+	p := a.shards.pool(a.whole.config, shard)
+	l, err := p.acquire(ctx)
+	if err != nil {
+		return response{}, err
+	}
+	res, err := a.first(ctx, shard, l, req)
+	if !isCode(err, CodeConnection) {
+		return res, err
+	}
+	// As in on: the shard was let go where the connection was kept, and
+	// what was sent on it was undone with it.
+	p.clear()
+	if l, err = p.acquire(ctx); err != nil {
+		return response{}, err
+	}
+	return a.first(ctx, shard, l, req)
+}
+
+// first sends a shard the transaction's begin and its first statement
+// there.
+func (a *across) first(ctx context.Context, shard uint32, l *lease, statement request) (response, error) {
+	var answers []response
+	var err error
+	if a.kind == ast.TxnOptimistic {
+		answers, err = l.conn.callBatch(ctx, shardBeginWithRequest(a.time, statement), 2)
+	} else {
+		var res response
+		res, err = l.conn.call(ctx, beginWithRequest(a.kind, a.lockWaitMs, statement))
+		answers = []response{res}
+	}
+	if isCode(err, CodeConnection) {
+		// Lost, the connection took the transaction with it.
+		l.release()
+		return response{}, err
+	}
+	// Otherwise the shard holds it, to be ended.
+	l.held = true
+	a.open = append(a.open, openShard{shard, l})
+	if err != nil {
+		return response{}, err
+	}
+	if a.kind != ast.TxnOptimistic {
+		return answers[0], nil
+	}
+	if answers[0].tag != resTime {
+		return response{}, unexpectedOfShard("the beginning of a transaction")
+	}
+	a.time = &answers[0].micros
+	return answers[1], nil
+}
+
 // on is the transaction's connection to a shard, begun there if it has
 // not been.
 func (a *across) on(ctx context.Context, shard uint32) (*lease, error) {
@@ -1106,9 +1226,8 @@ func (a *across) on(ctx context.Context, shard uint32) (*lease, error) {
 			return o.lease, nil
 		}
 	}
-	if a.kind == ast.TxnExclusive && len(a.open) > 0 {
-		a.refused = true
-		return nil, dbError(CodeSeveralShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with Transaction, which runs beside other writers and may span shards")
+	if err := a.second(); err != nil {
+		return nil, err
 	}
 	p := a.shards.pool(a.whole.config, shard)
 	l, err := p.acquire(ctx)
@@ -1199,10 +1318,9 @@ func (a *across) savepoint(ctx context.Context, tag uint8, name string) error {
 			a.savepoints = a.savepoints[:at]
 		}
 	}
-	for _, o := range a.open {
-		if err := ok(o.lease.conn.call(ctx, named(tag, name))); err != nil {
-			return err
-		}
+	errs := each(a.open, func(_ int, o openShard) error { return ok(o.lease.conn.call(ctx, named(tag, name))) })
+	if err := firstOf(errs); err != nil {
+		return err
 	}
 	// Every savepoint that stands was made before anything failed: back
 	// at one, nothing has.
@@ -1233,11 +1351,16 @@ func (a *across) statement(ctx context.Context, req request) (response, error) {
 	if err != nil {
 		return response{}, err
 	}
-	l, err := a.on(ctx, shard)
-	if err != nil {
-		return response{}, err
+	var res response
+	if a.withBegin(shard, req) {
+		res, err = a.beginWith(ctx, shard, req)
+	} else {
+		var l *lease
+		if l, err = a.on(ctx, shard); err != nil {
+			return response{}, err
+		}
+		res, err = l.conn.call(ctx, req)
 	}
-	res, err := l.conn.call(ctx, req)
 	if !isCode(err, CodeWrongShard) {
 		return res, err
 	}
@@ -1278,12 +1401,8 @@ func (a *across) finish(ctx context.Context, commit bool) error {
 		if commit {
 			tag = reqCommit
 		}
-		var outcome error
-		for _, o := range open {
-			if err := end(ctx, o.lease, tag); err != nil && outcome == nil {
-				outcome = err
-			}
-		}
+		// Each shard ends its part at once.
+		outcome := firstOf(each(open, func(_ int, o openShard) error { return end(ctx, o.lease, tag) }))
 		switch {
 		case refused:
 			return dbError(CodeTransactionAborted, "the transaction was refused a second shard: nothing of it took effect")
@@ -1292,26 +1411,25 @@ func (a *across) finish(ctx context.Context, commit bool) error {
 		}
 		return outcome
 	}
-	// On several shards: each seals its part, and the database commits
-	// them at one place in its order, or none of them.
-	parts := make([]sealed, 0, len(open))
-	var failed error
-	for _, o := range open {
-		if failed == nil {
-			res, err := o.lease.conn.call(ctx, shardSealRequest())
-			if err == nil && res.tag != resChunk {
-				err = unexpectedOfShard("the sealing of a transaction")
-			}
-			if err == nil {
-				o.lease.held = false
-				o.lease.release()
-				parts = append(parts, sealed{o.shard, res.chunk})
-				continue
-			}
-			failed = err
+	// On several shards: each seals its part, all at once, and the
+	// database commits them at one place in its order, or none of them.
+	parts := make([]sealed, len(open))
+	failed := firstOf(each(open, func(i int, o openShard) error {
+		res, err := o.lease.conn.call(ctx, shardSealRequest())
+		if err == nil && res.tag != resChunk {
+			err = unexpectedOfShard("the sealing of a transaction")
 		}
-		end(ctx, o.lease, reqRollback)
-	}
+		if err != nil {
+			// What was sealed elsewhere is never committed, and is let
+			// go of in time; this one is rolled back.
+			end(ctx, o.lease, reqRollback)
+			return err
+		}
+		o.lease.held = false
+		o.lease.release()
+		parts[i] = sealed{o.shard, res.chunk}
+		return nil
+	}))
 	if failed != nil {
 		return failed
 	}

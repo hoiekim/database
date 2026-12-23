@@ -232,9 +232,9 @@ ASKED = {
     21: "batch",
 }
 #: And the requests of a sharded database, by the tag after ``Shard``'s.
-SHARD_ASKED = {1: "shard map", 6: "shard begin", 7: "shard seal", 8: "shard commit"}
+SHARD_ASKED = {1: "shard map", 6: "shard begin", 7: "shard seal", 8: "shard commit", 13: "shard begin_with"}
 #: What a statement is answered with: rows.
-STATEMENTS = {"query", "insert", "update", "delete", "prepared", "batch", "begin_with"}
+STATEMENTS = {"query", "insert", "update", "delete", "prepared", "batch", "begin_with", "shard begin_with"}
 
 #: The time a shard's fake begins a transaction at, when it is given none.
 BEGUN_AT = 1_700_000_000_000_000
@@ -278,19 +278,26 @@ class Servers:
             return framed(hello)
         asked = SHARD_ASKED[r.u8()] if tag == 23 else ASKED[tag]
         noted = f"{self.database} {asked}"
-        if asked == "shard begin" and r.flag():
+        within = None
+        if asked in ("shard begin", "shard begin_with") and r.flag():
             noted += f" at {r.zigzag()}"
         elif asked == "shard commit":
             noted += " " + ",".join(f"{r.varint()}:{r.blob()[0]}" for _ in range(r.count()))
-        elif asked == "begin":
+        elif asked in ("begin", "begin_with"):
             noted += " " + ["read", "exclusive", "optimistic"][r.u8()]
         elif asked in ("savepoint", "rollback_to", "release"):
             noted += f" {r.text()}"
+        if asked in ("shard begin_with", "begin_with"):
+            # Begun with a statement: the statement, as it would be alone.
+            if asked == "begin_with":
+                r.varint()
+            within = ASKED[r.u8()]
+            noted += f" {within}"
         self.log.append(noted)
-        error = self.errors.get(f"{self.database} {asked}")
+        error = self.errors.get(f"{self.database} {asked}") or (None if within is None else self.errors.get(f"{self.database} {within}"))
         # The connection lost, as when the server lets the database go: once.
         if error == "closed":
-            del self.errors[f"{self.database} {asked}"]
+            self.errors.pop(f"{self.database} {asked}", None) or self.errors.pop(f"{self.database} {within}", None)
             raise OSError("the connection closed")
         if error is not None:
             return answer(f"response.error.{error}")
@@ -318,6 +325,8 @@ class Servers:
             return answer("response.ok")
         if self.database in self.refusing:
             return answer("response.error.WrongShard")
+        if asked == "shard begin_with":
+            return framed(lambda w: (w.u8(6), w.zigzag(BEGUN_AT)) and None) + answer("response.rows.empty")
         # A batch is answered for each of its statements.
         return answer("response.rows.empty") * (r.count() if tag == 21 else 1)
 
@@ -392,10 +401,11 @@ class Across(unittest.TestCase):
         tx = db.begin_optimistic()
         self.assertEqual(log, ["shop ping"])
         del log[:]
-        # Its first statement begins it on its shard, with no time: the
-        # one that shard answers is the transaction's clock. Each further
-        # shard is begun at that time, and given the savepoints that
-        # stand, oldest first, before anything else.
+        # Its first statement begins it on its shard, in the same round
+        # trip, with no time: the one that shard answers is the
+        # transaction's clock. Each further shard is begun at that time,
+        # and given the savepoints that stand, oldest first, before
+        # anything else: then it is begun on its own.
         tx.get("orders", [1, 1])
         tx.savepoint("a")
         tx.savepoint("b")
@@ -414,8 +424,7 @@ class Across(unittest.TestCase):
             [
                 "shop shard map",
                 "shop describe",
-                "shop--2 shard begin",
-                "shop--2 query",
+                "shop--2 shard begin_with query",
                 "shop--2 savepoint a",
                 "shop--2 savepoint b",
                 "shop--2 release b",
@@ -436,17 +445,18 @@ class Across(unittest.TestCase):
         del log[:]
         # On one shard it is that shard's transaction, and commits there.
         db.transaction(lambda tx: tx.get("orders", [1, 1]))
-        self.assertEqual(log, ["shop--2 shard begin", "shop--2 query", "shop--2 commit"])
+        self.assertEqual(log, ["shop--2 shard begin_with query", "shop--2 commit"])
         del log[:]
         # A transaction that sent nothing has nothing to end.
         db.begin_optimistic().commit()
         self.assertEqual(log, [])
-        # Rolled back, on each shard.
+        # Rolled back, on each shard; a later shard is begun with its first
+        # statement at the first shard's time.
         tx = db.begin_optimistic()
         tx.get("orders", [1, 1])
         tx.get("orders", [2, 1])
         tx.rollback()
-        self.assertEqual(log, ["shop--2 shard begin", "shop--2 query", f"shop--1 shard begin at {BEGUN_AT}", "shop--1 query", "shop--2 rollback", "shop--1 rollback"])
+        self.assertEqual(log, ["shop--2 shard begin_with query", f"shop--1 shard begin_with at {BEGUN_AT} query", "shop--2 rollback", "shop--1 rollback"])
         del log[:]
         self.refused(ErrorCode.TRANSACTION_ABORTED, lambda: tx.get("orders", [1, 1]))
         # A reading transaction is begun with ``Begin`` on each shard, and
@@ -466,10 +476,11 @@ class Across(unittest.TestCase):
         self.refused(ErrorCode.CONFLICT, tx.commit)
         self.assertTrue(tx.conflicted)
         errors.clear()
-        self.assertEqual(log[4:], ["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"])
+        self.assertEqual(log[2:], ["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"])
         del log[:]
-        # A shard that cannot seal its part: the rest are rolled back, and
-        # the database is asked nothing.
+        # A shard that cannot seal its part: every shard is asked at once,
+        # the one that could not is rolled back, and the database is asked
+        # nothing.
         map_ = ShardMap.parse(MAP, [ORDERS.spec, ITEMS.spec])
         third = next(c for c in range(3, 100) if map_.shard_of([c]) not in (1, 2))
         errors["shop--1 shard seal"] = "TransactionAborted"
@@ -479,7 +490,7 @@ class Across(unittest.TestCase):
         tx.get("orders", [third, 1])
         self.refused(ErrorCode.TRANSACTION_ABORTED, tx.commit)
         errors.clear()
-        self.assertEqual(log[6:], ["shop--2 shard seal", "shop--1 shard seal", "shop--1 rollback", f"shop--{map_.shard_of([third])} rollback"])
+        self.assertEqual(log[3:], ["shop--2 shard seal", "shop--1 shard seal", f"shop--{map_.shard_of([third])} shard seal", "shop--1 rollback"])
 
     def test_a_transaction_refuses_what_it_cannot_run_on_its_shards_and_after_a_failed_statement_only_ends(self) -> None:
         log: List[str] = []
@@ -494,7 +505,7 @@ class Across(unittest.TestCase):
         self.refused(ErrorCode.SEVERAL_SHARDS, lambda: tx.get("orders", [2, 1]), "one shard")
         self.refused(ErrorCode.TRANSACTION_ABORTED, lambda: tx.get("orders", [1, 1]))
         self.refused(ErrorCode.TRANSACTION_ABORTED, tx.commit)
-        self.assertEqual(log, ["shop ping", "shop shard map", "shop describe", "shop--2 begin exclusive", "shop--2 query", "shop--2 rollback"])
+        self.assertEqual(log, ["shop ping", "shop shard map", "shop describe", "shop--2 begin_with exclusive query", "shop--2 rollback"])
         del log[:]
 
         # A statement that names no one shard is refused before any shard
@@ -513,8 +524,7 @@ class Across(unittest.TestCase):
         self.assertEqual(
             log,
             [
-                "shop--2 shard begin",
-                "shop--2 query",
+                "shop--2 shard begin_with query",
                 "shop--2 savepoint s",
                 "shop--2 rollback_to s",
                 f"shop--1 shard begin at {BEGUN_AT}",
@@ -536,7 +546,7 @@ class Across(unittest.TestCase):
         tx.get("orders", [1, 1])
         tx.commit()
         errors.clear()
-        self.assertEqual(log, ["shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"])
+        self.assertEqual(log, ["shop--2 shard begin_with update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"])
         del log[:]
 
         # A shard whose connection kept in the pool was closed by its server
@@ -546,11 +556,23 @@ class Across(unittest.TestCase):
         tx.get("orders", [2, 1])
         tx.rollback()
         del log[:]
-        errors["shop--1 shard begin"] = "closed"
+        errors["shop--1 shard begin_with"] = "closed"
         tx = db.begin_optimistic()
         tx.get("orders", [2, 1])
         tx.commit()
-        self.assertEqual(log, ["shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"])
+        self.assertEqual(log, ["shop--1 shard begin_with query", "shop--1 shard begin_with query", "shop--1 commit"])
+        # So does one begun on its own, where a savepoint stands.
+        tx = db.begin_optimistic()
+        tx.savepoint("s")
+        tx.get("orders", [2, 1])
+        tx.rollback()
+        del log[:]
+        errors["shop--1 shard begin"] = "closed"
+        tx = db.begin_optimistic()
+        tx.savepoint("s")
+        tx.get("orders", [2, 1])
+        tx.commit()
+        self.assertEqual(log, ["shop--1 shard begin", "shop--1 shard begin", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"])
         del log[:]
 
         # A shard that says the map is old: the map is read again, and the
@@ -561,7 +583,7 @@ class Across(unittest.TestCase):
         self.refused(ErrorCode.CONFLICT, lambda: tx.get("orders", [2, 1]))
         self.assertTrue(tx.conflicted)
         tx.rollback()
-        self.assertEqual(log, ["shop--2 shard begin", "shop--2 query", f"shop--1 shard begin at {BEGUN_AT}", "shop--1 query", "shop shard map", "shop describe", "shop--2 rollback", "shop--1 rollback"])
+        self.assertEqual(log, ["shop--2 shard begin_with query", f"shop--1 shard begin_with at {BEGUN_AT} query", "shop shard map", "shop describe", "shop--2 rollback", "shop--1 rollback"])
 
     def test_transaction_runs_one_across_shards_again_while_it_conflicts_up_to_24_runs_and_one_refused_a_second_shard_beside_the_others(self) -> None:
         log: List[str] = []
@@ -578,7 +600,7 @@ class Across(unittest.TestCase):
         # never run as the only writer: 24 runs, each beside the others.
         self.refused(ErrorCode.CONFLICT, lambda: db.transaction(across))
         self.assertEqual(runs[0], 24)
-        self.assertEqual([line for line in log if line.endswith("begin exclusive")], [])
+        self.assertEqual([line for line in log if " exclusive" in line], [])
         self.assertEqual(log.count("shop shard commit 2:2,1:1"), 24)
         del log[:]
         # One that conflicts and stays on one shard goes on to the write lock.
@@ -592,7 +614,7 @@ class Across(unittest.TestCase):
             tx.get("orders", [1, 1])
 
         db.transaction(one_shard)
-        self.assertEqual((runs[0], [line for line in log if line.endswith("begin exclusive")]), (3, ["shop--2 begin exclusive"]))
+        self.assertEqual((runs[0], [line for line in log if " exclusive" in line]), (3, ["shop--2 begin_with exclusive query"]))
         del log[:]
         # Begun as the only writer, it is refused the second shard and run
         # beside the others: then committed once the commits stop conflicting.
@@ -609,15 +631,15 @@ class Across(unittest.TestCase):
         self.assertEqual(
             [line for line in log if any(word in line for word in ("begin", "commit", "rollback", "seal"))][-12:],
             [
-                "shop--2 begin exclusive",
+                "shop--2 begin_with exclusive query",
                 "shop--2 rollback",
-                "shop--2 shard begin",
-                f"shop--1 shard begin at {BEGUN_AT}",
+                "shop--2 shard begin_with query",
+                f"shop--1 shard begin_with at {BEGUN_AT} query",
                 "shop--2 shard seal",
                 "shop--1 shard seal",
                 "shop shard commit 2:2,1:1",
-                "shop--2 shard begin",
-                f"shop--1 shard begin at {BEGUN_AT}",
+                "shop--2 shard begin_with query",
+                f"shop--1 shard begin_with at {BEGUN_AT} query",
                 "shop--2 shard seal",
                 "shop--1 shard seal",
                 "shop shard commit 2:2,1:1",
