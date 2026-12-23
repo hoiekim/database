@@ -679,12 +679,64 @@ void answered_ok(const codec::Response& response) {
     }
 }
 
-/// Ends a shard's part with a commit or a rollback, and gives its
-/// connection back.
-void end(Lease& lease, const codec::Request& request) {
-    // Whatever the answer, the shard has ended it.
-    lease.held = false;
-    answered_ok(lease.conn().call(request));
+using Opened = std::vector<std::pair<std::uint32_t, std::unique_ptr<Lease>>>;
+
+/// Sends `request` on the connection of each of `open`, every one before
+/// any answer is read, then reads each answer: one request to each of
+/// several shards takes the time of the slowest, not of all. Gives the
+/// error each was answered with, if any, and puts each answer in
+/// `answers` where it is given. For requests answered in one frame that
+/// carry no prepared statement.
+std::vector<std::exception_ptr> each(Opened& open, const codec::Request& request, std::vector<codec::Response>* answers = nullptr) {
+    std::vector<std::exception_ptr> errors(open.size());
+    for (std::size_t i = 0; i < open.size(); i++) {
+        try {
+            open[i].second->conn().send(request);
+        } catch (...) {
+            errors[i] = std::current_exception();
+        }
+    }
+    if (answers != nullptr) answers->resize(open.size());
+    for (std::size_t i = 0; i < open.size(); i++) {
+        if (errors[i]) continue;
+        Conn& conn = open[i].second->conn();
+        try {
+            codec::Response answer = conn.receive();
+            if (const auto* error = std::get_if<codec::response::Error>(&answer)) {
+                conn.settle(error->error);
+                throw error->error;
+            }
+            conn.settle();
+            if (answers != nullptr) (*answers)[i] = std::move(answer);
+        } catch (...) {
+            errors[i] = std::current_exception();
+        }
+    }
+    return errors;
+}
+
+/// The first of `errors`, if any.
+std::exception_ptr first_of(const std::vector<std::exception_ptr>& errors) {
+    for (const std::exception_ptr& error : errors) {
+        if (error) return error;
+    }
+    return nullptr;
+}
+
+/// Ends each shard's part with a commit or a rollback, all at once, and
+/// gives their connections back. The first error, if any.
+std::exception_ptr end(Opened& open, const codec::Request& request) {
+    std::vector<codec::Response> answers;
+    std::vector<std::exception_ptr> errors = each(open, request, &answers);
+    for (std::size_t i = 0; i < open.size(); i++) {
+        // Whatever the answer, the shard has ended it.
+        open[i].second->held = false;
+        if (!errors[i] && !std::holds_alternative<codec::response::Ok>(answers[i])) {
+            errors[i] = std::make_exception_ptr(unexpected_of_shard("a command"));
+        }
+        open[i].second.reset();
+    }
+    return first_of(errors);
 }
 
 }  // namespace
@@ -711,16 +763,72 @@ std::uint32_t Across::shard_for(const codec::Request& request) {
                   "this one is for several shards, or for all of them. Send it on its own, or in a batch");
 }
 
-Lease& Across::on(std::uint32_t shard) {
-    for (auto& [open, lease] : open_) {
-        if (open == shard) return *lease;
-    }
+void Across::second() {
     if (kind_ == TxnKind::Exclusive && !open_.empty()) {
         refused_ = true;
         throw DbError(ErrorCode::SeveralShards,
                       "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
                       "Run it with `transaction`, which runs beside other writers and may span shards");
     }
+}
+
+bool Across::with_begin(std::uint32_t shard, const codec::Request& request) const {
+    // Where it has not begun there yet, is not one that only reads, which
+    // goes on past a statement that failed, and has no savepoint the shard
+    // must be given first.
+    const bool statement = std::holds_alternative<rq::Query>(request) || std::holds_alternative<rq::Insert>(request) ||
+                           std::holds_alternative<rq::Update>(request) || std::holds_alternative<rq::Delete>(request) ||
+                           std::holds_alternative<rq::Prepared>(request);
+    return statement && kind_ != TxnKind::Read && savepoints_.empty() &&
+           std::none_of(open_.begin(), open_.end(), [&](const auto& open) { return open.first == shard; });
+}
+
+codec::Response Across::begin_with(std::uint32_t shard, const codec::Request& request) {
+    second();
+    const std::shared_ptr<Pool> pool = shards_->pool(*whole_, shard);
+    const codec::RequestPtr statement = codec::boxed(request);
+    try {
+        return first(shard, std::make_unique<Lease>(pool->acquire()), statement);
+    } catch (const DbError& e) {
+        if (e.code() != ErrorCode::Connection) throw;
+    }
+    // As in `on`: the shard was let go where the connection was kept, and
+    // what was sent on it was undone with it.
+    pool->clear();
+    return first(shard, std::make_unique<Lease>(pool->acquire()), statement);
+}
+
+codec::Response Across::first(std::uint32_t shard, std::unique_ptr<Lease> lease, const codec::RequestPtr& statement) {
+    std::vector<codec::Response> answers;
+    try {
+        if (kind_ == TxnKind::Optimistic) {
+            answers = lease->conn().call_batch(rq::Shard{rq::Shard::BeginWith{time_, statement}}, 2);
+        } else {
+            answers.push_back(lease->conn().call(rq::BeginWith{kind_, lock_wait_ms_, statement}));
+        }
+    } catch (const DbError& e) {
+        // Lost, the connection took the transaction with it; otherwise the
+        // shard holds it, to be ended.
+        if (e.code() != ErrorCode::Connection) {
+            lease->held = true;
+            open_.emplace_back(shard, std::move(lease));
+        }
+        throw;
+    }
+    lease->held = true;
+    open_.emplace_back(shard, std::move(lease));
+    if (kind_ != TxnKind::Optimistic) return std::move(answers[0]);
+    const auto* time = std::get_if<codec::response::Time>(&answers[0]);
+    if (time == nullptr) throw unexpected_of_shard("the beginning of a transaction");
+    time_ = time->micros;
+    return std::move(answers[1]);
+}
+
+Lease& Across::on(std::uint32_t shard) {
+    for (auto& [open, lease] : open_) {
+        if (open == shard) return *lease;
+    }
+    second();
     // Destroyed while still held, the connection is closed, and the shard
     // ends what it began.
     const std::shared_ptr<Pool> pool = shards_->pool(*whole_, shard);
@@ -768,9 +876,9 @@ codec::Response Across::savepoint(const codec::Request& request, const std::stri
         const std::size_t kept = static_cast<std::size_t>(savepoints_.rend() - at) - (std::holds_alternative<rq::RollbackTo>(request) ? 0 : 1);
         savepoints_.resize(kept);
     }
-    for (auto& [shard, lease] : open_) {
-        answered_ok(lease->conn().call(request));
-    }
+    std::vector<codec::Response> answers;
+    if (std::exception_ptr error = first_of(each(open_, request, &answers))) std::rethrow_exception(error);
+    for (const codec::Response& answer : answers) answered_ok(answer);
     return codec::response::Ok{};
 }
 
@@ -804,9 +912,10 @@ codec::Response Across::call(const codec::Request& request) {
 }
 
 codec::Response Across::statement(const codec::Request& request) {
-    Lease& lease = on(shard_for(request));
+    const std::uint32_t shard = shard_for(request);
     try {
-        return lease.conn().call(request);
+        if (with_begin(shard, request)) return begin_with(shard, request);
+        return on(shard).conn().call(request);
     } catch (const DbError& e) {
         if (e.code() != ErrorCode::WrongShard) throw;
     }
@@ -825,49 +934,34 @@ void Across::finish(bool commit) {
     std::vector<std::pair<std::uint32_t, std::unique_ptr<Lease>>> open = std::move(open_);
     open_.clear();
     if (!commit || open.size() < 2 || kind_ != TxnKind::Optimistic) {
-        std::exception_ptr outcome;
-        for (auto& [shard, lease] : open) {
-            try {
-                if (commit) {
-                    end(*lease, rq::Commit{});
-                } else {
-                    end(*lease, rq::Rollback{});
-                }
-            } catch (const DbError&) {
-                if (!outcome) outcome = std::current_exception();
-            }
-            lease.reset();
-        }
+        // Each shard ends its part at once.
+        const std::exception_ptr outcome = commit ? end(open, rq::Commit{}) : end(open, rq::Rollback{});
         if (refused) throw DbError(ErrorCode::TransactionAborted, "the transaction was refused a second shard: nothing of it took effect");
         if (failed_earlier) throw failed_before();
         if (outcome) std::rethrow_exception(outcome);
         return;
     }
-    // On several shards: each seals its part, and the database commits them
-    // at one place in its order, or none of them.
+    // On several shards: each seals its part, all at once, and the database
+    // commits them at one place in its order, or none of them.
+    std::vector<codec::Response> answers;
+    std::vector<std::exception_ptr> errors = each(open, rq::Shard{rq::Shard::Seal{}}, &answers);
     rq::Shard::Commit parts;
-    std::exception_ptr sealing;
-    for (auto& [shard, lease] : open) {
-        if (!sealing) {
-            try {
-                codec::Response answer = lease->conn().call(rq::Shard{rq::Shard::Seal{}});
-                auto* ticket = std::get_if<codec::response::Chunk>(&answer);
-                if (ticket == nullptr) throw unexpected_of_shard("the sealing of a transaction");
-                lease->held = false;
-                parts.parts.emplace_back(shard, std::move(ticket->chunk));
-                lease.reset();
-                continue;
-            } catch (const DbError&) {
-                sealing = std::current_exception();
-            }
+    Opened unsealed;
+    for (std::size_t i = 0; i < open.size(); i++) {
+        auto* ticket = errors[i] ? nullptr : std::get_if<codec::response::Chunk>(&answers[i]);
+        if (ticket != nullptr) {
+            open[i].second->held = false;
+            parts.parts.emplace_back(open[i].first, std::move(ticket->chunk));
+            open[i].second.reset();
+            continue;
         }
-        try {
-            end(*lease, rq::Rollback{});
-        } catch (const DbError&) {
-            // The connection is closed, which ends it there too.
-        }
-        lease.reset();
+        if (!errors[i]) errors[i] = std::make_exception_ptr(unexpected_of_shard("the sealing of a transaction"));
+        unsealed.push_back(std::move(open[i]));
     }
+    const std::exception_ptr sealing = first_of(errors);
+    // What was sealed is never committed, and is let go of in time; what
+    // was not is rolled back.
+    if (sealing) end(unsealed, rq::Rollback{});
     if (sealing) std::rethrow_exception(sealing);
     Lease lease = whole_->acquire();
     answered_ok(lease.conn().call(rq::Shard{std::move(parts)}));

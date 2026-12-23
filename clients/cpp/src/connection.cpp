@@ -1320,6 +1320,9 @@ void each_prepared(const codec::Request& request, F&& f) {
         f(*prepared);
     } else if (const auto* begin = std::get_if<codec::request::BeginWith>(&request)) {
         if (begin->statement) each_prepared(begin->statement->request, f);
+    } else if (const auto* shard = std::get_if<codec::request::Shard>(&request)) {
+        const auto* begin_with = std::get_if<codec::request::Shard::BeginWith>(&shard->asked);
+        if (begin_with != nullptr && begin_with->statement) each_prepared(begin_with->statement->request, f);
     } else if (const auto* explain = std::get_if<codec::request::Explain>(&request)) {
         if (explain->statement) each_prepared(explain->statement->request, f);
     } else if (const auto* batch = std::get_if<codec::request::Batch>(&request)) {
@@ -1344,6 +1347,13 @@ std::optional<codec::Request> without(const codec::Request& request, const std::
         std::optional<codec::Request> inner = without(begin->statement->request, kept);
         if (!inner) return std::nullopt;
         return codec::Request(rq::BeginWith{begin->kind, begin->lock_wait_ms, codec::boxed(std::move(*inner))});
+    }
+    if (const auto* shard = std::get_if<rq::Shard>(&request)) {
+        const auto* begin = std::get_if<rq::Shard::BeginWith>(&shard->asked);
+        if (begin == nullptr || !begin->statement) return std::nullopt;
+        std::optional<codec::Request> inner = without(begin->statement->request, kept);
+        if (!inner) return std::nullopt;
+        return codec::Request(rq::Shard{rq::Shard::BeginWith{begin->at, codec::boxed(std::move(*inner))}});
     }
     if (const auto* explain = std::get_if<rq::Explain>(&request)) {
         if (!explain->statement) return std::nullopt;

@@ -497,6 +497,13 @@ TEST(a_sharded_database_and_its_tables_come_out_as_the_protocol_writes_them) {
         CHECK_EQ(encoded(rq::Shard{rq::Shard::Commit{{{0, first}, {3, second}}}}),
                  spaced("e8 07 17 08 02 00 10 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 03 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20"));
     });
+    // "Requests of version 12, byte by byte": a shard begun with its first
+    // statement, prepared as 7 and sent by its number alone.
+    check::part("a shard begun with its first statement", [] {
+        const codec::RequestPtr statement = codec::boxed(rq::Prepared{7, nullptr, {Value(1)}});
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{std::nullopt, statement}}), spaced("e8 07 17 0d 00 13 07 00 01 03 02"));
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{1'700'000'000'000'000, statement}}), spaced("e8 07 17 0d 01 80 80 f2 81 83 89 85 06 13 07 00 01 03 02"));
+    });
 }
 
 TEST(the_methods_for_a_sharded_database_send_what_the_protocol_writes) {

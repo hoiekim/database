@@ -1350,6 +1350,7 @@ constexpr std::uint8_t SHARD_CREATE_TABLE = 2;
 constexpr std::uint8_t SHARD_BEGIN = 6;
 constexpr std::uint8_t SHARD_SEAL = 7;
 constexpr std::uint8_t SHARD_COMMIT = 8;
+constexpr std::uint8_t SHARD_BEGIN_WITH = 13;
 
 void put_request(Writer& w, const Request& request);
 
@@ -1427,6 +1428,13 @@ void put_request(Writer& w, const Request& request) {
                 w.u8(SHARD_BEGIN);
                 w.flag(begin->at.has_value());
                 if (begin->at) w.zigzag(*begin->at);
+                return;
+            }
+            if (const auto* begin = std::get_if<request::Shard::BeginWith>(&r.asked)) {
+                w.u8(SHARD_BEGIN_WITH);
+                w.flag(begin->at.has_value());
+                if (begin->at) w.zigzag(*begin->at);
+                put_inner(w, begin->statement);
                 return;
             }
             if (std::holds_alternative<request::Shard::Seal>(r.asked)) {

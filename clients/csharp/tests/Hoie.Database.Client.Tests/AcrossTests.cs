@@ -172,7 +172,8 @@ public sealed class AcrossTests
                 {
                     w.U8(6);
                     w.Zigzag(BegunAt);
-                }), .. Answer(database, within!, noted: false)],
+                }),
+                    .. Answer(database, within!, noted: false)],
                 Request.BeginWith => Answer(database, within!, noted: false),
                 Request.Shard { Asked: ShardRequest.Seal } => Framed(w =>
                 {

@@ -134,6 +134,12 @@ ast::TableSpec get_table(Reader& r);
 
 // ------------------------------------------------------------ requests
 
+/// A request inside another (`Prepared`, `BeginWith`, `Batch`,
+/// `Explain`, `Shard::BeginWith`), shared: those that hold one never
+/// change it.
+struct Boxed;
+using RequestPtr = std::shared_ptr<const Boxed>;
+
 namespace request {
 struct Hello {
     std::uint32_t version = PROTOCOL_VERSION;
@@ -331,6 +337,13 @@ struct Shard {
     struct Begin {
         std::optional<std::int64_t> at;
     };
+    /// `Begin` and the transaction's first statement on the shard, in one
+    /// round trip: answered with the time, then with the statement's
+    /// answer. From protocol version 12.
+    struct BeginWith {
+        std::optional<std::int64_t> at;
+        RequestPtr statement;
+    };
     /// Ends a shard's part of a transaction across shards without
     /// committing it: answered with a ticket of 16 bytes.
     struct Seal {};
@@ -340,14 +353,9 @@ struct Shard {
     struct Commit {
         std::vector<std::pair<std::uint32_t, Bytes>> parts;
     };
-    std::variant<CreateTable, Map, Begin, Seal, Commit> asked;
+    std::variant<CreateTable, Map, Begin, Seal, Commit, BeginWith> asked;
 };
 }  // namespace request
-
-/// A request inside another (`Prepared`, `BeginWith`, `Batch`,
-/// `Explain`), shared: those that hold one never change it.
-struct Boxed;
-using RequestPtr = std::shared_ptr<const Boxed>;
 
 namespace request {
 /// A statement the connection keeps under `id`: sent with it the first

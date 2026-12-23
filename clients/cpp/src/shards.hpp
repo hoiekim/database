@@ -217,6 +217,16 @@ public:
 private:
     std::uint32_t shard_for(const codec::Request& request);
     Lease& on(std::uint32_t shard);
+    /// Refuses an exclusive transaction a second shard.
+    void second();
+    /// Whether the transaction is begun on `shard` with `request`, its
+    /// first statement there, in one round trip.
+    bool with_begin(std::uint32_t shard, const codec::Request& request) const;
+    /// Begins the transaction on `shard` with its first statement there,
+    /// and answers what the statement does.
+    codec::Response begin_with(std::uint32_t shard, const codec::Request& request);
+    /// Sends a shard the transaction's begin and its first statement there.
+    codec::Response first(std::uint32_t shard, std::unique_ptr<Lease> lease, const codec::RequestPtr& statement);
     /// Begins the transaction on a shard's connection.
     void begin(Lease& lease);
     codec::Response savepoint(const codec::Request& request, const std::string& name);

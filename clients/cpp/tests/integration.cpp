@@ -2182,8 +2182,8 @@ TEST(a_transactions_statements_go_straight_to_their_shards_and_it_commits_on_all
     };
 
     // Read on two shards, written on two, committed on both. Each shard is
-    // sent its statements alone, with the transaction's beginning and its
-    // seal; the database, the commit of the two.
+    // sent its statements alone, the first with the transaction's
+    // beginning, and its seal; the database, the commit of the two.
     std::vector<int> before = forwarder.of(databases);
     const std::int64_t moved = bank.transaction([&](Transaction& tx) {
         const std::int64_t from = balance(tx, here), into = balance(tx, there);
@@ -2196,10 +2196,10 @@ TEST(a_transactions_statements_go_straight_to_their_shards_and_it_commits_on_all
         CHECK(clock(here) == clock(there));
         return price;
     });
-    // Shard 2: begin, a read, the item, an update, a read, the clock, the
-    // seal. Shard 1: begin, a read, an update, a read, the clock, the seal.
-    // The database: the commit.
-    CHECK(since(before) == std::vector<int>({1, 0, 6, 7}));
+    // Shard 2: begin with a read, the item, an update, a read, the clock,
+    // the seal. Shard 1: begin with a read, an update, a read, the clock,
+    // the seal. The database: the commit.
+    CHECK(since(before) == std::vector<int>({1, 0, 5, 6}));
     CHECK_EQ(moved, std::int64_t{5});
     CHECK(balances() == std::vector<std::int64_t>({95, 105}));
 
@@ -2219,7 +2219,7 @@ TEST(a_transactions_statements_go_straight_to_their_shards_and_it_commits_on_all
     rolled.update(to(here, Expr(1)));
     rolled.update(to(there, Expr(1)));
     rolled.rollback();
-    CHECK(since(before) == std::vector<int>({0, 0, 3, 3}));
+    CHECK(since(before) == std::vector<int>({0, 0, 2, 2}));
     CHECK(balances() == std::vector<std::int64_t>({95, 0}));
     // A savepoint stands on every shard it comes to, before and after.
     Transaction saved = bank.begin_optimistic();
@@ -2237,7 +2237,7 @@ TEST(a_transactions_statements_go_straight_to_their_shards_and_it_commits_on_all
     before = forwarder.of(databases);
     bank.transaction([&](Transaction& t) { t.update(to(elsewhere, col("balance") + 1)); });
     bank.exclusive([&](Transaction& t) { t.update(to(elsewhere, col("balance") + 1)); });
-    CHECK(since(before) == std::vector<int>({0, 6, 0, 0}));
+    CHECK(since(before) == std::vector<int>({0, 4, 0, 0}));
     CHECK_EQ(balance(bank, elsewhere), std::int64_t{102});
     // The only writer of one shard is not the only writer of two.
     Transaction alone = bank.begin();
