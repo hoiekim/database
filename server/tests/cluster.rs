@@ -2202,7 +2202,9 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     }
     let merged = catalog.read("shop").unwrap().unwrap();
     assert_eq!(merged.shards, [0]);
-    assert!(catalog.read("shop--1").unwrap().is_none(), "the shard merged in has a live record");
+    // The record that says the shard merged in is gone is written just
+    // after the database's.
+    until("the shard merged in to have no live record", || catalog.read("shop--1").unwrap().is_none()).await;
     // Writes go on after it, by the client whose map had two shards.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = answered.lock().unwrap().len();
