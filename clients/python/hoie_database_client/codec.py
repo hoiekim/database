@@ -972,11 +972,14 @@ SHARD_DATABASE = 25
 #: A recovery's moment: the end of the history, a time, or a position.
 MOMENT_END, MOMENT_TIME, MOMENT_POSITION = 0, 1, 2
 
-#: What a sharded database is asked with ``SHARD``. Of what the protocol
-#: has there, this client sends the asking for its map (answered with the
-#: map as text: ``docs/PROTOCOL.md``, "The shard map") and the making of a
-#: table.
-SHARD_MAP, SHARD_CREATE_TABLE = 1, 2
+#: What a sharded database, or one of its shards, is asked with ``SHARD``.
+#: Of what the protocol has there, this client sends the asking for its
+#: map (answered with the map as text: ``docs/PROTOCOL.md``, "The shard
+#: map"), the making of a table, and a transaction across shards: begun
+#: on a shard at a time or at the shard's own (answered with that time),
+#: sealed there (answered with a ticket), and committed by the database
+#: itself from every shard's ticket.
+SHARD_MAP, SHARD_CREATE_TABLE, SHARD_BEGIN, SHARD_SEAL, SHARD_COMMIT = 1, 2, 6, 7, 8
 
 R_OK, R_HELLO, R_ROWS, R_TABLES, R_FLAG, R_TIME, R_NAMES, R_TEXT, R_CHUNK, R_ERROR = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 
@@ -1117,6 +1120,22 @@ def _put_shard(w: Writer, sub: int, args: Sequence[Any]) -> None:
         put_table(w, table)
         w.varint(_fits(key, 0xFFFF_FFFF))
         w.flag(if_not_exists)
+    elif sub == SHARD_BEGIN:
+        # ``at``: the time, in microseconds since the epoch, the
+        # transaction began at on the shard it came to first; ``None`` on
+        # that first shard.
+        (at,) = args
+        w.flag(at is not None)
+        if at is not None:
+            w.zigzag(at)
+    elif sub == SHARD_SEAL:
+        pass
+    elif sub == SHARD_COMMIT:
+        (parts,) = args
+        w.varint(len(parts))
+        for shard, ticket in parts:
+            w.varint(_fits(shard, 0xFFFF_FFFF))
+            w.blob(ticket)
     else:
         raise ValueError(f"no request to a sharded database that this client sends has the tag {sub}")
 

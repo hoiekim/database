@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import struct
 import unittest
-from typing import Any, Callable, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
-from hoie_database_client import Batch, Bound, Client, ColumnDef, Config, Delete, Expr, IndexDef, Insert, KeyRange, Prepared, Query, TableDef, Type, Update, all_, ast, codec, col, count, param, scalar, val
+from hoie_database_client import Batch, Bound, Client, ColumnDef, Config, DbError, Delete, ErrorCode, Expr, IndexDef, Insert, KeyRange, Prepared, Query, TableDef, Type, Update, all_, ast, codec, col, count, param, scalar, val
 from hoie_database_client.shards import ANY, EVERY, Route, ShardMap, key_hash, one, shard_of, together
 
 from .test_serial import answer
@@ -214,18 +214,52 @@ def framed(put: Callable[[codec.Writer], None]) -> bytes:
 
 
 #: What the requests are called in what the fake servers note down, by their tags.
-ASKED = {2: "ping", 4: "commit", 9: "query", 10: "insert", 11: "update", 12: "delete", 14: "describe", 19: "prepared", 20: "begin_with", 21: "batch", 23: "shard map"}
+ASKED = {
+    2: "ping",
+    3: "begin",
+    4: "commit",
+    5: "rollback",
+    6: "savepoint",
+    7: "rollback_to",
+    8: "release",
+    9: "query",
+    10: "insert",
+    11: "update",
+    12: "delete",
+    14: "describe",
+    19: "prepared",
+    20: "begin_with",
+    21: "batch",
+}
+#: And the requests of a sharded database, by the tag after ``Shard``'s.
+SHARD_ASKED = {1: "shard map", 6: "shard begin", 7: "shard seal", 8: "shard commit"}
+#: What a statement is answered with: rows.
+STATEMENTS = {"query", "insert", "update", "delete", "prepared", "batch", "begin_with"}
+
+#: The time a shard's fake begins a transaction at, when it is given none.
+BEGUN_AT = 1_700_000_000_000_000
+
+
+def ticket(shard: int) -> bytes:
+    """The ticket a shard's fake seals its part with: 16 bytes, each its number."""
+    return bytes([shard]) * 16
 
 
 class Servers:
     """A connection to a database, ``shop``, or to one of its shards, each
     ``shop--<n>``: each request after the greeting is noted in ``log`` as
-    ``<database> <request>``. The greeting of ``shop`` says it is sharded
-    where ``sharded`` says so, the map is ``MAP``, and a shard named in
-    ``refusing`` answers a statement with ``WrongShard``."""
+    ``<database> <request>``, with what a transaction's requests carry:
+    ``shard begin at <time>``, ``shard commit <shard>:<ticket's first
+    byte>,...``, the kind of a ``begin`` and a savepoint's name. The
+    greeting of ``shop`` says it is sharded where ``sharded`` says so, the
+    map is ``MAP``, a shard named in ``refusing`` answers a statement with
+    ``WrongShard``, and a request named in ``errors`` as ``<database>
+    <request>`` is answered with the error the golden vector
+    ``response.error.<value>`` holds."""
 
-    def __init__(self, log: List[str], sharded: bool, refusing: Set[str]) -> None:
+    def __init__(self, log: List[str], sharded: bool, refusing: Set[str], errors: Optional[Dict[str, str]] = None) -> None:
         self.log, self.sharded, self.refusing = log, sharded, refusing
+        self.errors = {} if errors is None else errors
         self.database = ""
 
     def call(self, frame: bytes, timeout: Optional[float]) -> bytes:
@@ -242,8 +276,25 @@ class Servers:
                 w.text("database 0.2 (sharded)" if self.sharded and self.database == "shop" else "database 0.2")
 
             return framed(hello)
-        self.log.append(f"{self.database} {ASKED[tag]}")
-        if tag == 23:
+        asked = SHARD_ASKED[r.u8()] if tag == 23 else ASKED[tag]
+        noted = f"{self.database} {asked}"
+        if asked == "shard begin" and r.flag():
+            noted += f" at {r.zigzag()}"
+        elif asked == "shard commit":
+            noted += " " + ",".join(f"{r.varint()}:{r.blob()[0]}" for _ in range(r.count()))
+        elif asked == "begin":
+            noted += " " + ["read", "exclusive", "optimistic"][r.u8()]
+        elif asked in ("savepoint", "rollback_to", "release"):
+            noted += f" {r.text()}"
+        self.log.append(noted)
+        error = self.errors.get(f"{self.database} {asked}")
+        if error is not None:
+            return answer(f"response.error.{error}")
+        if asked == "shard begin":
+            return framed(lambda w: (w.u8(6), w.zigzag(BEGUN_AT)) and None)
+        if asked == "shard seal":
+            return framed(lambda w: (w.u8(9), w.blob(ticket(int(self.database.split("--")[1])))) and None)
+        if asked == "shard map":
 
             def text(w: codec.Writer) -> None:
                 w.u8(8)
@@ -259,7 +310,7 @@ class Servers:
                     codec.put_table(w, table)
 
             return framed(tables)
-        if tag in (2, 4):
+        if asked not in STATEMENTS:
             return answer("response.ok")
         if self.database in self.refusing:
             return answer("response.error.WrongShard")
@@ -287,8 +338,7 @@ class Routed(unittest.TestCase):
         db.query(Query.table("orders").planned())
         db.update(Update.table("items").key([3]).set("price", 1))
         db.insert(Insert.into("orders").set("customer", "1").set("n", 1))
-        db.transaction(lambda tx: tx.get("orders", [1, 1]))
-        self.assertEqual(log, ["shop--1 insert", "shop--1 prepared", "shop--2 batch", "shop query", "shop update", "shop insert", "shop begin_with", "shop commit"])
+        self.assertEqual(log, ["shop--1 insert", "shop--1 prepared", "shop--2 batch", "shop query", "shop update", "shop insert"])
         del log[:]
         # What any shard can answer goes to each in turn.
         for _ in range(4):
@@ -312,6 +362,249 @@ class Routed(unittest.TestCase):
         db.get("orders", [1, 1])
         db.batch(Batch().add(Delete.from_("orders").key([2, 1])))
         self.assertEqual(log, ["shop ping", "shop query", "shop batch"])
+
+
+
+class Across(unittest.TestCase):
+    """A transaction of a sharded database, on its shards."""
+
+    def connect(self, log: List[str], errors: Dict[str, str], refusing: Optional[Set[str]] = None, runs: int = 2) -> Client:
+        db = Client.connect(Config("", 0, "shop", "pw", optimistic_runs=runs), lambda: Servers(log, True, set() if refusing is None else refusing, errors))
+        self.addCleanup(db.close)
+        return db
+
+    def refused(self, code: ErrorCode, work: Callable[[], Any], pattern: str = "") -> None:
+        with self.assertRaises(DbError) as caught:
+            work()
+        self.assertEqual(caught.exception.code, code, caught.exception)
+        if pattern:
+            self.assertRegex(str(caught.exception), pattern)
+
+    def test_a_transaction_begins_on_each_shard_it_comes_to_and_commits_on_one_there_and_on_several_through_the_database(self) -> None:
+        log: List[str] = []
+        errors: Dict[str, str] = {}
+        db = self.connect(log, errors)
+        # Begun, it has been sent nowhere.
+        tx = db.begin_optimistic()
+        self.assertEqual(log, ["shop ping"])
+        del log[:]
+        # Its first statement begins it on its shard, with no time: the
+        # one that shard answers is the transaction's clock. Each further
+        # shard is begun at that time, and given the savepoints that
+        # stand, oldest first, before anything else.
+        tx.get("orders", [1, 1])
+        tx.savepoint("a")
+        tx.savepoint("b")
+        tx.release("b")
+        tx.savepoint("c")
+        tx.update(Update.table("orders").key([2, 1]).set("item", 4))
+        # What any shard answers goes to one it is on already.
+        tx.get("items", [3])
+        tx.rollback_to("a")
+        tx.insert(Insert.into("orders").set("customer", 1).set("n", 2).set("item", 5))
+        self.assertTrue(tx.spans_shards)
+        # Each seals its part, and the database commits the parts by their tickets.
+        tx.commit()
+        self.assertEqual(
+            log,
+            [
+                "shop shard map",
+                "shop describe",
+                "shop--2 shard begin",
+                "shop--2 query",
+                "shop--2 savepoint a",
+                "shop--2 savepoint b",
+                "shop--2 release b",
+                "shop--2 savepoint c",
+                f"shop--1 shard begin at {BEGUN_AT}",
+                "shop--1 savepoint a",
+                "shop--1 savepoint c",
+                "shop--1 update",
+                "shop--2 query",
+                "shop--2 rollback_to a",
+                "shop--1 rollback_to a",
+                "shop--2 insert",
+                "shop--2 shard seal",
+                "shop--1 shard seal",
+                "shop shard commit 2:2,1:1",
+            ],
+        )
+        del log[:]
+        # On one shard it is that shard's transaction, and commits there.
+        db.transaction(lambda tx: tx.get("orders", [1, 1]))
+        self.assertEqual(log, ["shop--2 shard begin", "shop--2 query", "shop--2 commit"])
+        del log[:]
+        # A transaction that sent nothing has nothing to end.
+        db.begin_optimistic().commit()
+        self.assertEqual(log, [])
+        # Rolled back, on each shard.
+        tx = db.begin_optimistic()
+        tx.get("orders", [1, 1])
+        tx.get("orders", [2, 1])
+        tx.rollback()
+        self.assertEqual(log, ["shop--2 shard begin", "shop--2 query", f"shop--1 shard begin at {BEGUN_AT}", "shop--1 query", "shop--2 rollback", "shop--1 rollback"])
+        del log[:]
+        self.refused(ErrorCode.TRANSACTION_ABORTED, lambda: tx.get("orders", [1, 1]))
+        # A reading transaction is begun with ``Begin`` on each shard, and
+        # committed on each.
+        tx = db.begin_read()
+        tx.get("orders", [1, 1])
+        tx.get("orders", [2, 1])
+        tx.commit()
+        self.assertEqual(log, ["shop--2 begin read", "shop--2 query", "shop--1 begin read", "shop--1 query", "shop--2 commit", "shop--1 commit"])
+        del log[:]
+
+        # The database's answer to the commit is the transaction's.
+        errors["shop shard commit"] = "Conflict"
+        tx = db.begin_optimistic()
+        tx.get("orders", [1, 1])
+        tx.get("orders", [2, 1])
+        self.refused(ErrorCode.CONFLICT, tx.commit)
+        self.assertTrue(tx.conflicted)
+        errors.clear()
+        self.assertEqual(log[4:], ["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"])
+        del log[:]
+        # A shard that cannot seal its part: the rest are rolled back, and
+        # the database is asked nothing.
+        map_ = ShardMap.parse(MAP, [ORDERS.spec, ITEMS.spec])
+        third = next(c for c in range(3, 100) if map_.shard_of([c]) not in (1, 2))
+        errors["shop--1 shard seal"] = "TransactionAborted"
+        tx = db.begin_optimistic()
+        tx.get("orders", [1, 1])
+        tx.get("orders", [2, 1])
+        tx.get("orders", [third, 1])
+        self.refused(ErrorCode.TRANSACTION_ABORTED, tx.commit)
+        errors.clear()
+        self.assertEqual(log[6:], ["shop--2 shard seal", "shop--1 shard seal", "shop--1 rollback", f"shop--{map_.shard_of([third])} rollback"])
+
+    def test_a_transaction_refuses_what_it_cannot_run_on_its_shards_and_after_a_failed_statement_only_ends(self) -> None:
+        log: List[str] = []
+        errors: Dict[str, str] = {}
+        refusing: Set[str] = set()
+        db = self.connect(log, errors, refusing)
+        # The only writer of one shard is not the only writer of two: the
+        # second is refused before it is sent anything, and the
+        # transaction can then only end, with nothing of it taking effect.
+        tx = db.begin()
+        tx.get("orders", [1, 1])
+        self.refused(ErrorCode.SEVERAL_SHARDS, lambda: tx.get("orders", [2, 1]), "one shard")
+        self.refused(ErrorCode.TRANSACTION_ABORTED, lambda: tx.get("orders", [1, 1]))
+        self.refused(ErrorCode.TRANSACTION_ABORTED, tx.commit)
+        self.assertEqual(log, ["shop ping", "shop shard map", "shop describe", "shop--2 begin exclusive", "shop--2 query", "shop--2 rollback"])
+        del log[:]
+
+        # A statement that names no one shard is refused before any shard
+        # hears of it, and the transaction can then only be rolled back,
+        # or back to a savepoint made before.
+        tx = db.begin_optimistic()
+        tx.get("orders", [1, 1])
+        tx.savepoint("s")
+        self.refused(ErrorCode.INVALID_REQUEST, lambda: tx.query(Query.table("orders").planned()), "names the shard key")
+        self.refused(ErrorCode.TRANSACTION_ABORTED, lambda: tx.get("orders", [1, 1]))
+        self.refused(ErrorCode.TRANSACTION_ABORTED, lambda: tx.savepoint("t"))
+        tx.rollback_to("s")
+        tx.get("orders", [2, 1])
+        self.refused(ErrorCode.INVALID_REQUEST, lambda: tx.create_table(TableDef("t").column(ColumnDef("id", Type.INT)).primary_key(["id"])), "outside a transaction")
+        self.refused(ErrorCode.TRANSACTION_ABORTED, tx.commit)
+        self.assertEqual(
+            log,
+            [
+                "shop--2 shard begin",
+                "shop--2 query",
+                "shop--2 savepoint s",
+                "shop--2 rollback_to s",
+                f"shop--1 shard begin at {BEGUN_AT}",
+                "shop--1 savepoint s",
+                "shop--1 query",
+                "shop--2 rollback",
+                "shop--1 rollback",
+            ],
+        )
+        del log[:]
+        # A statement a shard refuses does the same; in a transaction that
+        # only reads, it leaves it reading.
+        errors["shop--2 update"] = "UniqueViolation"
+        tx = db.begin_optimistic()
+        self.refused(ErrorCode.UNIQUE_VIOLATION, lambda: tx.update(Update.table("orders").key([1, 1]).set("item", 1)))
+        self.refused(ErrorCode.TRANSACTION_ABORTED, tx.commit)
+        tx = db.begin_read()
+        self.refused(ErrorCode.UNIQUE_VIOLATION, lambda: tx.update(Update.table("orders").key([1, 1]).set("item", 1)))
+        tx.get("orders", [1, 1])
+        tx.commit()
+        errors.clear()
+        self.assertEqual(log, ["shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update", "shop--2 query", "shop--2 commit"])
+        del log[:]
+
+        # A shard that says the map is old: the map is read again, and the
+        # transaction conflicts, to be run again by the map as it is now.
+        refusing.add("shop--1")
+        tx = db.begin_optimistic()
+        tx.get("orders", [1, 1])
+        self.refused(ErrorCode.CONFLICT, lambda: tx.get("orders", [2, 1]))
+        self.assertTrue(tx.conflicted)
+        tx.rollback()
+        self.assertEqual(log, ["shop--2 shard begin", "shop--2 query", f"shop--1 shard begin at {BEGUN_AT}", "shop--1 query", "shop shard map", "shop describe", "shop--2 rollback", "shop--1 rollback"])
+
+    def test_transaction_runs_one_across_shards_again_while_it_conflicts_up_to_24_runs_and_one_refused_a_second_shard_beside_the_others(self) -> None:
+        log: List[str] = []
+        errors = {"shop shard commit": "Conflict"}
+        db = self.connect(log, errors)
+        runs = [0]
+
+        def across(tx: Any) -> None:
+            runs[0] += 1
+            tx.get("orders", [1, 1])
+            tx.get("orders", [2, 1])
+
+        # Every run conflicts at its commit. One that came to two shards is
+        # never run as the only writer: 24 runs, each beside the others.
+        self.refused(ErrorCode.CONFLICT, lambda: db.transaction(across))
+        self.assertEqual(runs[0], 24)
+        self.assertEqual([line for line in log if line.endswith("begin exclusive")], [])
+        self.assertEqual(log.count("shop shard commit 2:2,1:1"), 24)
+        del log[:]
+        # One that conflicts and stays on one shard goes on to the write lock.
+        errors["shop--2 commit"] = "Conflict"
+        runs[0] = 0
+
+        def one_shard(tx: Any) -> None:
+            runs[0] += 1
+            if runs[0] == 3:
+                del errors["shop--2 commit"]
+            tx.get("orders", [1, 1])
+
+        db.transaction(one_shard)
+        self.assertEqual((runs[0], [line for line in log if line.endswith("begin exclusive")]), (3, ["shop--2 begin exclusive"]))
+        del log[:]
+        # Begun as the only writer, it is refused the second shard and run
+        # beside the others: then committed once the commits stop conflicting.
+        writer = self.connect(log, errors, runs=0)
+        runs[0] = 0
+
+        def until_third(tx: Any) -> None:
+            if runs[0] == 2:
+                errors.clear()
+            across(tx)
+
+        writer.transaction(until_third)
+        self.assertEqual(runs[0], 3)
+        self.assertEqual(
+            [line for line in log if any(word in line for word in ("begin", "commit", "rollback", "seal"))][-12:],
+            [
+                "shop--2 begin exclusive",
+                "shop--2 rollback",
+                "shop--2 shard begin",
+                f"shop--1 shard begin at {BEGUN_AT}",
+                "shop--2 shard seal",
+                "shop--1 shard seal",
+                "shop shard commit 2:2,1:1",
+                "shop--2 shard begin",
+                f"shop--1 shard begin at {BEGUN_AT}",
+                "shop--2 shard seal",
+                "shop--1 shard seal",
+                "shop shard commit 2:2,1:1",
+            ],
+        )
 
 
 if __name__ == "__main__":

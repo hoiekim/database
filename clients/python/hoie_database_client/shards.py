@@ -10,8 +10,9 @@ map, which says how many shards there are and which columns of each
 table decide a row's shard, and from then on sends a statement that
 names those columns straight to its shard: it then costs what it costs
 on any database. Whatever names no one shard still goes to a server that
-answers for the whole database, and so does every statement of a
-transaction.
+answers for the whole database. A transaction is begun on each shard a
+statement of it comes to, and its statements go straight to their shards
+too (``Across``, below).
 
 A shard that is sent a row that is not its own, or a statement for rows
 by a key that is not its own, refuses it (``ErrorCode.WRONG_SHARD``):
@@ -35,7 +36,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from . import ast, codec
-from .conn import Pool
+from .conn import Lease, Pool
 from .errors import DbError, ErrorCode
 from .values import Date, Timestamp
 
@@ -677,6 +678,17 @@ class Shards:
             return next(self._next) % len(map_.bits)
         return one(route)
 
+    def shard_in_transaction(self, request: ast.Request, first: Optional[int]) -> Optional[int]:
+        """Where a statement of a transaction is to run: the shard that
+        holds every row it names, or ``first`` (else any shard) for what
+        reads only tables every shard holds whole; ``None`` where it is
+        for several shards or for all of them."""
+        map_ = self._current()
+        route = map_.route(request)
+        if route == ANY:
+            return first if first is not None else next(self._next) % len(map_.bits)
+        return one(route)
+
     def pool(self, n: int) -> Pool:
         """The connections to shard ``n``, the database ``<database>--<n>``,
         made as those to the database itself are."""
@@ -693,3 +705,214 @@ class Shards:
             pools = list(self._pools.values())
         for pool in pools:
             pool.clear()
+
+
+def _failed() -> DbError:
+    return DbError(ErrorCode.TRANSACTION_ABORTED, "an earlier statement failed: the transaction can only be rolled back")
+
+
+def _unexpected(what: str) -> DbError:
+    return DbError(ErrorCode.INTERNAL, f"a shard gave an unexpected answer to {what}")
+
+
+_SAVEPOINTS = (codec.SAVEPOINT, codec.ROLLBACK_TO, codec.RELEASE)
+
+
+class Across:
+    """A transaction of a sharded database: begun on each shard a
+    statement of it comes to, with the one clock, and ended on all of
+    them at once.
+
+    A statement inside it names its shard, or reads tables every shard
+    holds whole. A transaction that stays on one shard is that shard's,
+    and commits there as on any database. One that came to several
+    commits through the database's order: each shard **seals** its part
+    (ends it without committing, keeping its requests), and a server that
+    answers for the database has every shard run its part again at one
+    place in the order, where each request must answer as it did."""
+
+    def __init__(self, shards: Shards, whole: Pool, kind: ast.TxnKind, lock_wait_ms: int) -> None:
+        self._shards = shards
+        self._whole = whole
+        self._kind = kind
+        self._lock_wait_ms = lock_wait_ms
+        #: What ``now()`` reads in it, once it has begun somewhere.
+        self._time: Optional[int] = None
+        #: The shards it has begun on, each with the connection it holds,
+        #: in the order it came to them.
+        self._open: List[Tuple[int, Lease]] = []
+        #: The savepoints that stand, the oldest first: a shard it comes to
+        #: later is given them before anything else.
+        self._savepoints: List[str] = []
+        #: It was refused a second shard, as its first shard's only
+        #: writer: it can only be ended, and nothing of it takes effect.
+        self._refused = False
+        #: A statement of it failed: only a rollback is left.
+        self._failed = False
+
+    @property
+    def spans(self) -> bool:
+        """Whether it has begun on more than one shard."""
+        return len(self._open) > 1
+
+    def _shard_for(self, request: ast.Request) -> int:
+        if request.kind == codec.DDL:
+            raise DbError(ErrorCode.INVALID_REQUEST, "the tables of a sharded database are changed outside a transaction")
+        shard = self._shards.shard_in_transaction(request, self._open[0][0] if self._open else None)
+        if shard is None:
+            raise DbError(
+                ErrorCode.INVALID_REQUEST,
+                "inside a transaction on a sharded database a statement names the shard key of its rows, or reads only reference tables: "
+                "this one is for several shards, or for all of them. Send it on its own, or in a batch",
+            )
+        return shard
+
+    def _on(self, shard: int) -> Lease:
+        """The transaction's connection to a shard, begun there if it has
+        not been."""
+        for n, lease in self._open:
+            if n == shard:
+                return lease
+        if self._kind == ast.TxnKind.EXCLUSIVE and self._open:
+            self._refused = True
+            raise DbError(
+                ErrorCode.SEVERAL_SHARDS,
+                "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
+                "Run it with `transaction`, which runs beside other writers and may span shards",
+            )
+        lease = self._shards.pool(shard).acquire()
+        try:
+            conn = lease.conn
+            assert conn is not None
+            if self._kind == ast.TxnKind.OPTIMISTIC:
+                answer = conn.call(codec.request(codec.SHARD, codec.SHARD_BEGIN, self._time))
+                if answer.kind != codec.R_TIME:
+                    raise _unexpected("the beginning of a transaction")
+                self._time = answer.value
+            else:
+                answer = conn.call(codec.request(codec.BEGIN, self._kind, self._lock_wait_ms))
+                if answer.kind != codec.R_OK:
+                    raise _unexpected("the beginning of a transaction")
+            lease.held = True
+            for name in self._savepoints:
+                conn.call(codec.request(codec.SAVEPOINT, name))
+        except BaseException:
+            # Still held, the connection is closed, and the shard ends
+            # what it began.
+            lease.release()
+            raise
+        self._open.append((shard, lease))
+        return lease
+
+    def _savepoint(self, request: ast.Request) -> ast.Response:
+        """A savepoint made, gone back to or let go of: on every shard the
+        transaction has begun on."""
+        (name,) = request.args
+        if request.kind == codec.SAVEPOINT:
+            self._savepoints.append(name)
+        else:
+            if name not in self._savepoints:
+                raise DbError(ErrorCode.NOT_FOUND, f"no savepoint {name!r}")
+            at = len(self._savepoints) - 1 - self._savepoints[::-1].index(name)
+            del self._savepoints[at + 1 if request.kind == codec.ROLLBACK_TO else at :]
+        for _, lease in self._open:
+            assert lease.conn is not None
+            lease.conn.call(request)
+        return ast.Response(codec.R_OK)
+
+    def call(self, request: ast.Request) -> ast.Response:
+        # After a statement that failed, only a rollback is left, to the
+        # transaction's beginning or to a savepoint: as on one database,
+        # where the server holds to it. Here a statement can fail before
+        # any shard is sent it, and no shard knows.
+        if self._failed and request.kind != codec.ROLLBACK_TO:
+            raise _failed()
+        if request.kind in _SAVEPOINTS:
+            answer = self._savepoint(request)
+            # Every savepoint that stands was made before anything failed:
+            # back at one, nothing has.
+            if request.kind == codec.ROLLBACK_TO:
+                self._failed = False
+            return answer
+        try:
+            return self._statement(request)
+        except BaseException:
+            # One that only reads has nothing to commit, and goes on.
+            if self._kind != ast.TxnKind.READ:
+                self._failed = True
+            raise
+
+    def _statement(self, request: ast.Request) -> ast.Response:
+        lease = self._on(self._shard_for(request))
+        assert lease.conn is not None
+        try:
+            return lease.conn.call(request)
+        except DbError as e:
+            if e.code != ErrorCode.WRONG_SHARD:
+                raise
+        # The shards changed under it: nothing was run, and the
+        # transaction can be run again by the map as it is now.
+        self._shards.read_again()
+        raise DbError(ErrorCode.CONFLICT, "the shards of the database changed while the transaction ran: nothing of it took effect, and it can be run again")
+
+    def finish(self, commit: bool) -> None:
+        """Commits the transaction, or rolls it back, on every shard it
+        has begun on."""
+        failed_before = commit and self._failed and not self._refused
+        refused = commit and self._refused
+        # Refused a second shard, what it did on the first is undone: also
+        # for whoever goes on to commit regardless.
+        commit = commit and not self._refused and not self._failed
+        open_, self._open = self._open, []
+
+        def end(lease: Lease, kind: int) -> None:
+            # Whatever the answer, the shard has ended it.
+            try:
+                assert lease.conn is not None
+                if lease.conn.call(codec.request(kind)).kind != codec.R_OK:
+                    raise _unexpected("the end of a transaction")
+            finally:
+                lease.held = False
+                lease.release()
+
+        if not commit or len(open_) < 2 or self._kind != ast.TxnKind.OPTIMISTIC:
+            outcome: Optional[BaseException] = None
+            for _, lease in open_:
+                try:
+                    end(lease, codec.COMMIT if commit else codec.ROLLBACK)
+                except DbError as e:
+                    outcome = outcome or e
+            if refused:
+                raise DbError(ErrorCode.TRANSACTION_ABORTED, "the transaction was refused a second shard: nothing of it took effect")
+            if failed_before:
+                raise _failed()
+            if outcome is not None:
+                raise outcome
+            return
+        # On several shards: each seals its part, and the database commits
+        # them at one place in its order, or none of them.
+        parts: List[Tuple[int, bytes]] = []
+        failed: Optional[BaseException] = None
+        for shard, lease in open_:
+            if failed is None:
+                try:
+                    assert lease.conn is not None
+                    answer = lease.conn.call(codec.request(codec.SHARD, codec.SHARD_SEAL))
+                    if answer.kind != codec.R_CHUNK:
+                        raise _unexpected("the sealing of a transaction")
+                except DbError as e:
+                    failed = e
+                else:
+                    lease.held = False
+                    lease.release()
+                    parts.append((shard, answer.value))
+                    continue
+            try:
+                end(lease, codec.ROLLBACK)
+            except DbError:
+                pass
+        if failed is not None:
+            raise failed
+        with self._whole.acquire() as conn:
+            if conn.call(codec.request(codec.SHARD, codec.SHARD_COMMIT, parts)).kind != codec.R_OK:
+                raise _unexpected("the commit of a transaction")
