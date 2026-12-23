@@ -213,6 +213,12 @@ function servers(log: string[], sharded: boolean, refusing: Set<string>): Connec
             w.text(sharded && database === "shop" ? "database 0.2 (sharded)" : "database 0.2");
           });
         }
+        // Queries read at one moment: answered for each of a batch's.
+        if (tag === 23 && r.u8() === 12) {
+          log.push(`${database} at one moment`);
+          const answers = r.u8() === 21 ? r.count() : 1;
+          return Buffer.concat(Array.from({ length: answers }, () => answer("response.rows.empty")));
+        }
         log.push(`${database} ${ASKED[tag]}`);
         if (tag === 23) return written((w) => (w.u8(8), w.text(MAP)));
         if (tag === 14) return written((w) => (w.u8(4), w.list([ORDERS.spec, ITEMS.spec], putTable)));
@@ -255,6 +261,11 @@ test("a client sends a statement for one shard to that shard, and on WrongShard 
     assert.deepEqual(log.splice(0), ["shop--1 update", "shop shard map", "shop describe", "shop update"]);
     await db.batch(new Batch().add(Delete.from("orders").key([2, 1])));
     assert.deepEqual(log.splice(0), ["shop--1 batch", "shop shard map", "shop describe", "shop batch"]);
+
+    // Queries read at one moment go to the database, which reads every
+    // shard at one place in its order.
+    assert.equal((await db.batchAtOneMoment(new Batch().add(Query.table("orders").planned()).add(Query.table("items").key([3])))).length, 2);
+    assert.deepEqual(log.splice(0), ["shop at one moment"]);
   } finally {
     db.close();
   }
@@ -266,7 +277,9 @@ test("a client of a database that is not sharded asks for no map, and sends ever
   try {
     await db.get("orders", [1, 1]);
     await db.batch(new Batch().add(Delete.from("orders").key([2, 1])));
-    assert.deepEqual(log, ["shop ping", "shop query", "shop batch"]);
+    // One database is one moment: a batch of queries is read so already.
+    await db.batchAtOneMoment(new Batch().add(Query.table("orders").planned()));
+    assert.deepEqual(log, ["shop ping", "shop query", "shop batch", "shop batch"]);
   } finally {
     db.close();
   }

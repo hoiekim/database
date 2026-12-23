@@ -476,7 +476,7 @@ impl Catalog {
 pub(crate) struct Cluster {
     pub catalog: Catalog,
     pub node: String,
-    idle: Duration,
+    pub(crate) idle: Duration,
     warm: u64,
     pub settle_after: Duration,
     /// On how many servers the log of a part of a sharded database

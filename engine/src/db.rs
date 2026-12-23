@@ -2007,6 +2007,13 @@ impl ReadTxn {
         self.role = name.map(|name| crate::catalog::role_in(&self.snapshot.catalog, name));
     }
 
+    /// Sets the clock its queries read: that of the order's entry
+    /// whose place they read the shard at.
+    #[cfg(feature = "cluster")]
+    pub fn set_now(&mut self, now: i64) {
+        self.now = now;
+    }
+
     /// The role the queries run as.
     pub fn role(&self) -> Option<&Arc<Role>> {
         self.role.as_ref()
@@ -2042,7 +2049,7 @@ impl Drop for ReadTxn {
 /// The definitions a connection is shown: all of them, or for a role
 /// those of the tables it holds some right on, with foreign keys to
 /// tables it holds none on left out.
-fn described(catalog: &Catalog, role: Option<&Role>) -> Vec<TableDef> {
+pub(crate) fn described(catalog: &Catalog, role: Option<&Role>) -> Vec<TableDef> {
     let mut defs = catalog.defs_in_order();
     if let Some(role) = role {
         defs.retain(|def| !role.rights_on(&def.name).is_empty());

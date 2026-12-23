@@ -665,6 +665,12 @@ namespace Hoie.Database.Client.Ast
         /// the shards; 0 for a reference table, copied whole into every shard.
         /// </summary>
         public sealed record CreateTable(TableSpec Def, uint Key, bool IfNotExists) : ShardRequest;
+
+        /// <summary>
+        /// A query, or a batch of queries, read with every shard at one
+        /// moment: see <c>docs/PROTOCOL.md</c>, "One moment across shards".
+        /// </summary>
+        public sealed record Moment(Request Asked) : ShardRequest;
     }
 
     public abstract record Request

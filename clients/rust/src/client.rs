@@ -672,6 +672,36 @@ impl Client {
         answers.into_iter().map(rows).collect()
     }
 
+    /// Runs a batch of queries with every shard of a sharded database
+    /// read at one moment, the same for all of them: no transaction
+    /// across shards is seen on one shard and not on another. Without
+    /// it, a query or a batch over several shards reads each shard as
+    /// of its newest commit. A batch of queries on one database, or on
+    /// one shard, reads one moment of it already, and is sent as
+    /// `batch` sends it (`docs/PROTOCOL.md`, "One moment across
+    /// shards").
+    ///
+    /// ```ignore
+    /// let [orders, total] = db.batch_at_one_moment(Batch::new().add(Query::table("orders").whole()).add(Query::table("ledger").whole().select("sum", sum(col("amount"))))).await?.try_into().unwrap();
+    /// ```
+    #[cfg(feature = "cluster")]
+    pub async fn batch_at_one_moment(&self, batch: Batch) -> DbResult<Vec<Rows>> {
+        let statements = batch.items.len();
+        if statements == 0 {
+            return Ok(Vec::new());
+        }
+        if !matches!(self.pool.shards().await, Ok(Some(_))) {
+            return self.batch(batch).await;
+        }
+        let request = match self.on_its_shard(Box::new(Request::Batch(batch.items)), statements).await {
+            Ok(answers) => return answers?.into_iter().map(rows).collect(),
+            Err(request) => Request::Shard(database_protocol::message::Shard::Moment(request)),
+        };
+        let mut conn = self.pool.acquire().await?;
+        let answers = conn.conn().call_batch(request, statements).await?;
+        answers.into_iter().map(rows).collect()
+    }
+
     /// Runs `work`, once, in a transaction that is the database's only
     /// writer while it runs (see `begin`): commits if it returns `Ok`,
     /// rolls back if it returns `Err` or panics. It becomes the writer

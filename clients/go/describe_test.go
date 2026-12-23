@@ -802,6 +802,20 @@ func requestFrom(d object) request {
 		return ddlFrom(sub(d, "ddl"))
 	case "admin":
 		return adminFrom(sub(d, "admin"))
+	case "batch":
+		var items []batchItem
+		for _, item := range d["items"].([]any) {
+			item := item.(object)
+			var expect *uint64
+			if item["expect"] != nil {
+				n := u64(item["expect"])
+				expect = &n
+			}
+			items = append(items, batchItem{statement: requestFrom(sub(item, "statement")), expect: expect})
+		}
+		return batchRequest(items)
+	case "moment":
+		return shardMomentRequest(requestFrom(sub(d, "request")))
 	default:
 		panic("a request of kind " + kind)
 	}

@@ -794,6 +794,25 @@ std::vector<Rows> Client::batch(const Batch& batch) {
     return out;
 }
 
+std::vector<Rows> Client::batch_at_one_moment(const Batch& batch) {
+    const std::size_t statements = batch.size();
+    if (statements == 0) {
+        return {};
+    }
+    if (!pool_->sharded()) {
+        return this->batch(batch);
+    }
+    const Request request = rq::Shard{rq::Shard::Moment{codec::boxed(rq::Batch{batch.items()})}};
+    detail::Lease lease = pool_->acquire();
+    std::vector<Response> answers = lease.conn().call_batch(request, statements);
+    std::vector<Rows> out;
+    out.reserve(answers.size());
+    for (Response& answer : answers) {
+        out.push_back(rows_of(std::move(answer)));
+    }
+    return out;
+}
+
 Transaction Client::begin() {
     return begin_kind(TxnKind::Exclusive);
 }

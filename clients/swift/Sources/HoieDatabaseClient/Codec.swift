@@ -1331,6 +1331,9 @@ private func putShard(_ w: Writer, _ s: ShardRequest) throws {
         try putTable(w, table)
         w.varint(UInt64(key))
         w.flag(ifNotExists)
+    case .moment(let request):
+        w.u8(12)
+        try putRequest(w, request)
     }
 }
 

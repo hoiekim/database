@@ -519,6 +519,10 @@ func requestFrom(_ d: J) -> Request {
         return .ddl(ddlFrom(d["ddl"]))
     case "admin":
         return .admin(adminFrom(d["admin"]))
+    case "batch":
+        return .batch(d["items"].array.map { BatchItemSpec(statement: requestFrom($0["statement"]), expect: $0["expect"].isNull ? nil : $0["expect"].uint64) })
+    case "moment":
+        return .shard(.moment(requestFrom(d["request"])))
     default:
         preconditionFailure("a request of kind \(d["kind"].string)")
     }

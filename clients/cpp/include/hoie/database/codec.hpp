@@ -308,6 +308,15 @@ struct Admin {
                  CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach, CreateSharded, ShardDatabase>
         action;
 };
+}  // namespace request
+
+/// A request inside another (`Prepared`, `BeginWith`, `Batch`,
+/// `Explain`, `Shard::Moment`), shared: those that hold one never change
+/// it.
+struct Boxed;
+using RequestPtr = std::shared_ptr<const Boxed>;
+
+namespace request {
 /// What a sharded database is asked that another database is not. Of the
 /// kinds docs/PROTOCOL.md lists under "The request `Shard`", these are
 /// the ones the client sends: the others are for the transactions a
@@ -324,16 +333,13 @@ struct Shard {
         std::uint32_t key = 0;
         bool if_not_exists = false;
     };
-    std::variant<CreateTable, Map> asked;
+    /// A query, or a batch of queries, read with every shard at one
+    /// moment: see "One moment across shards" in docs/PROTOCOL.md.
+    struct Moment {
+        RequestPtr request;
+    };
+    std::variant<CreateTable, Map, Moment> asked;
 };
-}  // namespace request
-
-/// A request inside another (`Prepared`, `BeginWith`, `Batch`,
-/// `Explain`), shared: those that hold one never change it.
-struct Boxed;
-using RequestPtr = std::shared_ptr<const Boxed>;
-
-namespace request {
 /// A statement the connection keeps under `id`: sent with it the first
 /// time, and named by the number alone after that. See "Prepared
 /// statements" in docs/PROTOCOL.md.

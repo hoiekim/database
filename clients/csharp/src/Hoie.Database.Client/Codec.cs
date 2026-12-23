@@ -1440,6 +1440,10 @@ internal static class Codec
                 w.Varint(c.Key);
                 w.Flag(c.IfNotExists);
                 break;
+            case ShardRequest.Moment m:
+                w.U8(12);
+                PutRequest(w, m.Asked);
+                break;
             default:
                 throw new ArgumentException($"{s} is not a request of a sharded database the wire carries");
         }

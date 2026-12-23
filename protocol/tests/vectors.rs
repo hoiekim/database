@@ -448,6 +448,9 @@ fn request(r: &Request) -> Json {
         Request::Unlock { name } => json!({"kind": "unlock", "name": name}),
         Request::Now => json!({"kind": "now"}),
         Request::Admin(a) => json!({"kind": "admin", "admin": admin(a)}),
+        Request::Batch(items) => json!({"kind": "batch", "items": items.iter().map(|item| json!({"statement": request(&item.statement), "expect": item.expect.map(|n| n.to_string())})).collect::<Vec<_>>()}),
+        #[cfg(feature = "cluster")]
+        Request::Shard(Shard::Moment(inner)) => json!({"kind": "moment", "request": request(inner)}),
         // A request of a later version: no vector here holds one.
         #[allow(unreachable_patterns)]
         _ => panic!("a request that version {VECTORS_VERSION} of the protocol does not have"),
@@ -507,6 +510,24 @@ impl Vectors {
         assert_eq!(encode_request(&decoded, timeout), bytes, "{name} changes when decoded and encoded again");
         assert_eq!(request(&decoded), request(&r), "{name} decodes to something else");
         self.push(name, json!({"name": format!("request.{name}"), "kind": "request", "canonical": true, "timeout_ms": timeout_ms.to_string(), "message": request(&r), "hex": hex(&bytes)}));
+    }
+
+    /// A request of a sharded database to read `inner`, a query or a
+    /// batch of queries, at one moment (`Shard::Moment`). Its bytes are
+    /// those of `inner` after the request's tag and the sub-request's,
+    /// so a build without `cluster`, which has no such request, writes
+    /// the same vector.
+    fn moment(&mut self, name: &str, inner: Request) {
+        let mut bytes = vec![0, 23, 12];
+        bytes.extend_from_slice(&encode_request(&inner, 0)[1..]);
+        #[cfg(feature = "cluster")]
+        {
+            let r = Request::Shard(Shard::Moment(Box::new(inner.clone())));
+            assert_eq!(encode_request(&r, 0), bytes, "{name}");
+            let (decoded, _) = decode_request(&bytes).unwrap_or_else(|e| panic!("{name} does not decode: {e}"));
+            assert_eq!(request(&decoded), request(&r), "{name} decodes to something else");
+        }
+        self.push(name, json!({"name": format!("request.{name}"), "kind": "request", "canonical": true, "timeout_ms": "0", "message": {"kind": "moment", "request": request(&inner)}, "hex": hex(&bytes)}));
     }
 
     fn response(&mut self, name: &str, r: Response) {
@@ -819,6 +840,16 @@ fn all_vectors() -> Vectors {
     v.request("admin.restore_chunk", 0, Request::Admin(Admin::RestoreChunk(vec![1, 2, 3])));
     v.request("admin.restore_end", 0, Request::Admin(Admin::RestoreEnd));
 
+    // ---- a sharded database
+    v.moment("shard.moment.query", Request::Query(Query::table("orders").planned().select("n", count())));
+    v.moment(
+        "shard.moment.batch",
+        Request::Batch(vec![
+            BatchItem { statement: Request::Query(Query::table("accounts").planned().select("total", sum(col("balance")))), expect: None },
+            BatchItem { statement: Request::Query(Query::table("accounts").key([7])), expect: Some(1) },
+        ]),
+    );
+
     // ---- responses
     v.response("ok", Response::Ok);
     v.response("hello", Response::Hello { version: VECTORS_VERSION, server: "database 0.1.0".into() });
@@ -955,6 +986,9 @@ fn the_fixtures_decode_to_what_they_describe() {
         let name = vector["name"].as_str().unwrap();
         let bytes = unhex(vector["hex"].as_str().unwrap());
         match vector["kind"].as_str().unwrap() {
+            // Only a build with `cluster` reads a request of a sharded
+            // database.
+            "request" if cfg!(not(feature = "cluster")) && name.starts_with("request.shard.") => {}
             "request" => {
                 let (decoded, timeout) = decode_request(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(request(&decoded), vector["message"], "{name}");

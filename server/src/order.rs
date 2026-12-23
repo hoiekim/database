@@ -81,6 +81,10 @@ pub(crate) enum Part {
     /// which the shard keeps under this ticket (`Shard::Seal`): run
     /// again, each must answer as it did.
     Sealed(Vec<u8>),
+    /// Nothing to run: the entry is a place in the order that queries
+    /// read the shard at (`moment`). What they ask is sent with
+    /// `Shard::Read`, and is not kept in the order.
+    Reads,
 }
 
 /// A change to a database's roles, as each shard makes it. A password
@@ -135,6 +139,7 @@ impl Part {
                 w.u8(4);
                 w.bytes(ticket);
             }
+            Part::Reads => w.u8(5),
             Part::Roles(change) => {
                 w.u8(3);
                 match change {
@@ -208,6 +213,7 @@ impl Part {
                 _ => return Err(malformed("an unknown change to the roles")),
             }),
             4 => Part::Sealed(r.bytes()?.to_vec()),
+            5 => Part::Reads,
             _ => return Err(malformed("an unknown kind of part")),
         };
         r.finish()?;
@@ -237,6 +243,9 @@ pub(crate) enum Word {
     /// It has not run the entry before this one that touched it: the
     /// last it ran is at this position.
     Behind(u64),
+    /// To a read at an entry's place: the shard is past that place, an
+    /// entry after it having committed here.
+    Passed,
 }
 
 impl Word {
@@ -265,6 +274,7 @@ impl Word {
                 w.u8(4);
                 w.varint(*ran);
             }
+            Word::Passed => w.u8(6),
         }
         w.buf
     }
@@ -292,6 +302,7 @@ impl Word {
             3 => Word::Aborted,
             4 => Word::Behind(r.varint()?),
             5 => Word::Settled,
+            6 => Word::Passed,
             _ => return Err(malformed("an unknown answer to an entry")),
         };
         r.finish()?;
@@ -326,6 +337,8 @@ pub(crate) fn order_tables() -> [TableDef; 2] {
 pub(crate) struct Peers {
     clients: Mutex<HashMap<String, (String, Client)>>,
     recent: crate::route::Recent,
+    /// The shards this server read where they lie (`asleep.rs`).
+    pub slept: crate::asleep::Slept,
 }
 
 /// How many times a request to a database of the cluster is sent again
@@ -359,6 +372,22 @@ impl Peers {
         let mut clients = self.clients.lock().unwrap();
         let (_, client) = clients.entry(name.to_string()).or_insert((node, client));
         Ok(client.clone())
+    }
+
+    /// Asks `name` at the server this one last found it on, if it has
+    /// a client of it there: `None` if it has none, or that server no
+    /// longer has the database or did not answer, which is then
+    /// forgotten. Nothing is looked up, and the database is given to
+    /// no server. For a request that may be run twice.
+    pub(crate) async fn ask_where_it_was(&self, name: &str, request: &Request, answers: usize) -> Option<DbResult<Vec<Response>>> {
+        let client = self.clients.lock().unwrap().get(name).map(|(_, client)| client.clone())?;
+        match client.answers(request.clone(), answers).await {
+            Err(e) if matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection) => {
+                self.forget(name);
+                None
+            }
+            other => Some(other),
+        }
     }
 
     pub(crate) fn forget(&self, name: &str) {
@@ -592,6 +621,13 @@ type Settling<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<
 pub(crate) fn settle<'a>(state: &'a Arc<State>, database: &'a str, entry: &'a Entry) -> Settling<'a> {
     Box::pin(async move {
         let cluster = state.cluster.as_ref().expect("a server in a cluster");
+        // A place that queries read at has nothing to carry: its reader
+        // went, and it is taken out.
+        if entry.parts.iter().all(|(_, _, part)| part.first() == Some(&5)) {
+            let delete = Request::Delete(Delete::from("entries").key([entry.position as i64]));
+            cluster.peers.ask(state, &order_name(database), &delete, 1).await?;
+            return Ok(None);
+        }
         let mut asked = tokio::task::JoinSet::new();
         for (n, (shard, prev, part)) in entry.parts.iter().enumerate() {
             let (state, database, name) = (state.clone(), database.to_string(), shard_name(database, *shard));
@@ -605,19 +641,7 @@ pub(crate) fn settle<'a>(state: &'a Arc<State>, database: &'a str, entry: &'a En
                         other => return Err(DbError::new(ErrorCode::Internal, format!("shard {name:?} answered {other:?} to an entry of the order"))),
                     };
                     let Word::Behind(ran) = word else { return Ok((n, word)) };
-                    // The shard missed entries: each is carried to it,
-                    // in order, before this one is asked for again.
-                    let missed = Query::table("ran").range(KeyRange::within([i64::from(shard)], Bound::excluded([ran as i64]), Bound::included([prev as i64]))).columns(["position"]);
-                    let missed = match cluster.peers.ask(&state, &order_name(&database), &Request::Query(missed), 1).await?.pop() {
-                        Some(Response::Rows { set, .. }) => set.rows,
-                        other => return Err(DbError::new(ErrorCode::Internal, format!("the order answered {other:?}"))),
-                    };
-                    for row in missed {
-                        let position = int(row.first())? as u64;
-                        if let Some(earlier) = read(&state, &database, position).await? {
-                            settle(&state, &database, &earlier).await?;
-                        }
-                    }
+                    bring_missed(&state, &database, shard, ran, prev).await?;
                 }
             });
         }
@@ -661,6 +685,25 @@ pub(crate) fn settle<'a>(state: &'a Arc<State>, database: &'a str, entry: &'a En
         cluster.peers.ask(state, &order_name(database), &Request::Batch(items), answers).await?;
         Ok((!settled).then_some((commit, words)))
     })
+}
+
+/// Carries to `shard` of `database`, in order, each entry that touched
+/// it after the one at `ran`, the last it ran, up to `prev`: it missed
+/// them, and is brought an entry that follows them.
+async fn bring_missed(state: &Arc<State>, database: &str, shard: u32, ran: u64, prev: u64) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("a server in a cluster");
+    let missed = Query::table("ran").range(KeyRange::within([i64::from(shard)], Bound::excluded([ran as i64]), Bound::included([prev as i64]))).columns(["position"]);
+    let missed = match cluster.peers.ask(state, &order_name(database), &Request::Query(missed), 1).await?.pop() {
+        Some(Response::Rows { set, .. }) => set.rows,
+        other => return Err(DbError::new(ErrorCode::Internal, format!("the order answered {other:?}"))),
+    };
+    for row in missed {
+        let position = int(row.first())? as u64;
+        if let Some(earlier) = read(state, database, position).await? {
+            settle(state, database, &earlier).await?;
+        }
+    }
+    Ok(())
 }
 
 /// The statement whose count over every shard is not what it had to
@@ -740,6 +783,102 @@ pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts
 /// How many times a write across shards is run where another server
 /// settled it first, and found it did not commit (`across`).
 const RUNS: usize = 8;
+
+/// Gives queries across shards a place in the order of `database`: an
+/// entry that touches `shards` and that no later entry waits for, since
+/// it writes nothing. One commit of the order. Returns its position, its
+/// time, and for each shard the last entry before it that touched it.
+async fn place(state: &Arc<State>, database: &str, role: &str, shards: &[u32]) -> DbResult<(u64, i64, Vec<u64>)> {
+    let body = encode_body(&shards.iter().map(|shard| (*shard, Part::Reads.encode())).collect::<Vec<_>>());
+    let mut items = vec![BatchItem { statement: Request::Insert(Insert::into("entries").set("role", role).set("body", Value::Bytes(body)).returning(["position", "at"])), expect: Some(1) }];
+    for shard in shards {
+        items.push(BatchItem { statement: Request::Query(Query::table("ran").range(KeyRange::eq([i64::from(*shard)])).reverse().limit(1).columns(["position"])), expect: None });
+    }
+    let answers = items.len();
+    let cluster = state.cluster.as_ref().expect("a server in a cluster");
+    let answered = cluster.peers.ask_once(state, &order_name(database), &Request::Batch(items), answers).await?;
+    let first = rows_of(&answered[0])?.rows.first().ok_or_else(|| DbError::new(ErrorCode::Internal, "the order gave an entry no position"))?;
+    let (position, time) = (int(first.first())? as u64, int(first.get(1))?);
+    let prevs = answered[1..].iter().map(|answer| Ok(int(rows_of(answer)?.rows.first().and_then(|row| row.first()))? as u64)).collect::<DbResult<_>>()?;
+    Ok((position, time, prevs))
+}
+
+/// Answers queries across the shards of `database` as `role`, each
+/// shard read at one place in the order: after every entry before it,
+/// and before every entry after it (`docs/SCALING.md`, section 5, "What
+/// goes through the order"). No shard takes its turn or votes: each
+/// reads a version of its own that is at that place. Returns what each
+/// part's queries answered, in the order of the parts; or nothing, if
+/// a shard was past the place each time it was given one, and the
+/// queries are to be run as a batch of the order instead (`across`).
+pub(crate) async fn moment(state: &Arc<State>, database: &str, role: &str, parts: &[(u32, Part)]) -> DbResult<Option<Vec<Vec<Vec<Response>>>>> {
+    let shards: Vec<u32> = parts.iter().map(|(shard, _)| *shard).collect();
+    let encoded: Vec<Vec<u8>> = parts.iter().map(|(_, part)| part.encode()).collect();
+    for _ in 0..RUNS {
+        let (position, time, prevs) = place(state, database, role, &shards).await?;
+        let mut asked = tokio::task::JoinSet::new();
+        for (n, ((shard, prev), part)) in shards.iter().zip(&prevs).zip(&encoded).enumerate() {
+            let (state, database, name) = (state.clone(), database.to_string(), shard_name(database, *shard));
+            let read = Request::Shard(Shard::Read { position, prev: *prev, time, role: role.to_string(), part: part.clone() });
+            let (shard, prev) = (*shard, *prev);
+            asked.spawn(async move {
+                let cluster = state.cluster.as_ref().expect("a server in a cluster");
+                loop {
+                    let word = match cluster.peers.ask(&state, &name, &read, 1).await?.pop() {
+                        Some(Response::Chunk(word)) => Word::decode(&word)?,
+                        other => return Err(DbError::new(ErrorCode::Internal, format!("shard {name:?} answered {other:?} to a read at a place in the order"))),
+                    };
+                    let Word::Behind(ran) = word else { return Ok((n, word)) };
+                    bring_missed(&state, &database, shard, ran, prev).await?;
+                }
+            });
+        }
+        let mut words: Vec<Option<Word>> = shards.iter().map(|_| None).collect();
+        let mut failed = None;
+        while let Some(joined) = asked.join_next().await {
+            match joined.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))? {
+                Ok((n, word)) => words[n] = Some(word),
+                Err(e) => failed = Some(e),
+            }
+        }
+        // The place is let go of: nothing waits for it, and the reader
+        // does not wait for that.
+        let (gone, name) = (state.clone(), order_name(database));
+        tokio::spawn(async move {
+            let delete = Request::Delete(Delete::from("entries").key([position as i64]));
+            let _ = gone.cluster.as_ref().expect("a server in a cluster").peers.ask(&gone, &name, &delete, 1).await;
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let words: Vec<Word> = words.into_iter().map(|word| word.expect("every shard was asked")).collect();
+        if words.contains(&Word::Passed) {
+            continue;
+        }
+        let refusal = words.iter().filter_map(|word| match word {
+            Word::No { step, error } => Some((*step, error)),
+            _ => None,
+        });
+        if let Some((step, error)) = refusal.min_by_key(|(step, _)| *step) {
+            let mut error = error.clone();
+            error.message = format!("statement {} of the batch: {}", step + 1, error.message);
+            return Err(error);
+        }
+        let entry = Entry { position, time, role: role.to_string(), settled: 0, parts: shards.iter().zip(&encoded).map(|(shard, part)| (*shard, 0, part.clone())).collect() };
+        if let Some((n, affected, expected)) = sums_met(&entry, &words)? {
+            return Err(DbError::new(ErrorCode::Unmet, format!("statement {} of the batch returned {affected} rows over every shard where it had to return {expected}", n + 1)));
+        }
+        let mut answers = Vec::with_capacity(words.len());
+        for word in words {
+            match word {
+                Word::Yes(answer) => answers.push(answer),
+                other => return Err(DbError::new(ErrorCode::Internal, format!("a shard answered {other:?} to a read at a place in the order"))),
+            }
+        }
+        return Ok(Some(answers));
+    }
+    Ok(None)
+}
 
 /// What the statements of each part of an entry that committed
 /// answered, from what each shard said when it was asked to run its
@@ -875,13 +1014,13 @@ mod tests {
             RoleChange::Grant { role: "reader".into(), table: Some("t".into()), rights: Rights::READ | Rights::INSERT },
             RoleChange::Revoke { role: "reader".into(), table: None, rights: Rights::ALL },
         ];
-        for part in [statements, tables, dropped, Part::Sealed(vec![7; 16])].into_iter().chain(roles.map(Part::Roles)) {
+        for part in [statements, tables, dropped, Part::Sealed(vec![7; 16]), Part::Reads].into_iter().chain(roles.map(Part::Roles)) {
             assert_eq!(Part::decode(&part.encode()).unwrap(), part);
         }
         assert!(Part::decode(&[9]).is_err());
         assert!(Part::decode(&[]).is_err());
         let rows = Response::Rows { set: RowSet { columns: vec!["a".into()], rows: vec![vec![Value::Int(1)]], affected: 1, total: None }, more: false };
-        for word in [Word::No { step: 2, error: DbError::new(ErrorCode::UniqueViolation, "taken").with_constraint("t", "t_a") }, Word::Yes(vec![vec![rows.clone()], vec![], vec![rows.clone(), rows]]), Word::Committed, Word::Aborted, Word::Settled, Word::Behind(41)] {
+        for word in [Word::No { step: 2, error: DbError::new(ErrorCode::UniqueViolation, "taken").with_constraint("t", "t_a") }, Word::Yes(vec![vec![rows.clone()], vec![], vec![rows.clone(), rows]]), Word::Committed, Word::Aborted, Word::Settled, Word::Behind(41), Word::Passed] {
             assert_eq!(Word::decode(&word.encode()).unwrap(), word);
         }
         assert!(Word::decode(&[7]).is_err());

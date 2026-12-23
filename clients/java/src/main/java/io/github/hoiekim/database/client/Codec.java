@@ -123,6 +123,8 @@ final class Codec {
     static final int SHARD_MAP = 1;
     /** Under {@link #SHARD}: a table of a sharded database, made with how it is split. */
     static final int SHARD_CREATE_TABLE = 2;
+    /** Under {@link #SHARD}: a query, or a batch of queries, read with every shard at one moment. */
+    static final int SHARD_MOMENT = 12;
 
     static final int R_OK = 1, R_HELLO = 2, R_ROWS = 3, R_TABLES = 4, R_FLAG = 5, R_TIME = 6, R_NAMES = 7,
             R_TEXT = 8, R_CHUNK = 9, R_ERROR = 10;
@@ -1420,9 +1422,10 @@ final class Codec {
     }
 
     /**
-     * What a sharded database is asked: its map, or a table, made with the
+     * What a sharded database is asked: its map; a table, made with the
      * number of leading columns of its primary key that are its shard key, 0
-     * for a reference table.
+     * for a reference table; or a query or a batch of queries, read with
+     * every shard at one moment.
      */
     private static void putShard(Writer w, Object[] args) {
         int sub = (Integer) args[0];
@@ -1434,6 +1437,7 @@ final class Codec {
                 w.varint((Long) args[2]);
                 w.flag((Boolean) args[3]);
             }
+            case SHARD_MOMENT -> putRequest(w, (Request) args[1]);
             default -> throw new IllegalArgumentException("nothing asked of a sharded database has the tag " + sub);
         }
     }

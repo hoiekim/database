@@ -667,6 +667,9 @@ enum ShardRequest: Equatable {
     /// are its shard key: 0 for a reference table, which every shard
     /// holds whole.
     case createTable(TableSpec, key: UInt32, ifNotExists: Bool)
+    /// A query, or a batch of queries, read with every shard at one
+    /// moment: see "One moment across shards" in docs/PROTOCOL.md.
+    indirect case moment(Request)
 }
 
 /// One statement of a batch, and the rows it must affect, if that is

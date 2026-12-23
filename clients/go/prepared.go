@@ -203,15 +203,36 @@ func (s statements) ExplainPrepared(ctx context.Context, p *Prepared, params ...
 //			Set("balance", database.Col("balance").Add(amount))).
 //		Expect(1))
 func (c *Client) Batch(ctx context.Context, b Batch) ([]*Rows, error) {
+	return c.batch(ctx, b, false)
+}
+
+// BatchAtOneMoment runs a batch of queries with every shard of a sharded
+// database read at one moment, the same for all of them: no transaction
+// across shards is seen on one shard and not on another. Without it, a
+// query or a batch over several shards reads each shard as of its newest
+// commit. On a database that is not sharded, a batch of queries reads one
+// moment already, and this is Batch (docs/PROTOCOL.md, "One moment across
+// shards").
+func (c *Client) BatchAtOneMoment(ctx context.Context, b Batch) ([]*Rows, error) {
+	return c.batch(ctx, b, c.pool.sharded.Load())
+}
+
+func (c *Client) batch(ctx context.Context, b Batch, moment bool) ([]*Rows, error) {
 	if len(b.items) == 0 {
 		return []*Rows{}, nil
 	}
 	req := batchRequest(b.items)
 	var answers []response
-	done, err := c.onItsShard(ctx, req, func(l *lease) (err error) {
-		answers, err = l.conn.callBatch(ctx, req, len(b.items))
-		return err
-	})
+	var done bool
+	var err error
+	if moment {
+		req = shardMomentRequest(req)
+	} else {
+		done, err = c.onItsShard(ctx, req, func(l *lease) (err error) {
+			answers, err = l.conn.callBatch(ctx, req, len(b.items))
+			return err
+		})
+	}
 	if !done {
 		var l *lease
 		if l, err = c.pool.acquire(ctx); err != nil {

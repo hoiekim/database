@@ -1049,6 +1049,25 @@ public final class Client: Db {
         return try answers.map { try rowsOf($0) }
     }
 
+    /// Runs a batch of queries with every shard of a sharded database read
+    /// at one moment, the same for all of them: no transaction across
+    /// shards is seen on one shard and not on another. Without it, a query
+    /// or a batch over several shards reads each shard as of its newest
+    /// commit. On a database that is not sharded, a batch of queries reads
+    /// one moment already, and this is `batch` (docs/PROTOCOL.md, "One
+    /// moment across shards").
+    public func batchAtOneMoment(_ batch: Batch) throws -> [Rows] {
+        if batch.items.isEmpty {
+            return []
+        }
+        guard try pool.shards() != nil else {
+            return try self.batch(batch)
+        }
+        let request = Request.shard(.moment(.batch(batch.items)))
+        let answers = try on(pool) { conn in try conn.callBatch(request, statements: batch.items.count) }
+        return try answers.map { try rowsOf($0) }
+    }
+
     /// Runs `work(tx)`, once, in a transaction that is the database's
     /// only writer while it runs (see `begin`): commits if it returns,
     /// rolls back if it throws. It becomes the writer with its first

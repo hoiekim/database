@@ -1034,6 +1034,32 @@ public sealed class Client : Db, IAsyncDisposable
         return answers.Select(RowsOf).ToArray();
     }
 
+    /// <summary>
+    /// Runs a batch of queries with every shard of a sharded database read
+    /// at one moment, the same for all of them: no transaction across shards
+    /// is seen on one shard and not on another. Without it, a query or a
+    /// batch over several shards reads each shard as of its newest commit.
+    /// On a database that is not sharded, a batch of queries reads one moment
+    /// already, and this is <see cref="BatchAsync"/> (<c>docs/PROTOCOL.md</c>,
+    /// "One moment across shards").
+    /// </summary>
+    public async Task<IReadOnlyList<Rows>> BatchAtOneMomentAsync(Batch batch, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        if (!_pool.Sharded)
+        {
+            return await BatchAsync(batch, cancellationToken).ConfigureAwait(false);
+        }
+        int statements = batch.Count;
+        if (statements == 0)
+        {
+            return [];
+        }
+        var request = new Request.Shard(new ShardRequest.Moment(new Request.Batch(batch.Items)));
+        Response[] answers = await _pool.WithAsync(conn => conn.CallBatchAsync(request, statements, cancellationToken), cancellationToken).ConfigureAwait(false);
+        return answers.Select(RowsOf).ToArray();
+    }
+
     // ---- named locks
 
     /// <summary>

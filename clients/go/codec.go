@@ -1216,12 +1216,14 @@ const (
 	ddlDropIndex
 )
 
-// What this client asks in a SHARD request: the shard map, and that a
-// sharded database make a table. The others are for a client that runs
-// transactions across shards itself, and for the servers of a cluster.
+// What this client asks in a SHARD request: the shard map, that a
+// sharded database make a table, and queries read with every shard at one
+// moment. The others are for a client that runs transactions across
+// shards itself, and for the servers of a cluster.
 const (
 	shardReadMap     uint8 = 1
 	shardCreateTable uint8 = 2
+	shardMoment      uint8 = 12
 )
 
 // The administration requests, in an ADMIN request.
@@ -1407,6 +1409,15 @@ func shardCreateTableRequest(t ast.TableSpec, key int, ifNotExists bool) request
 		w.count(key)
 		w.flag(ifNotExists)
 	}}
+}
+
+// shardMomentRequest asks a sharded database for what inner, a query or a
+// batch of queries, reads with every shard at one moment.
+func shardMomentRequest(inner request) request {
+	return request{tag: reqShard, fields: func(w *writer) {
+		w.u8(shardMoment)
+		putRequest(w, inner)
+	}, prepared: inner.prepared}
 }
 
 func adminRequest(sub uint8, fields func(w *writer)) request {

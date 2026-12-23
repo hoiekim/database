@@ -484,6 +484,35 @@ public final class Client extends Db implements AutoCloseable {
         return List.copyOf(results);
     }
 
+    /**
+     * Runs a batch of queries with every shard of a sharded database read
+     * at one moment, the same for all of them: no transaction across shards
+     * is seen on one shard and not on another. Without it, a query or a
+     * batch over several shards reads each shard as of its newest commit.
+     * On a database that is not sharded, a batch of queries reads one
+     * moment already, and this is {@link #batch} (docs/PROTOCOL.md, "One
+     * moment across shards").
+     */
+    public List<Rows> batchAtOneMoment(Batch batch) {
+        int statements = batch.size();
+        if (statements == 0) {
+            return List.of();
+        }
+        if (!pool.sharded) {
+            return batch(batch);
+        }
+        Request request = new Request(Codec.SHARD, Codec.SHARD_MOMENT, batch.request());
+        List<Response> answers;
+        try (Lease lease = pool.acquire()) {
+            answers = lease.conn().callBatch(request, statements);
+        }
+        List<Rows> results = new ArrayList<>(statements);
+        for (Response answer : answers) {
+            results.add(rows(answer));
+        }
+        return List.copyOf(results);
+    }
+
     // ------------------------------------------------------------ named locks
 
     /**
