@@ -1868,26 +1868,26 @@ class Sharded(unittest.TestCase):
 
         # Every request sent, by the database of the connection it is sent on.
         asked: List[str] = []
-        acquire, call = connections.Pool.acquire, Conn.call
+        acquire, send = connections.Pool.acquire, Conn.send
 
         def leased(pool: connections.Pool) -> connections.Lease:
             lease = acquire(pool)
             lease.conn._database = pool.config.database  # type: ignore[union-attr]
             return lease
 
-        def sent(conn: Conn, request: ast.Request) -> ast.Response:
+        def sent(conn: Conn, request: ast.Request, deadline: Optional[float] = None) -> None:
             asked.append(getattr(conn, "_database", "?"))
-            return call(conn, request)
+            send(conn, request, deadline)
 
         def counted(work: Any) -> List[int]:
             del asked[:]
-            with mock.patch.object(connections.Pool, "acquire", leased), mock.patch.object(Conn, "call", sent):
+            with mock.patch.object(connections.Pool, "acquire", leased), mock.patch.object(Conn, "send", sent):
                 work()
             return [asked.count(database) for database in ("bank", "bank--0", "bank--1", "bank--2")]
 
         # Read on two shards, written on two, committed on both. Each shard
-        # is sent its statements alone, with the transaction's beginning
-        # and its seal; the database, the commit of the two.
+        # is sent its statements alone, the first with the transaction's
+        # beginning, and its seal; the database, the commit of the two.
         def move(tx: Transaction) -> int:
             from_, to = balance(tx, here), balance(tx, there)
             price: int = tx.query_one(Query.table("items").key([1]))["price"]
@@ -1903,10 +1903,10 @@ class Sharded(unittest.TestCase):
             return price
 
         moved: List[int] = []
-        # Shard 2: begin, a read, the item, an update, a read, the clock,
-        # the seal. Shard 1: begin, a read, an update, a read, the clock,
-        # the seal. The database: the commit.
-        self.assertEqual(counted(lambda: moved.append(bank.transaction(move))), [1, 0, 6, 7])
+        # Shard 2: begin with a read, the item, an update, a read, the
+        # clock, the seal. Shard 1: begin with a read, an update, a read,
+        # the clock, the seal. The database: the commit.
+        self.assertEqual(counted(lambda: moved.append(bank.transaction(move))), [1, 0, 5, 6])
         self.assertEqual((moved, balances()), ([5], (95, 105)))
 
         # What it read on one shard is changed by another's commit before
@@ -1927,7 +1927,7 @@ class Sharded(unittest.TestCase):
             tx.update(Update.table("accounts").key([there]).set("balance", 1))
             tx.rollback()
 
-        self.assertEqual(counted(rolled_back), [0, 0, 3, 3])
+        self.assertEqual(counted(rolled_back), [0, 0, 2, 2])
         self.assertEqual(balances(), (95, 0))
         # A savepoint stands on every shard it comes to, before and after.
         tx = bank.begin_optimistic()
@@ -1946,7 +1946,7 @@ class Sharded(unittest.TestCase):
             bank.transaction(lambda tx: tx.update(Update.table("accounts").key([elsewhere]).set("balance", col("balance") + 1)))
             bank.exclusive(lambda tx: tx.update(Update.table("accounts").key([elsewhere]).set("balance", col("balance") + 1)))
 
-        self.assertEqual(counted(one_shard), [0, 6, 0, 0])
+        self.assertEqual(counted(one_shard), [0, 4, 0, 0])
         self.assertEqual(balance(bank, elsewhere), 102)
         # The only writer of one shard is not the only writer of two.
         tx = bank.begin()
