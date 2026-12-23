@@ -103,24 +103,33 @@ const AT_ONCE: usize = 64;
 /// is read from an object store, where each is a request that waits on
 /// the network.
 pub(crate) fn at_once<'a, T: Send + 'a>(jobs: Vec<Box<dyn FnOnce() -> T + Send + 'a>>) -> Vec<T> {
-    let mut out = Vec::with_capacity(jobs.len());
+    let mut gave: Vec<Option<T>> = (0..jobs.len()).map(|_| None).collect();
+    let runs: Vec<Box<dyn FnOnce() + Send + '_>> = jobs.into_iter().zip(gave.iter_mut()).map(|(job, slot)| -> Box<dyn FnOnce() + Send + '_> { Box::new(move || *slot = Some(job())) }).collect();
+    run_at_once(runs);
+    gave.into_iter().map(|gave| gave.expect("every job ran")).collect()
+}
+
+/// `at_once`'s threads, of one kind whatever the jobs give: the threads
+/// of a scope are built once for each kind of job they run.
+fn run_at_once(jobs: Vec<Box<dyn FnOnce() + Send + '_>>) {
     let mut jobs = jobs.into_iter().peekable();
     while jobs.peek().is_some() {
         let mut some: Vec<_> = jobs.by_ref().take(AT_ONCE).collect();
         if some.len() == 1 {
-            out.push((some.pop().unwrap())());
+            (some.pop().unwrap())();
             continue;
         }
         let first = some.remove(0);
         std::thread::scope(|scope| {
             let others: Vec<_> = some.into_iter().map(|job| scope.spawn(job)).collect();
-            out.push(first());
+            first();
             for other in others {
-                out.push(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+                if let Err(panic) = other.join() {
+                    std::panic::resume_unwind(panic);
+                }
             }
         });
     }
-    out
 }
 
 /// A layer as its file's name tells it: the first and the last
