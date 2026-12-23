@@ -869,9 +869,9 @@ impl Engine {
             if with_log && copy.is_none() {
                 let (archive, old) = (&archive, &old);
                 'files: loop {
-                    let jobs: Vec<Box<dyn FnOnce() -> Result<u64> + Send + '_>> = [generation, generation + 1]
+                    let jobs: Vec<crate::layer::Job<Result<u64>>> = [generation, generation + 1]
                         .into_iter()
-                        .map(|at| -> Box<dyn FnOnce() -> Result<u64> + Send + '_> {
+                        .map(|at| -> crate::layer::Job<Result<u64>> {
                             Box::new(move || {
                                 let mut found = 0;
                                 archive.read_log(history, old, at, &mut |_| {

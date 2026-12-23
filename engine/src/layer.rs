@@ -98,11 +98,14 @@ const AT_A_TIME: usize = 128;
 /// How many of `at_once`'s jobs run at a time, at most.
 const AT_ONCE: usize = 64;
 
+/// Something `at_once` runs, and what it gives.
+pub(crate) type Job<'a, T> = Box<dyn FnOnce() -> T + Send + 'a>;
+
 /// Runs `jobs` at once, each on a thread of its own but the first of
 /// every `AT_ONCE`, and returns what each gave, in their order. For what
 /// is read from an object store, where each is a request that waits on
 /// the network.
-pub(crate) fn at_once<'a, T: Send + 'a>(jobs: Vec<Box<dyn FnOnce() -> T + Send + 'a>>) -> Vec<T> {
+pub(crate) fn at_once<'a, T: Send + 'a>(jobs: Vec<Job<'a, T>>) -> Vec<T> {
     let mut gave: Vec<Option<T>> = (0..jobs.len()).map(|_| None).collect();
     let runs: Vec<Box<dyn FnOnce() + Send + '_>> = jobs.into_iter().zip(gave.iter_mut()).map(|(job, slot)| -> Box<dyn FnOnce() + Send + '_> { Box::new(move || *slot = Some(job())) }).collect();
     run_at_once(runs);
@@ -445,11 +448,11 @@ impl Archive {
     /// histories under it, each with the log file it is read as of, one
     /// to a line, so that whoever opens the new history lists them all
     /// at once (`Pages::open_listed`).
-    pub fn put_from_with<T: Send>(&self, history: &str, generation: u64, parent: &str, through: &[(u64, String)], layer: Box<dyn FnOnce() -> Result<T> + Send + '_>) -> Result<Result<T>> {
+    pub fn put_from_with<T: Send>(&self, history: &str, generation: u64, parent: &str, through: &[(u64, String)], layer: Job<'_, Result<T>>) -> Result<Result<T>> {
         let carried = format!("{CARRIED}{history}");
         let from = from_file(generation, parent);
         let said: String = through.iter().map(|(generation, history)| format!("{generation} {history}\n")).collect();
-        let jobs: Vec<Box<dyn FnOnce() -> Result<Option<Result<T>>> + Send + '_>> = vec![
+        let jobs: Vec<Job<Result<Option<Result<T>>>>> = vec![
             Box::new(|| Ok(Some(layer()))),
             Box::new(|| self.put(parent, &carried, &mut |_| Ok(())).map(|()| None)),
             Box::new(|| self.put(history, &from, &mut |file| Ok(file.write_at(said.as_bytes(), 0)?)).map(|()| None)),
@@ -656,7 +659,8 @@ impl Pages {
                 None => {
                     // The next history listed, and at the same time what
                     // this one says lies beyond it.
-                    let jobs: Vec<Box<dyn FnOnce() -> Result<(Option<Listing>, Vec<(u64, String)>)> + Send + '_>> = vec![
+                    type Found = (Option<Listing>, Vec<(u64, String)>);
+                    let jobs: Vec<Job<Result<Found>>> = vec![
                         Box::new(|| Ok((Some(archive.list_pages(&parent)?), Vec::new()))),
                         Box::new(|| Ok((None, from.map(|from| archive.carried_through(&history, from)).unwrap_or_default()))),
                     ];
@@ -664,7 +668,15 @@ impl Pages {
                     let next = done.next().expect("two")?.0.expect("a listing");
                     let beyond = done.next().expect("two")?.1;
                     let beyond: Vec<String> = beyond.into_iter().map(|(_, history)| history).filter(|beyond| *beyond != parent && !chain.iter().any(|(listed, ..)| listed == beyond)).collect();
-                    let jobs: Vec<Box<dyn FnOnce() -> (String, Result<Listing>) + Send + '_>> = beyond.into_iter().map(|beyond| -> Box<dyn FnOnce() -> (String, Result<Listing>) + Send + '_> { Box::new(move || { let listed = archive.list_pages(&beyond); (beyond, listed) }) }).collect();
+                    let jobs: Vec<Job<(String, Result<Listing>)>> = beyond
+                        .into_iter()
+                        .map(|beyond| -> Job<(String, Result<Listing>)> {
+                            Box::new(move || {
+                                let listed = archive.list_pages(&beyond);
+                                (beyond, listed)
+                            })
+                        })
+                        .collect();
                     // One that cannot be listed now is listed again when
                     // it is come to, and fails there if it still cannot.
                     ahead.extend(at_once(jobs).into_iter().filter_map(|(beyond, listed)| Some((beyond, listed.ok()?))));
@@ -678,7 +690,7 @@ impl Pages {
             Layer(Result<Layer>),
             Base(Result<(crate::archive::Base, Arc<dyn File>)>),
         }
-        let mut jobs: Vec<Box<dyn FnOnce() -> Opened + Send + '_>> = Vec::new();
+        let mut jobs: Vec<Job<Opened>> = Vec::new();
         for (history, upto, listing, base) in &chain {
             let after = base.unwrap_or(0);
             for named in widest(listing.layers.iter().copied().filter(|(_, to, _)| to <= upto && *to > after).collect()).into_iter().rev() {

@@ -112,7 +112,7 @@ pub async fn big() {
                     for id in first..(first + PER_INSERT).min(rows) {
                         // Rows that differ, as rows do: a page of them packs
                         // to what such a page packs to, not to nothing.
-                        insert = insert.values([Value::Int(id + 1), Value::Text(format!("{:08x}{}", mix(id as u64) as u32, &body))]);
+                        insert = insert.values([Value::Int(id + 1), Value::Text(format!("{:08x}{}", mix(id as u64) as u32, body))]);
                     }
                     db.insert(insert).await.expect("a part of the load");
                 }
