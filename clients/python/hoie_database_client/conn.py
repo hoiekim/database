@@ -1125,6 +1125,10 @@ class Conn:
         #: by number: those sent before with a request it took in.
         self.kept: Set[int] = set()
         self.last_used = time.monotonic()
+        #: What has been read from the socket and not yet taken: a read
+        #: takes all the socket holds, which is often a whole answer, or
+        #: several frames of one, in one call.
+        self._received = bytearray()
         self.sock: Union[socket.socket, _Answered]
         self.sock = _Answered(connector()) if connector is not None else _open(config, context)
         #: The database in this process keeps no prepared statement: each
@@ -1151,14 +1155,14 @@ class Conn:
             pass
 
     def _read(self, n: int, deadline: float) -> bytes:
-        chunks: List[bytes] = []
-        while n:
+        received = self._received
+        while len(received) < n:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise _lost("no answer in time")
             self.sock.settimeout(min(left, _LONGEST_WAIT))
             try:
-                chunk = self.sock.recv(min(n, 1 << 20))
+                chunk = self.sock.recv(max(n - len(received), 1 << 16))
             except socket.timeout:
                 if left > _LONGEST_WAIT:
                     continue
@@ -1167,9 +1171,14 @@ class Conn:
                 raise _lost(e) from None
             if not chunk:
                 raise _lost("the server closed the connection")
-            chunks.append(chunk)
-            n -= len(chunk)
-        return b"".join(chunks)
+            received += chunk
+        if len(received) == n:
+            out = bytes(received)
+            received.clear()
+            return out
+        out = bytes(received[:n])
+        del received[:n]
+        return out
 
     def send(self, request: ast.Request, deadline: Optional[float] = None) -> None:
         self.unsent = True

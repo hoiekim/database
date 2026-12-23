@@ -385,6 +385,9 @@ class ShardMap:
         key = self._given(split, range_.lower.values, params)
         if key is None:
             return None
+        # A run of one key, as a lookup by it is, has the same bounds.
+        if range_.upper.values is range_.lower.values:
+            return self.shard_of(key)
         upper = self._given(split, range_.upper.values, params)
         return self.shard_of(key) if upper is not None and _written(upper) == _written(key) else None
 
@@ -470,20 +473,19 @@ class ShardMap:
             own = statement.args[0]
         elif statement.kind in (codec.UPDATE, codec.DELETE):
             own = statement.args[0].rows
+        queries: List[ast.QuerySpec] = []
+        inner_queries(statement, queries.append)
+        if not queries:
+            return route
         # Every other table the statement reads: a column of the
         # statement's own table is known for one only if none of these
         # has a column of its name.
-        others: List[str] = []
-        inner_queries(statement, lambda q: others.append(q.table))
-
-        def held(q: ast.QuerySpec) -> None:
-            nonlocal route
+        others = [q.table for q in queries]
+        for q in queries:
             inner = self._of_query(q, params)
             if inner == EVERY and own is not None and self._follows(q, own, others):
                 inner = ANY
             route = together(route, inner)
-
-        inner_queries(statement, held)
         return route
 
     def _follows(self, inner: ast.QuerySpec, own: ast.QuerySpec, others: Sequence[str]) -> bool:
