@@ -1,0 +1,558 @@
+//! A shard's part in the entries of its database's order (`order.rs`):
+//! running the part of an entry it is sent, voting, and recording the
+//! outcome. And, for any connection of a shard, waiting for an entry
+//! that holds a row the connection would write.
+
+use database_engine::aside::Vote;
+
+use super::*;
+use crate::order::{Part, RoleChange, Word};
+
+/// How long a shard that is brought an entry waits for the one before
+/// it, which another server is on its way with, before it says that it
+/// is behind.
+const BEHIND: Duration = Duration::from_millis(200);
+
+/// The requests of an optimistic transaction on one shard, kept from
+/// when the transaction was sealed there until its entry of the order
+/// comes to the shard, to be run again as the shard's part of it.
+pub(crate) struct Sealed {
+    /// The shard it ran on, and as whom: it is run again there, as
+    /// that role, and for nobody else. A ticket names it to whoever
+    /// holds the ticket, which is no proof of either.
+    shard: String,
+    role: Option<Arc<str>>,
+    /// What `now()` read in the transaction.
+    time: i64,
+    steps: Vec<Step>,
+    bytes: usize,
+}
+
+/// What a server keeps of the transactions sealed on its shards. A
+/// transaction whose client went away after sealing it is forgotten
+/// after a while; a shard brought the entry of one it has forgotten
+/// votes no, and the transaction is run again by its client.
+#[derive(Default)]
+pub(crate) struct KeptSealed {
+    sealed: HashMap<[u8; 16], Arc<std::sync::Mutex<Sealed>>>,
+    /// The tickets in the order they were given, with when.
+    given: std::collections::VecDeque<(Instant, [u8; 16], usize)>,
+    bytes: usize,
+}
+
+/// How long a sealed transaction is kept for its entry.
+const KEPT_FOR: Duration = Duration::from_secs(60);
+/// The most the requests of sealed transactions may take in memory.
+const KEPT_BYTES: usize = 64 * 1024 * 1024;
+
+impl KeptSealed {
+    fn keep(&mut self, sealed: Sealed) -> DbResult<[u8; 16]> {
+        while self.given.front().is_some_and(|(at, _, _)| at.elapsed() > KEPT_FOR) {
+            let (_, ticket, _) = self.given.pop_front().expect("there is one");
+            self.forget(&ticket);
+        }
+        if self.bytes + sealed.bytes > KEPT_BYTES {
+            return Err(DbError::new(ErrorCode::Unavailable, "this server keeps as many transactions across shards waiting for their commit as it has room for: try again"));
+        }
+        let ticket = database_engine::db::random_uuid();
+        self.bytes += sealed.bytes;
+        self.given.push_back((Instant::now(), ticket, sealed.bytes));
+        self.sealed.insert(ticket, Arc::new(std::sync::Mutex::new(sealed)));
+        Ok(ticket)
+    }
+
+    fn forget(&mut self, ticket: &[u8; 16]) {
+        if let Some(sealed) = self.sealed.remove(ticket) {
+            self.bytes -= sealed.lock().unwrap().bytes;
+        }
+    }
+}
+
+/// What came of a try at running an entry's part, with the turn held.
+enum Tried {
+    /// The shard has voted, now or before: what it answers, and the
+    /// version that must be on disk before it does.
+    Voted(Vec<u8>, u64),
+    /// The entry has its outcome here, or the shard is behind.
+    Said(Word),
+    /// The part waits for an earlier entry to have its outcome: that
+    /// one set aside what this one touches.
+    Aside,
+}
+
+fn into_db(e: database_engine::error::Error) -> DbError {
+    e.into_db()
+}
+
+/// A statement as an entry's part or another server sends it: with the
+/// values for its parameters, if it has any, and never by a number
+/// alone.
+fn sent(statement: &Request, bytes: usize) -> DbResult<Stmt> {
+    match statement {
+        Request::Prepared { statement: Some(statement), params, .. } => Ok(Stmt { request: Held::Kept(statement.clone()), params: params.clone(), bytes }),
+        Request::Prepared { statement: None, .. } => Err(DbError::invalid("a statement between servers is sent whole")),
+        other => Ok(Stmt { request: Held::Own(Box::new(other.clone())), params: Vec::new(), bytes }),
+    }
+}
+
+/// Runs a part's statements in `txn`. Fails with the number of the
+/// statement that failed.
+fn run_part(txn: &mut WriteTxn, part: &Part, sealed: Option<&std::sync::Mutex<Sealed>>, position: u64, time: i64, deadline: Option<Instant>) -> Result<Vec<Vec<Response>>, (u32, DbError)> {
+    match part {
+        // The requests of a transaction that ran here, each to answer
+        // as it did: its client has the answers already.
+        Part::Sealed(_) => match sealed {
+            Some(sealed) => replay(txn, &mut sealed.lock().unwrap().steps, deadline).map(|()| Vec::new()).map_err(|e| (0, e)),
+            None => Err((0, DbError::new(ErrorCode::Conflict, "the transaction's requests are no longer kept by one of its shards: nothing of it took effect, and it can be run again"))),
+        },
+        Part::Statements(steps) => {
+            let mut answers = Vec::with_capacity(steps.len());
+            for step in steps {
+                let mut statement = sent(&step.statement, 0).map_err(|e| (step.n, e))?;
+                if !matches!(*statement.request, Request::Query(_) | Request::Insert(_) | Request::Update(_) | Request::Delete(_)) {
+                    return Err((step.n, DbError::invalid("a transaction across shards holds queries, inserts, updates and deletes")));
+                }
+                // What must be the same on every shard is drawn from
+                // what every shard has of the entry: its place, its
+                // time and the statement's number.
+                let seed = step.seeded.then(|| position.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (time as u64).rotate_left(32) ^ u64::from(step.n));
+                txn.seed(seed).map_err(|e| (step.n, into_db(e)))?;
+                let answer = run_write(txn, &mut statement, deadline).map_err(|e| (step.n, e))?;
+                let affected = match answer.first() {
+                    Some(Response::Rows { set, .. }) => set.affected,
+                    _ => 0,
+                };
+                // What it had to affect over every shard is checked by
+                // whoever has every shard's count.
+                if let (false, Some(expected)) = (step.summed, step.expect) {
+                    if expected != affected {
+                        return Err((step.n, DbError::new(ErrorCode::Unmet, format!("it affected {affected} rows where it had to affect {expected}: nothing of the transaction took effect"))));
+                    }
+                }
+                answers.push(answer);
+            }
+            Ok(answers)
+        }
+        Part::Tables { ddl, key, map } => {
+            let changed = (|| {
+                txn.ddl(ddl, deadline)?;
+                let tx = txn.raw()?;
+                if let (Some(key), Ddl::CreateTable { def, .. }) = (key, ddl) {
+                    tx.set_shard_key(&def.name, *key)?;
+                }
+                tx.check_shard_tables()?;
+                // A change that names no version is at the one its
+                // place in the order gives it.
+                tx.set_map(if *map == 0 { position } else { *map });
+                Ok(())
+            })();
+            changed.map_err(|e| (0, into_db(e)))?;
+            Ok(vec![vec![Response::Ok]])
+        }
+        Part::Roles(change) => {
+            let changed = txn.change_roles(|tx| match change {
+                RoleChange::Create { name, secret, if_not_exists } => tx.create_role(name, secret, *if_not_exists),
+                RoleChange::Drop { name, if_exists } => tx.drop_role(name, *if_exists),
+                RoleChange::Secret { name, secret } => tx.set_role_secret(name, secret),
+                RoleChange::Grant { role, table, rights } => tx.grant(role, table.as_deref(), *rights),
+                RoleChange::Revoke { role, table, rights } => tx.revoke(role, table.as_deref(), *rights),
+            });
+            changed.map_err(|e| (0, into_db(e)))?;
+            Ok(vec![vec![Response::Ok]])
+        }
+    }
+}
+
+/// Runs the part of the entry at `position` if it is the shard's next,
+/// and casts the shard's vote on it. The caller has the turn.
+#[allow(clippy::too_many_arguments)]
+fn vote_on(db: &Arc<Database>, role: Option<Arc<str>>, position: u64, prev: u64, settled: u64, time: i64, part: &Part, sealed: Option<&std::sync::Mutex<Sealed>>, turns: &crate::cluster::Turns, deadline: Option<Instant>, wait: Duration) -> DbResult<Tried> {
+    let shard = db.shard();
+    if position <= shard.ran {
+        return Ok(match (shard.votes.get(&position), shard.decided.get(&position)) {
+            (Some(vote), _) => Tried::Voted(vote.word.clone(), db.latest_version()),
+            (None, Some(true)) => Tried::Said(Word::Committed),
+            (None, Some(false)) => Tried::Said(Word::Aborted),
+            (None, None) => Tried::Said(Word::Settled),
+        });
+    }
+    if prev > shard.ran {
+        return Ok(Tried::Said(Word::Behind(shard.ran)));
+    }
+    // A change to the tables or the roles waits for every entry in
+    // flight: what those voted on rests on the tables as they are. And
+    // every entry waits for a writer that waits to have the shard with
+    // none in flight.
+    if (part.changes_all() && !shard.votes.is_empty()) || turns.alone.load(Ordering::Relaxed) > 0 {
+        return Ok(Tried::Aside);
+    }
+    // A sealed transaction runs as whoever ran it, at its own time.
+    let (role, time) = match sealed {
+        Some(sealed) => {
+            let sealed = sealed.lock().unwrap();
+            (sealed.role.clone(), sealed.time)
+        }
+        None => (role, time),
+    };
+    let mut txn = begin_write(&As::new(db.clone(), role), wait, false)?;
+    txn.set_now(time);
+    txn.watch().map_err(into_db)?;
+    let (word, mut vote) = match run_part(&mut txn, part, sealed, position, time, deadline) {
+        Ok(answers) => match txn.watched() {
+            Ok(mut vote) => {
+                vote.all = part.changes_all();
+                (Word::Yes(answers), vote)
+            }
+            // Its statements ran as they did for its client, and one of
+            // them failed there too: nothing of it is to take effect.
+            // A shard that only failed here would leave its entry in
+            // the order with no vote, for ever.
+            Err(e) => (Word::No { step: 0, error: into_db(e) }, Vote::default()),
+        },
+        Err((step, error)) => match txn.aside() {
+            Some(_) => return Ok(Tried::Aside),
+            None => (Word::No { step, error }, Vote::default()),
+        },
+    };
+    // The part's writes are not made: they are in the vote.
+    drop(txn);
+    vote.word = word.encode();
+    let word = vote.word.clone();
+    let mut txn = begin_write(&As::new(db.clone(), None), wait, false)?;
+    txn.vote(position, settled, vote).map_err(into_db)?;
+    let version = txn.commit_start().map_err(into_db)?.map_or(db.latest_version(), |committed| committed.version());
+    Ok(Tried::Voted(word, version))
+}
+
+impl Session {
+    /// Fails if the connection is to a shard: `what` is the same on
+    /// every shard of a database, and is changed on all of them at one
+    /// place in the database's order, by a connection to the database.
+    pub(super) fn not_on_a_shard(&self, what: &str) -> DbResult<()> {
+        use database_engine::engine::{order_name, sharded_of};
+        match sharded_of(&self.name) {
+            Some(database) if self.name != order_name(database) => Err(DbError::invalid(format!("{:?} is a shard of the database {database:?}: {what} are changed through the database, on every shard at once", self.name))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fails unless the request is from a server of the cluster, to a
+    /// shard this connection is on.
+    fn among_servers(&self) -> DbResult<Arc<Database>> {
+        if !self.admin {
+            return Err(admin_only());
+        }
+        Ok(self.database()?.database().clone())
+    }
+
+    /// Answers a request of a sharded database that came to one of its
+    /// shards.
+    pub(super) async fn shard(&mut self, request: Shard, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        match request {
+            Shard::Run { position, prev, settled, time, role, part } => {
+                let db = self.among_servers()?;
+                self.run_entry(db, position, prev, settled, time, role, &part, deadline).await
+            }
+            Shard::Decide { position, commit } => {
+                let db = self.among_servers()?;
+                self.decide_entry(db, position, commit).await
+            }
+            Shard::As { role, request } => {
+                self.among_servers()?;
+                // A statement or a batch, alone or in a transaction that
+                // the other server holds this connection for.
+                let within = matches!(*request, Request::Begin { .. } | Request::Commit | Request::Rollback | Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) | Request::Now | Request::Shard(Shard::Begin { .. } | Shard::Seal | Shard::Map));
+                if !(within || is_statement(&request) || matches!(*request, Request::Batch(_) | Request::Explain(_) | Request::Prepared { .. } | Request::Admin(Admin::ListRoles))) {
+                    return Err(DbError::invalid("a server answers another, for one of its connections, a statement, a batch or a transaction of them"));
+                }
+                // As the role would be answered on a connection of its
+                // own: with its rights and no other.
+                let owner = (std::mem::replace(&mut self.role, (!role.is_empty()).then(|| Arc::from(role.as_str()))), std::mem::replace(&mut self.admin, false));
+                let answer = Box::pin(self.answer(request, deadline)).await;
+                (self.role, self.admin) = owner;
+                answer
+            }
+            Shard::Map => {
+                let db = self.database()?.database().clone();
+                let (shard, tables) = (db.shard(), db.begin_read().catalog().clone());
+                // To a role, of the tables it holds a right on, as
+                // `Describe` is: a name is not told to it otherwise.
+                let role = self.role.as_deref().map(|role| tables.roles.get(role));
+                let told = |table: &str| match role {
+                    None => true,
+                    Some(role) => role.is_some_and(|role| !role.rights_on(table).is_empty()),
+                };
+                let keys: Vec<(String, u32)> = tables.tables.values().filter(|table| told(&table.name)).filter_map(|table| Some((table.name.clone(), *shard.keys.get(&table.id)?))).collect();
+                Ok(vec![Response::Text(database_protocol::shard::Map::text(shard.map, &[shard.bits], &keys))])
+            }
+            Shard::Follow { .. } => unreachable!("answered before a database is asked for"),
+            Shard::Make { tables } => {
+                self.among_servers()?;
+                let name = { self.database()?; self.name.clone() };
+                crate::split::make(&self.state, &name, tables).await?;
+                Ok(vec![Response::Ok])
+            }
+            Shard::Split { number, bits } => {
+                self.among_servers()?;
+                let name = { self.database()?; self.name.clone() };
+                let Some(database) = database_engine::engine::sharded_of(&name).filter(|database| name == database_engine::engine::shard_name(database, number)) else {
+                    return Err(DbError::invalid(format!("{name:?} is not shard {number} of a sharded database")));
+                };
+                crate::split::split(&self.state, &database.to_string(), number, bits).await?;
+                Ok(vec![Response::Ok])
+            }
+            Shard::CreateTable { .. } => Err(DbError::invalid("a table that is split is made in a sharded database: connect to the database, not to its shard")),
+            Shard::Commit { .. } => Err(DbError::invalid("a transaction across shards is committed by its sharded database: connect to the database, not to its shard")),
+            Shard::Begin { at } => {
+                if self.txn.is_some() {
+                    return Err(already_open());
+                }
+                self.read = Read::default();
+                self.begin(TxnKind::Optimistic, self.state.config.lock_wait).await?;
+                let Some(Txn::Fork(fork)) = &mut self.txn else { unreachable!("it has just begun") };
+                if let Some(at) = at {
+                    fork.txn.set_now(at);
+                }
+                Ok(vec![Response::Time(fork.txn.now())])
+            }
+            Shard::Seal => {
+                let fork = match self.txn.take() {
+                    Some(Txn::Fork(fork)) => fork,
+                    other => {
+                        self.txn = other;
+                        return Err(DbError::invalid("only an optimistic transaction that still runs beside the shard's writers is sealed: this connection has none, or one that has become the shard's writer for what it holds, and so cannot span shards"));
+                    }
+                };
+                // As its commit on one database would be refused.
+                if fork.txn.has_failed() {
+                    in_place(move || drop(fork));
+                    return Err(DbError::new(ErrorCode::TransactionAborted, "an earlier statement failed: the transaction can only be rolled back"));
+                }
+                let Fork { txn, steps, bytes, .. } = *fork;
+                let sealed = Sealed { shard: self.name.clone(), role: self.role.clone(), time: txn.now(), steps, bytes };
+                // Its pages go back: what it did is in its requests.
+                in_place(move || drop(txn));
+                let not_a_shard = || DbError::invalid("only a shard of a sharded database seals a transaction");
+                let cluster = self.state.cluster.as_ref().ok_or_else(not_a_shard)?;
+                if !database_engine::engine::sharded_of(&self.name).is_some_and(|database| self.name != database_engine::engine::order_name(database)) {
+                    return Err(not_a_shard());
+                }
+                let ticket = cluster.sealed.lock().unwrap().keep(sealed)?;
+                Ok(vec![Response::Chunk(ticket.to_vec())])
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_entry(&mut self, db: Arc<Database>, position: u64, prev: u64, settled: u64, time: i64, role: String, part: &[u8], deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        let part = Arc::new(Part::decode(part)?);
+        let role: Option<Arc<str>> = (!role.is_empty()).then(|| Arc::from(role.as_str()));
+        let wait = self.state.config.lock_wait;
+        let state = self.state.clone();
+        let cluster = state.cluster.as_ref().expect("a shard is in a cluster");
+        // The requests a sealed transaction left here, if they are
+        // still kept: they stay kept until the shard has voted.
+        let ticket = match &*part {
+            Part::Sealed(ticket) => <[u8; 16]>::try_from(ticket.as_slice()).ok(),
+            _ => None,
+        };
+        // A ticket of another shard's transaction, or of another
+        // role's, is a ticket of nothing here: whoever commits names
+        // tickets, and may name any.
+        let sealed = ticket.and_then(|ticket| cluster.sealed.lock().unwrap().sealed.get(&ticket).cloned()).filter(|sealed| {
+            let sealed = sealed.lock().unwrap();
+            sealed.shard == self.name && sealed.role == role
+        });
+        let turned = cluster.turns_of(&self.name);
+        let mut seen = turned.told.subscribe();
+        let (started, mut behind) = (Instant::now(), None);
+        loop {
+            // What is told from here on is news to this try.
+            seen.borrow_and_update();
+            let turn = self.turn(wait).await?;
+            let (trying, part, role, kept, turns) = (db.clone(), part.clone(), role.clone(), sealed.clone(), turned.clone());
+            let tried = in_place(move || vote_on(&trying, role, position, prev, settled, time, &part, kept.as_deref(), &turns, deadline, wait));
+            drop(turn);
+            let left = match tried? {
+                Tried::Voted(word, version) => {
+                    if let (Some(ticket), true) = (ticket, sealed.is_some()) {
+                        cluster.sealed.lock().unwrap().forget(&ticket);
+                    }
+                    // The vote is on disk before any server hears it.
+                    durable_commit(&As::new(db, None), version).await?;
+                    turned.tell();
+                    return Ok(vec![Response::Chunk(word)]);
+                }
+                Tried::Said(Word::Behind(ran)) => {
+                    let left = BEHIND.saturating_sub(behind.get_or_insert_with(Instant::now).elapsed());
+                    if left.is_zero() {
+                        return Ok(vec![Response::Chunk(Word::Behind(ran).encode())]);
+                    }
+                    left
+                }
+                Tried::Said(word) => {
+                    // What it says of an outcome rests on the record of
+                    // it, which is on disk before any server hears it.
+                    durable(&As::new(db.clone(), None), db.latest_version()).await?;
+                    return Ok(vec![Response::Chunk(word.encode())]);
+                }
+                Tried::Aside => {
+                    let left = wait.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Err(lock_timeout(wait));
+                    }
+                    left
+                }
+            };
+            // Until the shard votes or records an outcome, or the wait
+            // is over: then it is looked at again.
+            let _ = tokio::time::timeout(left, seen.changed()).await;
+        }
+    }
+
+    async fn decide_entry(&mut self, db: Arc<Database>, position: u64, commit: bool) -> DbResult<Vec<Response>> {
+        let wait = self.state.config.lock_wait;
+        let turn = self.turn(wait).await?;
+        let writing = db.clone();
+        let recorded = in_place(move || {
+            let shard = writing.shard();
+            if !shard.votes.contains_key(&position) {
+                return match shard.decided.get(&position) {
+                    Some(recorded) if *recorded != commit => Err(DbError::new(ErrorCode::Internal, format!("the entry at {position} of the order has another outcome on this shard than the one it is now told"))),
+                    None if position > shard.ran => Err(DbError::invalid(format!("this shard has not run the entry at {position} of the order"))),
+                    _ => Ok((writing.latest_version(), false)),
+                };
+            }
+            let mut txn = begin_write(&As::new(writing.clone(), None), wait, false)?;
+            let vote = txn.outcome(position, commit).map_err(into_db)?;
+            let version = txn.commit_start().map_err(into_db)?.map_or(writing.latest_version(), |committed| committed.version());
+            Ok((version, commit && vote.all))
+        });
+        drop(turn);
+        let (version, changed_all) = recorded?;
+        durable_commit(&As::new(db.clone(), None), version).await?;
+        let cluster = self.state.cluster.as_ref().expect("a shard is in a cluster");
+        cluster.turns_of(&self.name).tell();
+        // The cluster's record of the shard holds its roles too.
+        if changed_all {
+            let (state, name) = (self.state.clone(), self.name.clone());
+            in_place(move || crate::cluster::note(&state, &name))?;
+        }
+        Ok(vec![Response::Ok])
+    }
+
+    /// The connection's turn to write, taken when no transaction across
+    /// shards holds rows of its shard, and with none let to take any
+    /// until the turn is given up. For a writer that keeps the turn
+    /// across its client's requests: it could not wait for a row such a
+    /// transaction holds, since that one needs the turn for its
+    /// outcome.
+    pub(super) async fn turn_alone(&mut self, db: &As, wait: Duration) -> DbResult<Turn> {
+        let turn = self.turn(wait).await?;
+        let Some(cluster) = self.state.cluster.as_ref().filter(|_| !db.shard().votes.is_empty()) else { return Ok(turn) };
+        drop(turn);
+        /// One who waits to have the shard alone, until dropped.
+        struct Waiting(Arc<crate::cluster::Turns>);
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                self.0.alone.fetch_sub(1, Ordering::Relaxed);
+                self.0.tell();
+            }
+        }
+        let turns = cluster.turns_of(&self.name);
+        turns.alone.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting(turns.clone());
+        let mut seen = turns.told.subscribe();
+        let started = Instant::now();
+        loop {
+            seen.borrow_and_update();
+            let turn = self.turn(wait).await?;
+            if db.shard().votes.is_empty() {
+                return Ok(turn);
+            }
+            drop(turn);
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(lock_timeout(wait));
+            }
+            let _ = tokio::time::timeout(left, seen.changed()).await;
+        }
+    }
+
+    /// Commits a fork of a shard that transactions across shards hold
+    /// rows of: its requests are run again in the turn, and where one
+    /// would write a row such a transaction holds, all of it is undone
+    /// and run again once that one has its outcome.
+    pub(super) async fn commit_fork_beside(&mut self, fork: Fork, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        let db = self.database()?;
+        let Fork { txn, mut steps, wait, .. } = fork;
+        let now = txn.now();
+        in_place(move || drop(txn));
+        let started = Instant::now();
+        loop {
+            let turn = self.turn(wait).await?;
+            let writing = db.clone();
+            let ((result, version, read, aside), back) = in_place(move || {
+                let mut again = match begin_write(&writing, wait, false) {
+                    Ok(again) => again,
+                    Err(e) => return ((Err(e), 0, Read::default(), None), steps),
+                };
+                again.set_now(now);
+                let base = again.base();
+                let replayed = replay(&mut again, &mut steps, deadline);
+                let read = again.take_read();
+                let outcome = match replayed {
+                    Ok(()) => match again.commit_start() {
+                        Ok(committed) => (Ok(()), committed.map_or(base, |c| c.version()), read, None),
+                        Err(e) => (Err(e.into_db()), base, read, None),
+                    },
+                    Err(e) => {
+                        let aside = again.aside();
+                        drop(again);
+                        (Err(e), base, read, aside)
+                    }
+                };
+                (outcome, steps)
+            });
+            drop(turn);
+            if let Some(position) = aside {
+                Box::pin(self.outcome_of(&db, position, started)).await?;
+                steps = back;
+                continue;
+            }
+            let how = match &result {
+                Ok(()) => Some(RUN_AGAIN),
+                Err(e) if e.code == ErrorCode::Conflict => Some(IN_CONFLICT),
+                _ => None,
+            };
+            if let Some(how) = how {
+                self.state.forks[how].fetch_add(1, Ordering::Relaxed);
+            }
+            self.read = read;
+            durable_commit(&db, version).await?;
+            return result.map(|()| vec![Response::Ok]);
+        }
+    }
+
+    /// Waits until the entry at `position` of the order has its outcome
+    /// on this connection's shard: the entry set aside a row that a
+    /// statement of the connection would write, and the statement is
+    /// run again then. Fails if that takes longer than a writer waits
+    /// for its turn.
+    pub(super) async fn outcome_of(&self, db: &As, position: u64, started: Instant) -> DbResult<()> {
+        let wait = self.state.config.lock_wait;
+        let Some(cluster) = &self.state.cluster else { return Ok(()) };
+        let mut seen = cluster.turns_of(&self.name).told.subscribe();
+        loop {
+            seen.borrow_and_update();
+            if !db.shard().votes.contains_key(&position) {
+                return Ok(());
+            }
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(DbError::new(ErrorCode::LockTimeout, format!("a transaction across shards has held a row this statement would write for {wait:?}: try again")));
+            }
+            let _ = tokio::time::timeout(left, seen.changed()).await;
+        }
+    }
+}

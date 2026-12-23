@@ -455,7 +455,7 @@ def run_pair(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if suite == "sqlite":
         # Run embedded and SQLite in separate processes so VmHWM and own_cpu
-        # reflect each target alone (see INSIDE in bench/src/main.rs).
+        # reflect each target alone (see INSIDE in bench/src/lib.rs).
         emb_json = runner("embedded", workloads, out_dir / f"{suite}-{tag}-embedded.json")
         sql_json = runner("sqlite", workloads, out_dir / f"{suite}-{tag}-sqlite.json")
         emb_reports = index_reports(emb_json)

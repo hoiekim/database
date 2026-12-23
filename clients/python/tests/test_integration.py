@@ -1667,6 +1667,179 @@ class Moving(unittest.TestCase):
 
 
 @unittest.skipIf(EMBEDDED, SERVER_ALONE)
+class Sharded(unittest.TestCase):
+    """A sharded database, on the one server of a cluster. It needs a
+    server built with clusters, as a hold does: with another, this is
+    skipped, unless ``DATABASE_TEST_CLUSTER`` is set."""
+
+    def code(self, expected: ErrorCode, call: Any, *args: Any) -> DbError:
+        with self.assertRaises(DbError) as caught:
+            call(*args)
+        self.assertEqual(caught.exception.code, expected, caught.exception)
+        return caught.exception
+
+    def test_a_sharded_database_is_one_database_to_whoever_connects_to_it(self) -> None:
+        assert isinstance(server, Server)
+        if not cluster_built(server):
+            self.skipTest("the server was built without `cluster`")
+        own = Server(cluster=True)
+        self.addCleanup(own.stop)
+        admin = own.admin()
+        self.addCleanup(admin.close)
+        admin.admin.create_sharded_database("shop", PASSWORD, 2)
+        admin.admin.create_sharded_database_if_not_exists("shop", PASSWORD, 2)
+        self.code(ErrorCode.ALREADY_EXISTS, admin.admin.create_sharded_database, "shop", PASSWORD, 2)
+        # The shards of a database are a power of two.
+        self.code(ErrorCode.INVALID_REQUEST, admin.admin.create_sharded_database, "other", PASSWORD, 3)
+        self.assertEqual(admin.admin.list_databases(), ["shop"])
+        shop = Client.connect(own.config("shop"))
+        self.addCleanup(shop.close)
+
+        # A table says how it is split, or it is not made.
+        split = TableDef("orders").column(ColumnDef("customer", Type.INT)).column(ColumnDef("n", Type.INT)).column(ColumnDef("item", Type.INT)).primary_key(["customer", "n"])
+        refused = self.code(ErrorCode.INVALID_REQUEST, shop.create_table, split)
+        self.assertIn("how it is split", refused.message)
+        shop.create_sharded_table(split, ["customer"])
+        shop.create_reference_table(TableDef("items").column(ColumnDef("id", Type.INT)).column(ColumnDef("price", Type.INT)).primary_key(["id"]))
+        self.code(ErrorCode.ALREADY_EXISTS, shop.create_sharded_table, split, ["customer"])
+        self.assertEqual(sorted(table.name for table in shop.describe()), ["items", "orders"])
+
+        shop.insert(Insert.into("items").columns(["id", "price"]).values([1, 5]).values([2, 7]))
+        for customer in range(1, 21):
+            self.assertEqual(shop.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", 1)).affected, 1)
+        # A query that names no shard key is answered by every shard, and
+        # is ordered and cut over the rows of all of them.
+        self.assertEqual(sorted(shop.query(Query.table("orders").planned()).column("customer")), list(range(1, 21)))
+        last = shop.query(Query.table("orders").planned().order_by(col("customer").desc()).limit(3).columns(["customer"]))
+        self.assertEqual(last.column("customer"), [20, 19, 18])
+        # Each shard is a database of its own name. It has the reference
+        # table whole, and the orders its hash gives it: customer 1's are
+        # in the first shard of two, customer 2's in the second.
+        held: List[List[int]] = []
+        for n in range(2):
+            shard = Client.connect(own.config(f"shop--{n}"))
+            self.addCleanup(shard.close)
+            self.assertEqual(shard.query(Query.table("items").planned()).column("price"), [5, 7])
+            held.append(shard.query(Query.table("orders").planned()).column("customer"))
+        self.assertIn(1, held[0])
+        self.assertIn(2, held[1])
+        self.assertEqual(sorted(held[0] + held[1]), list(range(1, 21)))
+
+        def ordered(customer: int) -> Any:
+            return shop.query_one(Query.table("orders").key([customer, 1]))["item"]
+
+        def order(tx: Transaction, item: int) -> None:
+            for customer in (1, 2):
+                self.assertEqual(tx.update(Update.table("orders").key([customer, 1]).set("item", item)).affected, 1)
+
+        # A transaction that writes in both shards commits in both.
+        shop.transaction(lambda tx: order(tx, 2))
+        self.assertEqual((ordered(1), ordered(2)), (2, 2))
+
+        # And one that is given up leaves both as they were.
+        def undone(tx: Transaction) -> None:
+            order(tx, 1)
+            self.assertEqual(tx.query_one(Query.table("orders").key([2, 1]))["item"], 1)
+            raise RuntimeError("changed my mind")
+
+        with self.assertRaises(RuntimeError):
+            shop.transaction(undone)
+        self.assertEqual((ordered(1), ordered(2)), (2, 2))
+
+        # A transaction is the only writer of one shard, never of two:
+        # ``exclusive`` and ``begin`` are refused the second, and what
+        # they did in the first is undone with them.
+        self.code(ErrorCode.SEVERAL_SHARDS, shop.exclusive, lambda tx: order(tx, 3))
+        tx = shop.begin()
+        tx.update(Update.table("orders").key([1, 1]).set("item", 3))
+        self.code(ErrorCode.SEVERAL_SHARDS, tx.update, Update.table("orders").key([2, 1]).set("item", 3))
+        tx.rollback()
+        self.assertEqual((ordered(1), ordered(2)), (2, 2))
+        # ``transaction`` that goes to be the only writer at once is
+        # refused the same, and then commits beside the other writers.
+        at_once = Client.connect(dataclasses.replace(own.config("shop"), optimistic_runs=0))
+        self.addCleanup(at_once.close)
+        runs: List[int] = []
+
+        def counted(tx: Transaction) -> None:
+            runs.append(len(runs))
+            order(tx, 3)
+
+        at_once.transaction(counted)
+        self.assertEqual(runs, [0, 1])
+        self.assertEqual((ordered(1), ordered(2)), (3, 3))
+
+        # Dropped, its shards go with it.
+        admin.admin.drop_database("shop")
+        self.assertEqual(admin.admin.list_databases(), [])
+        self.code(ErrorCode.ACCESS_DENIED, Client.connect, own.config("shop--0"))
+
+    def test_a_statement_for_one_shard_is_sent_straight_to_it(self) -> None:
+        assert isinstance(server, Server)
+        if not cluster_built(server):
+            self.skipTest("the server was built without `cluster`")
+        own = Server(cluster=True)
+        self.addCleanup(own.stop)
+        admin = own.admin()
+        self.addCleanup(admin.close)
+        admin.admin.create_sharded_database("market", PASSWORD, 4)
+        market = Client.connect(own.config("market"))
+        self.addCleanup(market.close)
+        market.create_sharded_table(TableDef("orders").column(ColumnDef("customer", Type.INT)).column(ColumnDef("n", Type.INT)).column(ColumnDef("item", Type.INT)).primary_key(["customer", "n"]), ["customer"])
+        market.create_reference_table(TableDef("items").column(ColumnDef("id", Type.INT)).column(ColumnDef("price", Type.INT)).primary_key(["id"]))
+        # The map and the tables are read with the first statement, this
+        # write to a reference table, which then goes to the database.
+        market.insert(Insert.into("items").set("id", 1).set("price", 10))
+
+        # The database each statement is sent to: that of the connection
+        # it is sent on.
+        asked: List[str] = []
+        acquire = connections.Pool.acquire
+
+        def noted(pool: connections.Pool) -> connections.Lease:
+            asked.append(pool.config.database)
+            return acquire(pool)
+
+        customers = range(1, 9)
+        with mock.patch.object(connections.Pool, "acquire", noted):
+            for customer in customers:
+                market.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", customer * 10))
+            for customer in customers:
+                self.assertEqual(market.query_one(Query.table("orders").key([customer, 1]))["item"], customer * 10)
+            _, again = market.batch(Batch().add(Update.table("orders").key([1, 1]).set("item", 11)).add(Query.table("orders").key([1, 1])))
+            self.assertEqual(again.one()["item"], 11)
+        # None went to the database itself: each went to the shard that
+        # holds its customer, customer 1's to shard 2 and customer 2's to
+        # shard 1, as their hashes say.
+        self.assertNotIn("market", asked)
+        held: List[List[int]] = []
+        for n in range(4):
+            shard = Client.connect(own.config(f"market--{n}"))
+            self.addCleanup(shard.close)
+            held.append(shard.query(Query.table("orders").planned()).column("customer"))
+            self.assertEqual(asked.count(f"market--{n}"), 2 * len(held[n]) + (1 in held[n]), held)
+        self.assertEqual(sorted(sum(held, [])), list(customers))
+        self.assertIn(1, held[2])
+        self.assertIn(2, held[1])
+
+        # A reference table is read on a shard, and so is a query whose
+        # filter gives the shard key one value, on that value's shard; a
+        # query that names no shard key, and a transaction, go to the
+        # database itself.
+        del asked[:]
+        with mock.patch.object(connections.Pool, "acquire", noted):
+            self.assertEqual(market.query_one(Query.table("items").key([1]))["price"], 10)
+            self.assertEqual(market.query(Query.table("orders").planned().filter(col("customer").eq(3))).column("item"), [30])
+            self.assertEqual(len(market.query(Query.table("orders").planned())), len(customers))
+            market.transaction(lambda tx: tx.update(Update.table("orders").key([2, 1]).set("item", 21)))
+        self.assertRegex(asked[0], r"^market--[0-3]$")
+        third = next(n for n, customers_held in enumerate(held) if 3 in customers_held)
+        self.assertEqual(asked[1:], [f"market--{third}", "market", "market"])
+        self.assertEqual(market.query_one(Query.table("orders").key([2, 1]))["item"], 21)
+        admin.admin.drop_database("market")
+
+
+@unittest.skipIf(EMBEDDED, SERVER_ALONE)
 class OverASocket(unittest.TestCase):
     def test_a_client_on_the_servers_host_connects_through_its_socket(self) -> None:
         own = Server(socket=True)

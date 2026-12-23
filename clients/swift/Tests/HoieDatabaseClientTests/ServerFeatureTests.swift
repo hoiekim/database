@@ -1,7 +1,8 @@
 // Prepared statements, transactions begun with their first statement,
 // batches, explain, roles, the archive, moving and holding a database, a
-// cluster's attach and detach, the Unix domain socket and TLS: against a
-// real server, or the directory held here where it has them too.
+// cluster's attach and detach, a sharded database, the Unix domain socket
+// and TLS: against a real server, or the directory held here where it has
+// them too.
 
 import Foundation
 import XCTest
@@ -716,6 +717,169 @@ final class ClusterTests: OwnServerCase {
             again.close()
         }
         XCTAssertEqual(try ids(again), [.int(1), .int(2), .int(3)])
+    }
+
+    // R-O21, R-O22: a sharded database through this client. Its tables
+    // say how they are split, a query that names no shard key is answered
+    // by every shard, and a transaction over two shards takes effect on
+    // both or on neither.
+    func testAShardedDatabaseIsOneDatabaseToItsClient() throws {
+        let server = try own(ServerOptions(cluster: true))
+        let admin = try self.admin(server)
+        try admin.admin.createShardedDatabase("shop", password: testPassword, shards: 2)
+        try admin.admin.createShardedDatabaseIfNotExists("shop", password: testPassword, shards: 2)
+        XCTAssertEqual(try admin.admin.listDatabases(), ["shop"])
+        let shop = try Client.connect(server.config("shop"))
+        defer {
+            shop.close()
+        }
+
+        // A table says how it is split, or it is not made.
+        let customerOrders = TableDef("orders")
+            .column(ColumnDef("customer", .int))
+            .column(ColumnDef("n", .int))
+            .column(ColumnDef("item", .int))
+            .primaryKey(["customer", "n"])
+        let items = TableDef("items").column(ColumnDef("id", .int)).column(ColumnDef("price", .int)).primaryKey(["id"])
+        failure(.invalidRequest) { try shop.createTable(customerOrders) }
+        try shop.createShardedTable(customerOrders, key: ["customer"])
+        try shop.createReferenceTable(items)
+
+        _ = try shop.insert(Insert.into("items").columns(["id", "price"]).values([1, 5]).values([2, 7]))
+        for customer in 1...20 {
+            XCTAssertEqual(try shop.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", 1)).affected, 1)
+        }
+        // A query that names no customer is answered by both shards, and
+        // its order and its limit hold over the rows of both.
+        let everyCustomer: [Int64] = Array(1...20)
+        XCTAssertEqual(try shop.query(Query.table("orders").planned()).column("customer").compactMap { $0.intValue }.sorted(), everyCustomer)
+        let last = try shop.query(Query.table("orders").planned().orderBy(col("customer").desc()).limit(3).columns(["customer"]))
+        XCTAssertEqual(last.column("customer"), [.int(20), .int(19), .int(18)])
+
+        func item(_ customer: Int) throws -> Value {
+            let row = try XCTUnwrap(try shop.get("orders", [customer, 1]))
+            return row["item"]
+        }
+        // Customer 1's order is in one shard and customer 2's in the
+        // other: a transaction that writes both commits on both.
+        try shop.transaction { tx -> Void in
+            _ = try tx.update(Update.table("orders").key([1, 1]).set("item", 2))
+            _ = try tx.update(Update.table("orders").key([2, 1]).set("item", 2))
+        }
+        XCTAssertEqual(try item(1), .int(2))
+        XCTAssertEqual(try item(2), .int(2))
+        // And one that does not end well leaves neither changed.
+        XCTAssertThrowsError(try shop.transaction { tx -> Void in
+            _ = try tx.update(Update.table("orders").key([1, 1]).set("item", 1))
+            _ = try tx.update(Update.table("orders").key([2, 1]).set("item", 1))
+            throw ChangedMyMind()
+        }) { error in
+            XCTAssertTrue(error is ChangedMyMind, "\(error)")
+        }
+        XCTAssertEqual(try item(1), .int(2))
+        XCTAssertEqual(try item(2), .int(2))
+
+        // The only writer of one shard is not the only writer of two: a
+        // transaction asked for as that is refused at the second shard,
+        // and nothing of it stays.
+        failure(.severalShards) {
+            try shop.exclusive { tx -> Void in
+                _ = try tx.update(Update.table("orders").key([1, 1]).set("item", 3))
+                _ = try tx.update(Update.table("orders").key([2, 1]).set("item", 3))
+            }
+        }
+        XCTAssertEqual(try item(1), .int(2))
+        XCTAssertEqual(try item(2), .int(2))
+        // `transaction` sent to the write lock at once is refused the
+        // same, and then runs beside the other writers, where it commits
+        // on both.
+        var atOnce = server.config("shop")
+        atOnce.optimisticRuns = 0
+        let alone = try Client.connect(atOnce)
+        defer {
+            alone.close()
+        }
+        try alone.transaction { tx -> Void in
+            _ = try tx.update(Update.table("orders").key([1, 1]).set("item", 3))
+            _ = try tx.update(Update.table("orders").key([2, 1]).set("item", 3))
+        }
+        XCTAssertEqual(try item(1), .int(3))
+        XCTAssertEqual(try item(2), .int(3))
+
+        alone.close()
+        shop.close()
+        try admin.admin.dropDatabase("shop")
+        XCTAssertEqual(try admin.admin.listDatabases(), [])
+    }
+
+    // A statement of a sharded database that names its shard key goes
+    // straight to its shard, on a connection to the shard's own database,
+    // and is answered there as the database itself would answer it.
+    func testAStatementForOneShardGoesStraightToIt() throws {
+        let server = try own(ServerOptions(cluster: true))
+        let admin = try self.admin(server)
+        try admin.admin.createShardedDatabase("shop", password: testPassword, shards: 4)
+        let shop = try Client.connect(server.config("shop"))
+        defer {
+            shop.close()
+        }
+        let customerOrders = TableDef("orders")
+            .column(ColumnDef("customer", .int))
+            .column(ColumnDef("n", .int))
+            .column(ColumnDef("item", .int))
+            .primaryKey(["customer", "n"])
+        try shop.createShardedTable(customerOrders, key: ["customer"])
+        try shop.createReferenceTable(TableDef("items").column(ColumnDef("id", .int)).column(ColumnDef("price", .int)).primaryKey(["id"]))
+        _ = try shop.insert(Insert.into("items").set("id", 1).set("price", 10))
+
+        // Customers 1 to 16 are in all four shards.
+        let customers = Array(1...16)
+        for customer in customers {
+            XCTAssertEqual(try shop.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", customer)).affected, 1)
+        }
+        let second = Prepared(Insert.into("orders").set("customer", param(0)).set("n", 2).set("item", param(1)))
+        for customer in customers {
+            let row = try XCTUnwrap(try shop.get("orders", [customer, 1]))
+            XCTAssertEqual(row["item"], .int(Int64(customer)))
+            XCTAssertEqual(try shop.update(Update.table("orders").key([customer, 1]).set("item", customer * 10)).affected, 1)
+            _ = try shop.execute(second, [customer, 1])
+        }
+        let both = try shop.batch(Batch().add(Update.table("orders").key([7, 1]).set("item", 70)).add(Query.table("orders").range(KeyRange.eq([7]))))
+        XCTAssertEqual(both[1].column("item"), [.int(70), .int(1)])
+        XCTAssertEqual(try shop.delete(Delete.from("orders").key([7, 2])).affected, 1)
+        XCTAssertEqual(try shop.queryOne(Query.table("items").key([1]))["price"], .int(10))
+
+        // Each shard was reached on a connection of its own, which waits in
+        // that shard's pool.
+        let shards = try XCTUnwrap(try shop.pool.shards())
+        XCTAssertEqual(shards.map.bits, [2, 2, 2, 2])
+        let reached = Set(customers.map { shards.map.shardOf([.int(Int64($0))])! })
+        XCTAssertEqual(reached.count, 4)
+        for shard in reached {
+            XCTAssertFalse(shards.pool(shop.pool, shard).idle.isEmpty, "shard \(shard)")
+        }
+
+        // A query that names no way in, whose filter gives the shard key
+        // one value, goes to that key's shard: a client that has asked
+        // nothing else has a connection to that shard alone.
+        let fresh = try Client.connect(server.config("shop"))
+        defer {
+            fresh.close()
+        }
+        let fives = try fresh.query(Query.table("orders").planned().filter(col("customer").eq(5)).orderBy(col("n").asc())).column("item")
+        XCTAssertEqual(fives, [.int(50), .int(1)])
+        let seen = try XCTUnwrap(try fresh.pool.shards())
+        let five = try XCTUnwrap(seen.map.shardOf([.int(5)]))
+        for shard in UInt32(0)..<4 {
+            XCTAssertEqual(!seen.pool(fresh.pool, shard).idle.isEmpty, shard == five, "shard \(shard)")
+        }
+
+        // The database itself answers for all of it.
+        let items = try shop.query(Query.table("orders").planned().filter(col("n").eq(1)).orderBy(col("customer").asc())).column("item")
+        XCTAssertEqual(items, customers.map { Value.int(Int64($0 * 10)) })
+        XCTAssertEqual(try shop.query(Query.table("orders").planned()).count, 31)
+        shop.close()
+        try admin.admin.dropDatabase("shop")
     }
 }
 

@@ -89,7 +89,7 @@ final class Codec {
     private Codec() {}
 
     /** The version of the protocol this client speaks. */
-    static final int PROTOCOL_VERSION = 10;
+    static final int PROTOCOL_VERSION = 11;
     /** The largest frame either side accepts. */
     static final int MAX_FRAME = 256 * 1024 * 1024;
     /**
@@ -107,7 +107,7 @@ final class Codec {
 
     static final int HELLO = 1, PING = 2, BEGIN = 3, COMMIT = 4, ROLLBACK = 5, SAVEPOINT = 6, ROLLBACK_TO = 7,
             RELEASE = 8, QUERY = 9, INSERT = 10, UPDATE = 11, DELETE = 12, DDL = 13, DESCRIBE = 14, LOCK = 15,
-            UNLOCK = 16, NOW = 17, ADMIN = 18, PREPARED = 19, BEGIN_WITH = 20, BATCH = 21, EXPLAIN = 22;
+            UNLOCK = 16, NOW = 17, ADMIN = 18, PREPARED = 19, BEGIN_WITH = 20, BATCH = 21, EXPLAIN = 22, SHARD = 23;
 
     static final int CREATE_TABLE = 1, DROP_TABLE = 2, ADD_COLUMN = 3, DROP_COLUMN = 4, CREATE_INDEX = 5,
             DROP_INDEX = 6;
@@ -115,7 +115,14 @@ final class Codec {
     static final int CREATE_DATABASE = 1, DROP_DATABASE = 2, SET_PASSWORD = 3, LIST_DATABASES = 4, CHECKPOINT = 5,
             CHECK = 6, STATS = 7, DUMP = 8, RESTORE_BEGIN = 9, RESTORE_CHUNK = 10, RESTORE_END = 11, CREATE_ROLE = 12,
             DROP_ROLE = 13, SET_ROLE_PASSWORD = 14, GRANT = 15, REVOKE = 16, LIST_ROLES = 17, BASE = 18, ARCHIVE = 19,
-            RECOVER = 20, HOLD = 21, ATTACH = 22, DETACH = 23;
+            RECOVER = 20, HOLD = 21, ATTACH = 22, DETACH = 23, CREATE_SHARDED = 24;
+    /** The admin request {@code Shard}, named apart from the request {@link #SHARD}. */
+    static final int SHARD_DATABASE = 25;
+
+    /** Under {@link #SHARD}: the shard map of a sharded database. */
+    static final int SHARD_MAP = 1;
+    /** Under {@link #SHARD}: a table of a sharded database, made with how it is split. */
+    static final int SHARD_CREATE_TABLE = 2;
 
     static final int R_OK = 1, R_HELLO = 2, R_ROWS = 3, R_TABLES = 4, R_FLAG = 5, R_TIME = 6, R_NAMES = 7,
             R_TEXT = 8, R_CHUNK = 9, R_ERROR = 10;
@@ -1391,7 +1398,43 @@ final class Codec {
                 w.text((String) args[1]);
                 w.flag((Boolean) args[2]);
             }
+            case CREATE_SHARDED -> {
+                w.text((String) args[1]);
+                w.text((String) args[2]);
+                w.varint((Long) args[3]);
+                w.flag((Boolean) args[4]);
+            }
+            case SHARD_DATABASE -> {
+                // The tables in the order the caller gave them.
+                w.text((String) args[1]);
+                w.varint((Long) args[2]);
+                List<ShardKey> tables = (List<ShardKey>) args[3];
+                w.varint(tables.size());
+                for (ShardKey t : tables) {
+                    w.text(t.table());
+                    w.texts(t.columns());
+                }
+            }
             default -> throw new IllegalArgumentException("no admin request has the tag " + sub);
+        }
+    }
+
+    /**
+     * What a sharded database is asked: its map, or a table, made with the
+     * number of leading columns of its primary key that are its shard key, 0
+     * for a reference table.
+     */
+    private static void putShard(Writer w, Object[] args) {
+        int sub = (Integer) args[0];
+        w.u8(sub);
+        switch (sub) {
+            case SHARD_MAP -> {}
+            case SHARD_CREATE_TABLE -> {
+                putTable(w, (TableSpec) args[1]);
+                w.varint((Long) args[2]);
+                w.flag((Boolean) args[3]);
+            }
+            default -> throw new IllegalArgumentException("nothing asked of a sharded database has the tag " + sub);
         }
     }
 
@@ -1487,6 +1530,7 @@ final class Codec {
                 }
             }
             case EXPLAIN -> putRequest(w, (Request) args[0]);
+            case SHARD -> putShard(w, args);
             default -> throw new IllegalArgumentException("no request has the tag " + req.kind);
         }
     }

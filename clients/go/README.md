@@ -80,12 +80,19 @@ query, a table or an expression is on the wire.
 - **Builders are values:** each method returns a new builder and leaves
   the one it was called on as it was, so a query kept in a variable can
   be narrowed twice.
-- **It greets the server with protocol version 10** (`ProtocolVersion`),
-  so it needs a server that speaks it: one released with summary indexes
-  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
+- **It greets the server with protocol version 11** (`ProtocolVersion`),
+  so it needs a server that speaks it: one released with sharded databases
+  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
   greeting with `CodeProtocolMismatch`, which `Connect` returns; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
+- **A transaction of a sharded database goes through the server the
+  client is connected to,** which sends each of its statements on to its
+  shard: one round trip more inside the cluster, where the Rust client
+  begins the transaction on each shard itself. A statement outside a
+  transaction that is for one shard goes straight to that shard, as in
+  the Rust client (below). Nothing else differs (`docs/CLIENT.md`, "A
+  sharded database").
 - `Serial(ctx, work)` begins a serial transaction on a directory held
   in the application's process, and is `Exclusive` over a server
   (`docs/CLIENT.md`).
@@ -378,6 +385,74 @@ database or to let it go. A server built without its `cluster` feature
 refuses all three, and one that is not one of a cluster refuses the
 last two, with `CodeInvalidRequest`.
 
+`Admin().CreateShardedDatabase(ctx, name, password, shards)` asks a
+server of a cluster for a sharded database of `shards` shards, a power
+of two from 1 to 1024, and `CreateShardedDatabaseIfNotExists` for one
+unless the name is taken (`docs/CLIENT.md`, "A sharded database"). A
+client connects to it by its name, as to any database, and makes each
+table saying how it is split:
+
+```go
+err := admin.Admin().CreateShardedDatabase(ctx, "shop", "<password>", 16)
+db, err := database.Connect(ctx, "database://shop:<password>@router:5454")
+err = db.CreateShardedTable(ctx, orders, "customer") // split by the first column of its primary key, or by the first several
+err = db.CreateReferenceTable(ctx, items)            // copied whole into every shard
+```
+
+`CreateTable` is refused there with `CodeInvalidRequest`. So is
+`CreateShardedTable`, before anything is sent, with no column or with
+columns that are not the first of the table's primary key. A database
+that is not sharded refuses `CreateShardedTable` and
+`CreateReferenceTable` with the same code, and a server that is not one
+of a cluster `CreateShardedDatabase`.
+
+Where the server's greeting says the database is sharded, the client
+reads its shard map once, with the tables, and from then on sends a
+statement outside a transaction (`Query`, `Insert`, `Update`, `Delete`,
+`Execute` or `Batch`) that names the shard key of every row it is for,
+all in one shard, straight to that shard: shard `n` of `shop` as the
+database `shop--<n>`, with the client's password, role, options and TLS,
+on connections of its own opened when first needed. It then costs what
+it costs on any database. A query that names no way in (`Planned`), or
+the rows of an update or a delete, counts as naming its shard key too
+where its filter is conditions joined by `And` alone, each comparing a
+column of its table with a value of the column's own type (or `IsNull`),
+and one says each column of the shard key `Eq` one value: such a filter
+fails on no row, so leaving out the other shards' rows changes nothing.
+A statement that reads only reference tables goes to any shard. Everything else, every transaction included, goes
+through the server the client is connected to, which sends it on. A
+value given for the shard key counts only if it is of its column's own
+type (an `int64`, or another Go integer, for an int column, never `"1"`
+or `1.0`); a statement given another goes to the database itself. A
+shard that says the map is old (`CodeWrongShard`) has run nothing: the
+client reads the map again and sends the statement to the database
+itself that once. Any other error is the caller's, as on any
+connection, and nothing is sent twice.
+
+On a sharded database `Begin` and `Exclusive` are the only writer of
+one shard, and a statement of theirs for a second is refused with
+`CodeSeveralShards`. `Transaction` may write on several: where it has
+gone over to running `work` as the only writer and is refused so, it
+runs it beside the other writers again, up to 24 runs in all, and then
+returns the last `CodeConflict`.
+
+`Admin().ShardDatabase(ctx, name, shards, tables...)` makes a database
+sharded where it is, of at least `shards` shards, with nothing copied
+and writes refused only for moments (`docs/SCALING.md`, section 7). Of
+a database that is not sharded, each `ShardKey` of `tables` names one
+of its tables with the columns it is split by, the first of its
+primary key, or none for a reference table; a table that may not be
+that is refused by name, and nothing is changed. Of a sharded
+database, `tables` is left out, and shards are split until there are
+`shards`:
+
+```go
+accounts := database.ShardKey{Table: "accounts", Columns: []string{"id"}} // split by its column id
+items := database.ShardKey{Table: "items"}                                 // a reference table
+err := admin.Admin().ShardDatabase(ctx, "shop", 4, accounts, items)
+err = admin.Admin().ShardDatabase(ctx, "shop", 8) // sharded already: its shards split until there are 8
+```
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -445,18 +520,27 @@ go vet ./... && go test ./...
   tests make it on a server, describe it back as sent, and read its
   totals after inserts, updates and deletes.
 - `values_test.go`: Go values, URLs and rows, without a server.
-- `prepared_test.go`: the requests of versions 3 to 9 set beside the
-  bytes `docs/PROTOCOL.md` gives, and what the client does with the
-  answers of a server played by the test: which prepared statements go
-  by their number, what is sent again after `CodeNotPrepared`, how a
-  transaction begins with its first statement, and how the client
-  counts conflicts.
+- `prepared_test.go`: the requests of versions 3 to 9 and of version 11
+  set beside the bytes `docs/PROTOCOL.md` gives, and what the client
+  does with the answers of a server played by the test: which prepared
+  statements go by their number, what is sent again after
+  `CodeNotPrepared`, how a transaction begins with its first statement,
+  how the client counts conflicts, that a shard key it refuses is not
+  sent, and how `Transaction` goes on when its work is refused a second
+  shard.
+- `shards_test.go`: the hash of a shard key, byte for byte as
+  `docs/PROTOCOL.md` gives it, the shard map read, the shard each kind
+  of statement goes to, and what a played server whose database is
+  sharded is sent: a statement for one shard on a connection to it, and
+  after `CodeWrongShard` the map again and the statement to the
+  database.
 - `integration_test.go`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
   `protocol/fixtures/tls`, through its Unix domain socket, with an
   archive, and connecting as a role. The tests of holding, moving,
-  attaching and detaching a database are skipped where the server was
-  built without its `cluster` feature. Most of
+  attaching and detaching a database, and of a sharded database (among
+  them that a statement for one shard reaches it straight), are
+  skipped where the server was built without its `cluster` feature. Most of
   the tests are in the package `databasetest`, which runs them against
   any `Harness`; those here look inside the client at the frames it
   reads. Skipped if no server binary is found; `DATABASE_BIN` names one,

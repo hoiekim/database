@@ -61,6 +61,21 @@ export const ErrorCode = {
    * (protocol version 3).
    */
   Unmet: 24,
+  /**
+   * A shard of a sharded database was sent a row whose shard key another
+   * shard holds. Nothing was written. Only in answer to a statement sent
+   * to a shard by its own name: a client of the database that sends one
+   * to its shard and is answered so reads the shard map again and sends
+   * the statement to the database, which takes it to its shard.
+   */
+  WrongShard: 25,
+  /**
+   * A transaction that is the only writer (`Client.begin`,
+   * `Client.exclusive`) was sent a statement for a second shard of a
+   * sharded database, and such a transaction is on one shard. The
+   * statement was not run. `Client.transaction` may span shards.
+   */
+  SeveralShards: 26,
 } as const;
 
 export type ErrorCodeName = keyof typeof ErrorCode;

@@ -41,6 +41,7 @@ add_library(hoie_database_client
     src/config.cpp
     src/connection.cpp
     src/errors.cpp
+    src/shards.cpp
     src/values.cpp
 )
 add_library(hoie::hoie_database_client ALIAS hoie_database_client)

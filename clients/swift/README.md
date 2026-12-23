@@ -87,9 +87,9 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
   `UInt64`: a number past its field does not compile. `seconds`,
   `minutes`, `hours` and `days` throw a `ValueError` for a span that 64
   bits of microseconds do not hold.
-- **It greets the server with protocol version 10** (`protocolVersion`),
-  so it needs a server that speaks it: one released with summary indexes
-  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
+- **It greets the server with protocol version 11** (`protocolVersion`),
+  so it needs a server that speaks it: one released with sharded databases
+  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
   greeting with `.protocolMismatch`, which `connect` throws; the client
   does not fall back to an older version. Upgrade the server first: a
   server answers every older client as before.
@@ -103,6 +103,24 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
 - **`moveDatabase(_:from:to:)` is a function of its own**, as in the
   Rust client, and needs no feature to be turned on: it works with any
   source server built with `cluster`.
+- **A transaction of a sharded database goes through the server the
+  client is connected to**, which sends each of its statements on: one
+  round trip more inside the cluster, where the Rust client runs it on
+  the shards itself. Outside a transaction a statement for one shard
+  goes straight to it, as with the Rust client: told by the server's
+  greeting that the database is sharded, the client reads its shard map
+  (and its tables) once, and sends a query, insert, update, delete,
+  prepared statement or batch whose rows are all one shard's by their
+  shard key to that shard, as the database `shop--<n>` with the same
+  password, role, options and TLS; one that reads only reference tables
+  to any shard; and everything else to the server it is connected to.
+  A statement names its rows' shard by key ranges that fix the shard
+  key, by the rows it inserts, or, for a query of no way in (`planned`),
+  by a filter of `and`ed comparisons of its own columns with values of
+  their own types, one of which is the shard key `eq` one value. A
+  shard that refuses a statement with `.wrongShard` (the shards changed
+  since the map was read) has the client read the map again and send
+  the statement to the database itself, that once.
 - **TLS is the system's**: OpenSSL on Linux, the Network framework on
   macOS (see "TLS" below).
 - **`serial(work)` begins a serial transaction** on a directory held in
@@ -335,7 +353,9 @@ cluster").
 and `restore(replace:from:)`; `base`, `archive` and
 `recover(from:to:target:replace:password:)` for a server with an
 archive (`docs/OPERATIONS.md`, "Restoring to a moment"); `hold`, which
-`moveDatabase(_:from:to:)` uses; and `attach` and `detach` for a server
+`moveDatabase(_:from:to:)` uses; and `attach`, `detach`,
+`createShardedDatabase(_:password:shards:)` and
+`shardDatabase(_:shards:tables:)` for a server
 of a cluster. All but `checkpoint`, `check`, `stats` and a dump of the
 connection's own database need the administrator's password (`Client.connect("database://<admin password>@host")`). A dump
 is handed to a closure piece by piece, and a restore reads pieces from
@@ -357,6 +377,36 @@ _ = try admin.admin.recover(from: "shop", to: .time(before), target: "shop_then"
 let other = try Client.connect("database://<admin password>@database-2:5454")
 _ = try moveDatabase("shop", from: admin, to: other)
 ```
+
+A sharded database (`docs/CLIENT.md`, "A sharded database") is made on
+a cluster and is one database to the client that connects to it by its
+name. `createTable` is refused there: a table is made with
+`createShardedTable(_:key:)`, its `key` the first columns of its primary
+key, or with `createReferenceTable(_:)`. A `key` that is empty, or is
+not the first columns of the primary key, throws `DbError` with code
+`.invalidRequest` before anything is sent. The other requests are the
+same. `transaction` may write on several shards and commits on all of
+them or on none: where it has gone over to a run as the only writer,
+which is refused there, it runs beside the other writers again, up to
+24 runs in all, and then throws the last conflict. `exclusive` and
+`begin` are on one shard, and a statement of theirs for a second shard
+is refused with `.severalShards`.
+
+```swift
+try admin.admin.createShardedDatabase("shop", password: "<password>", shards: 16)   // a power of two, from 1 to 1024
+let shop = try Client.connect("database://shop:<password>@router:5454")
+try shop.createShardedTable(orders, key: ["customer"])   // split by the first column of its primary key
+try shop.createReferenceTable(items)                     // copied whole into every shard
+```
+
+`shardDatabase(_:shards:tables:)` makes a database sharded where it is,
+of at least `shards` shards, with nothing copied and writes refused
+only for moments. Of one that is not sharded, `tables` names each of
+its tables with the columns it is split by, the first of its primary
+key, or none for a reference table, as in
+`[("accounts", ["id"]), ("items", [])]`; of one that is sharded
+already, `tables` is empty, and its shards are split until there are
+`shards`.
 
 ## Roles
 
@@ -424,20 +474,32 @@ swift test --filter HoieDatabaseClientTests    # from the repository's root, whe
 - `ValueTests.swift`: Swift values, URLs, rows and the pool, without a
   server.
 - `WithoutServerTests.swift`: the bytes `docs/PROTOCOL.md` gives for
-  the requests of versions 3 to 7, and, through a transport that
-  answers as a script says, which requests the client sends: prepared
+  the requests of versions 3 to 7 and of version 11, and, through a
+  transport that answers as a script says, which requests the client
+  sends: prepared
   statements held back and sent again (and sent whole each time through
   a transport, which keeps none), transactions begun with their
   first statement, the runs `transaction` makes beside other writers as
-  conflicts come and go (at the commit, or inside the work), and
-  batches. Also, without a server: what the client reads from a
+  conflicts come and go (at the commit, or inside the work) and after a
+  run as the only writer that was refused a second shard,
+  batches, and the tables of a sharded database, none of them where
+  the shard key is not the first columns of the primary key. Also,
+  without a server: what the client reads from a
   server's certificate and the authorities above it, which certificates
   of `tls_ca` issued themselves, and, on Linux, a Unix domain socket whose queue
   is full, waited for until the connect timeout.
+- `ShardsTests.swift`: the hash of a shard key and the shard map as
+  `docs/PROTOCOL.md` gives them, which shard each kind of statement is
+  for, and, through a transport that plays a sharded database, that a
+  statement for one shard is sent on a connection to that shard, and
+  that one refused with `.wrongShard` is sent to the database itself
+  once the map is read again.
 - `IntegrationTests.swift` and `ServerFeatureTests.swift`: every kind of
   request against a real server, connecting as a role, the archive,
   holding and moving a database (skipped where the server was built
-  without `cluster`), a cluster of one server, the Unix domain socket,
+  without `cluster`), a cluster of one server and a sharded database on
+  it, whose statements for one shard go straight to it, the Unix domain
+  socket,
   and TLS with the certificates of `protocol/fixtures/tls` and with
   certificates the `openssl` command makes for the test (that test is
   skipped where there is no `openssl`). Skipped if

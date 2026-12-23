@@ -206,12 +206,20 @@ func (c *Client) Batch(ctx context.Context, b Batch) ([]*Rows, error) {
 	if len(b.items) == 0 {
 		return []*Rows{}, nil
 	}
-	l, err := c.pool.acquire(ctx)
-	if err != nil {
-		return nil, err
+	req := batchRequest(b.items)
+	var answers []response
+	done, err := c.onItsShard(ctx, req, func(l *lease) (err error) {
+		answers, err = l.conn.callBatch(ctx, req, len(b.items))
+		return err
+	})
+	if !done {
+		var l *lease
+		if l, err = c.pool.acquire(ctx); err != nil {
+			return nil, err
+		}
+		defer l.release()
+		answers, err = l.conn.callBatch(ctx, req, len(b.items))
 	}
-	defer l.release()
-	answers, err := l.conn.callBatch(ctx, batchRequest(b.items), len(b.items))
 	if err != nil {
 		return nil, err
 	}

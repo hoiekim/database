@@ -242,6 +242,9 @@ public:
     bool gone() const noexcept { return gone_; }
     /// Whether the connection is a socket under TLS.
     bool encrypted() const noexcept;
+    /// Whether the server's answer to the greeting said the database is a
+    /// sharded one.
+    bool sharded() const noexcept { return sharded_; }
     Clock::time_point last_used() const noexcept { return last_used_; }
     /// For a test of the pool's idle check: when the connection was last
     /// used.
@@ -270,6 +273,7 @@ private:
     bool broken_ = false;
     bool gone_ = false;
     bool unsent_ = false;
+    bool sharded_ = false;
     Clock::time_point last_used_;
     /// The prepared statements the server keeps for this connection, by
     /// number: named again, one is sent without the statement itself.

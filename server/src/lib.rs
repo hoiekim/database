@@ -16,7 +16,15 @@ mod access;
 #[cfg(feature = "cluster")]
 pub mod cluster;
 #[cfg(feature = "cluster")]
+mod follow;
+#[cfg(feature = "cluster")]
+mod order;
+#[cfg(feature = "cluster")]
 pub mod route;
+#[cfg(feature = "cluster")]
+mod shards;
+#[cfg(feature = "cluster")]
+mod split;
 #[cfg(feature = "objects")]
 pub mod objects;
 mod embedded;
@@ -223,11 +231,55 @@ pub struct ClusterConfig {
     /// files of, to have them back without reading the archive if it is
     /// the next to be asked for them. Zero: none.
     pub warm: u64,
+    /// How long a transaction across shards may be in its database's
+    /// order before the server that has the order carries it to its
+    /// shards itself: longer than whoever put it there takes to finish
+    /// it when nothing has failed.
+    #[cfg(feature = "cluster")]
+    pub settle_after: Duration,
+    /// How many bytes of its databases' pages this server keeps on its
+    /// disk, of those the archive also holds: past that, the pages not
+    /// read lately are let go, and read from the archive when they are
+    /// next asked for. Zero: all of them.
+    #[cfg(feature = "cluster")]
+    pub pages: u64,
+    /// How long a server that keeps a copy of a database's log hears
+    /// nothing from the server that has the database before it asks the
+    /// other copies to let it take the database over.
+    #[cfg(feature = "cluster")]
+    pub lead_after: Duration,
+    /// On how many servers the log of each part of a sharded database
+    /// made by this server is kept, the one that has the part among
+    /// them: 3 where the cluster has that many, or 1 for its own only.
+    #[cfg(feature = "cluster")]
+    pub copies: u8,
+    /// How often this server looks at how many requests a second it
+    /// answers, says so to the cluster where that has changed, and
+    /// gives some of its databases to the server that answers the
+    /// fewest where it answers far more than the others. Zero: never,
+    /// and what it says it answers is nothing.
+    #[cfg(feature = "cluster")]
+    pub balance: Duration,
 }
 
 impl ClusterConfig {
     pub fn new(dir: impl Into<PathBuf>, node: &str) -> ClusterConfig {
-        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30 }
+        ClusterConfig {
+            dir: dir.into(),
+            node: node.to_string(),
+            idle: Duration::from_secs(300),
+            warm: 1 << 30,
+            #[cfg(feature = "cluster")]
+            settle_after: Duration::from_secs(10),
+            #[cfg(feature = "cluster")]
+            pages: 0,
+            #[cfg(feature = "cluster")]
+            lead_after: Duration::from_secs(3),
+            #[cfg(feature = "cluster")]
+            copies: 3,
+            #[cfg(feature = "cluster")]
+            balance: Duration::from_secs(5),
+        }
     }
 }
 
@@ -278,6 +330,10 @@ pub(crate) struct State {
     /// How a request wakes the task that hands freed memory back, while
     /// that rests: see `tidy`.
     pub(crate) rest: Arc<Rest>,
+    /// The same for the task that lets go of the code a server of a
+    /// cluster ran, once it is asked nothing for a moment (`settling`).
+    #[cfg(all(target_os = "linux", feature = "cluster"))]
+    pub(crate) settle: Arc<Rest>,
     /// Each database's queue of writers.
     pub gates: Mutex<HashMap<String, Arc<gate::Gate>>>,
     /// Optimistic transactions that wrote, by how their commit went: the
@@ -299,8 +355,15 @@ impl State {
         let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
         let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
         let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
-        #[cfg_attr(not(feature = "objects"), allow(unused_mut))]
+        #[cfg_attr(not(any(feature = "objects", feature = "cluster")), allow(unused_mut))]
         let mut options = options;
+        // A server of a cluster gives the archive each checkpoint's
+        // pages, so that another server takes a database up without
+        // copying it, and none keeps more of one than it may.
+        #[cfg(feature = "cluster")]
+        if let Some(cluster) = &config.cluster {
+            options.db.layers = Some(Arc::new(database_engine::cached::Budget::new(cluster.pages)));
+        }
         if let Some(archive) = &config.archive {
             refuse_objects(archive, "DATABASE_ARCHIVE")?;
             #[cfg(feature = "objects")]
@@ -332,7 +395,7 @@ impl State {
         #[cfg(feature = "cluster")]
         let cluster = match &config.cluster {
             Some(_) if config.archive.is_none() => return Err(std::io::Error::other("a server of a cluster keeps its databases in the archive the cluster shares: set DATABASE_ARCHIVE")),
-            Some(cluster) => Some(cluster::Cluster::open(cluster, config.objects.as_ref())?),
+            Some(cluster) => Some(cluster::Cluster::open_in(cluster, config.objects.as_ref(), &config.data_dir)?),
             None => None,
         };
         #[cfg_attr(not(any(feature = "tls", feature = "cluster")), allow(unused_mut))]
@@ -366,6 +429,8 @@ impl State {
             connections: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             rest: Arc::default(),
+            #[cfg(all(target_os = "linux", feature = "cluster"))]
+            settle: Arc::default(),
             gates: Mutex::new(HashMap::new()),
             forks: Default::default(),
         }
@@ -384,6 +449,10 @@ impl State {
         self.requests.fetch_add(1, Ordering::SeqCst);
         if self.rest.resting.load(Ordering::SeqCst) {
             self.rest.stir();
+        }
+        #[cfg(all(target_os = "linux", feature = "cluster"))]
+        if self.settle.resting.load(Ordering::SeqCst) {
+            self.settle.stir();
         }
     }
 }
@@ -458,6 +527,54 @@ fn tidy_every(state: &Arc<State>, stopping: &watch::Receiver<bool>, every: Durat
             tokio::select! {
                 _ = rest.wake.notified() => {}
                 _ = stopping.changed() => return,
+            }
+        }
+    })
+}
+
+/// How long a server of a cluster is asked nothing before it lets go of
+/// the code it ran meanwhile (`settling`).
+#[cfg(all(target_os = "linux", feature = "cluster"))]
+const QUIET: Duration = Duration::from_millis(200);
+
+/// Once a server of a cluster has been asked nothing for `QUIET`, it
+/// lets go of the code it ran since it last did (`memory::settle_again`),
+/// as it does once it has started: an idle server holds only what it
+/// runs from then on, which comes back from the system's copy of its
+/// file. With no request it rests, on no timer, until one is counted,
+/// as `tidy` does.
+#[cfg(all(target_os = "linux", feature = "cluster"))]
+pub(crate) fn settling(state: &Arc<State>, stopping: &watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    let (rest, state, mut stopping) = (state.settle.clone(), Arc::downgrade(state), stopping.clone());
+    tokio::spawn(async move {
+        let requests = || state.upgrade().map(|state| state.requests.load(Ordering::SeqCst));
+        let Some(mut seen) = requests() else { return };
+        loop {
+            // Rests until a request is counted after the last look.
+            rest.resting.store(true, Ordering::SeqCst);
+            match requests() {
+                None => return,
+                Some(now) if now != seen => rest.resting.store(false, Ordering::SeqCst),
+                Some(_) => {
+                    tokio::select! {
+                        _ = rest.wake.notified() => {}
+                        _ = stopping.changed() => return,
+                    }
+                }
+            }
+            // Then until one moment goes by with none.
+            loop {
+                let Some(before) = requests() else { return };
+                tokio::select! {
+                    _ = tokio::time::sleep(QUIET) => {}
+                    _ = stopping.changed() => return,
+                }
+                let Some(now) = requests() else { return };
+                if now == before {
+                    seen = now;
+                    memory::settle_again();
+                    break;
+                }
             }
         }
     })
@@ -614,6 +731,10 @@ impl Server {
         }
         let (stop, stopping) = watch::channel(false);
         let mut tasks = vec![tidy(&state, &stopping)];
+        #[cfg(all(target_os = "linux", feature = "cluster"))]
+        if state.cluster.is_some() {
+            tasks.push(settling(&state, &stopping));
+        }
         let (accept_state, accept_stopping) = (state.clone(), stopping.clone());
         tasks.push(tokio::spawn(async move {
             let mut stopped = accept_stopping.clone();

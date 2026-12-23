@@ -350,7 +350,27 @@ export type AdminRequest =
   | { kind: "recover"; from: string; to: MomentSpec; target: string; replace: boolean; password: string }
   | { kind: "hold"; name: string }
   | { kind: "attach"; name: string; force: boolean }
-  | { kind: "detach"; name: string };
+  | { kind: "detach"; name: string }
+  /** A database of `shards` shards: a power of two from 1 to 1024. */
+  | { kind: "create_sharded"; name: string; password: string; shards: number; ifNotExists: boolean }
+  /**
+   * Database `name` made sharded where it is, of at least `shards`
+   * shards. Each table with the columns it is split by, none for a
+   * reference table, in the order given; none of a sharded database.
+   */
+  | { kind: "shard"; name: string; shards: number; tables: [string, string[]][] };
+
+/**
+ * What a sharded database is asked. The protocol has more under this
+ * request than is here: the rest is for a transaction across shards,
+ * and for the servers of a cluster.
+ *
+ * `map` asks for the shard map, as text (docs/PROTOCOL.md, "The shard
+ * map"). `key` is how many of the primary key's first columns are the
+ * table's shard key: 0 for a reference table, copied whole into every
+ * shard.
+ */
+export type ShardRequest = { kind: "map" } | { kind: "create_table"; def: TableSpec; key: number; ifNotExists: boolean };
 
 /** A moment of a database's history: what a recovery restores to. */
 export type MomentSpec =
@@ -396,7 +416,9 @@ export type Request =
   /** Statements run as one transaction, sent whole. */
   | { kind: "batch"; items: BatchItemSpec[] }
   /** A query run for what it read, in place of its rows. */
-  | { kind: "explain"; statement: Request };
+  | { kind: "explain"; statement: Request }
+  /** Asked of a sharded database. */
+  | { kind: "shard"; shard: ShardRequest };
 
 export interface RowSet {
   columns: string[];

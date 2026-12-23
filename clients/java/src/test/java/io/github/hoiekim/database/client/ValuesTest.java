@@ -349,6 +349,8 @@ class ValuesTest {
         assertEquals(ErrorCode.INTERNAL, ErrorCode.fromWire(200));
         assertEquals(ErrorCode.INTERNAL, ErrorCode.fromWire(0));
         assertEquals(ErrorCode.CONFLICT, ErrorCode.fromWire(22));
+        assertEquals(ErrorCode.WRONG_SHARD, ErrorCode.fromWire(25));
+        assertEquals(ErrorCode.SEVERAL_SHARDS, ErrorCode.fromWire(26));
     }
 
     @Test

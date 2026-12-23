@@ -120,11 +120,35 @@ pub struct Options {
     /// (`plan.rs`). Where not, such a query reads its whole table, as
     /// one that asks for it with `Access::Whole` always does.
     pub plan: bool,
+    /// With an archive: each checkpoint's pages are written there as a
+    /// layer, and the data file keeps on this disk only the pages this
+    /// allows it (`cached.rs`). `None` writes no layers.
+    #[cfg(feature = "cluster")]
+    pub layers: Option<Arc<crate::cached::Budget>>,
+    /// The archive is read, for the pages the data file does not keep,
+    /// and given nothing: for a database being built from it, which is
+    /// no history's yet.
+    #[cfg(feature = "cluster")]
+    pub archive_read_only: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sync: true, limits: Limits::default(), checkpoint_bytes: 8 * 1024 * 1024, plan: true, archive: None, archive_every: Duration::from_secs(60), archive_keep: Duration::from_secs(7 * 24 * 3600), archive_retry: ARCHIVE_RETRY, damaged_retry: DAMAGED_RETRY }
+        Options {
+            sync: true,
+            limits: Limits::default(),
+            checkpoint_bytes: 8 * 1024 * 1024,
+            plan: true,
+            archive: None,
+            archive_every: Duration::from_secs(60),
+            archive_keep: Duration::from_secs(7 * 24 * 3600),
+            archive_retry: ARCHIVE_RETRY,
+            damaged_retry: DAMAGED_RETRY,
+            #[cfg(feature = "cluster")]
+            layers: None,
+            #[cfg(feature = "cluster")]
+            archive_read_only: false,
+        }
     }
 }
 
@@ -140,6 +164,11 @@ pub struct Snapshot {
     pub version: u64,
     pub catalog: Arc<Catalog>,
 }
+
+/// Says whether a database may still remove from the archive what it
+/// has written there anew: see `Database::tidy_archive_if`.
+#[cfg(feature = "cluster")]
+pub type Tidies = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub struct Database {
     name: String,
@@ -211,6 +240,22 @@ pub struct Database {
     /// When something was last refused the archive, and how long after
     /// that a checkpoint is due for trying again: see `settle_logs`.
     archive_failed: Mutex<Option<(Instant, Duration)>>,
+    /// The data file as a cache of its pages in the archive, where the
+    /// archive is given each checkpoint's pages.
+    #[cfg(feature = "cluster")]
+    cached: std::sync::OnceLock<Arc<crate::cached::Cached>>,
+    /// Whether the archive is next given a base and not a layer: it is
+    /// not known to hold every page of the last checkpoint.
+    #[cfg(feature = "cluster")]
+    base_due: AtomicBool,
+    /// Asked before anything is removed from the archive: see
+    /// `tidy_archive_if`.
+    #[cfg(feature = "cluster")]
+    tidies: std::sync::OnceLock<Tidies>,
+    /// Set while nothing is to be removed from the archive whatever
+    /// `tidies` says: see `keep_archive`.
+    #[cfg(feature = "cluster")]
+    keeping: AtomicBool,
 }
 
 pub(crate) fn data_path(dir: &Path, name: &str) -> PathBuf {
@@ -227,7 +272,7 @@ const DAMAGED_RETRY: Duration = Duration::from_secs(3600);
 /// Ends the name a data file is made under, before it is whole.
 pub const CREATING: &str = "--creating";
 
-pub(crate) fn random_uuid() -> [u8; 16] {
+pub fn random_uuid() -> [u8; 16] {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     let filled = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok();
@@ -351,6 +396,8 @@ impl Database {
             vfs.remove(&making)?;
         }
         let file = vfs.open(&making, true)?;
+        #[cfg(feature = "cluster")]
+        let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, true)?;
         let store = Arc::new(Store::create(file, cache, store_id, uuid, options.limits)?);
         let mut wal = Wal::create(vfs.clone(), dir, name, uuid, 1, 0, options.sync)?;
         if options.archive.is_some() {
@@ -360,6 +407,8 @@ impl Database {
         vfs.sync_dir(dir)?;
         let catalog = Catalog { next_table_id: 1, ..Catalog::default() };
         let db = Self::assemble(vfs, dir, name, store, wal, 0, catalog, options);
+        #[cfg(feature = "cluster")]
+        db.keep_cached(cached)?;
         // The archive begins with the database: a base of it empty.
         db.moment.store(db.wal.moment(), Ordering::Relaxed);
         db.fatal(db.settle_logs(1, false))?;
@@ -370,6 +419,8 @@ impl Database {
     /// last checkpoint.
     pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, cache: Arc<PageCache>, store_id: u32, options: Options) -> Result<Arc<Database>> {
         let file = vfs.open(&data_path(dir, name), false)?;
+        #[cfg(feature = "cluster")]
+        let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, false)?;
         let (store, meta, catalog_bytes, unchecked) = Store::open(file, cache, store_id, options.limits)?;
         let store = Arc::new(store);
         if let Some(copy) = unchecked {
@@ -389,7 +440,11 @@ impl Database {
         // Log files from before the checkpoint were only not yet deleted,
         // or, with an archive, not yet copied there: those are kept, and
         // are no part of recovery.
-        if options.archive.is_none() {
+        #[cfg(not(feature = "cluster"))]
+        let kept = options.archive.is_some();
+        #[cfg(feature = "cluster")]
+        let kept = options.archive.is_some() && !options.archive_read_only;
+        if !kept {
             wal::remove_logs(&*vfs, dir, name, |g| g < meta.wal_gen)?;
         }
         let generations: Vec<u64> = wal::list_logs(&*vfs, dir, name)?.into_iter().filter(|g| *g >= meta.wal_gen).collect();
@@ -489,6 +544,15 @@ impl Database {
             wal = wal.stamping(stamped);
         }
         let db = Self::assemble(vfs.clone(), dir, name, store, wal, version, catalog, options);
+        #[cfg(feature = "cluster")]
+        {
+            // A file with every page here, whose last checkpoint the
+            // archive is not known to hold the pages of: it is given
+            // all of them, as a base.
+            let behind = cached.as_ref().is_some_and(|cached| !cached.is_sparse() && cached.layered() != Some(meta.wal_gen));
+            db.base_due.store(behind, Ordering::Relaxed);
+            db.keep_cached(cached)?;
+        }
         db.moment.store(db.wal.moment(), Ordering::Relaxed);
         if changed {
             // Put what was replayed into the data file now, so the log
@@ -497,14 +561,171 @@ impl Database {
             let capture = db.store.capture(version, &latest.catalog.encode(), next_generation)?;
             db.store.write_checkpoint(capture)?;
         }
+        // A base is every page of the file, and takes as long to give
+        // the archive as the file is large: the first checkpoint gives
+        // it, as soon as the checkpointer looks, while the database is
+        // served. The log stays here until the archive has it.
+        #[cfg(feature = "cluster")]
+        if db.base_due.load(Ordering::Relaxed) {
+            *held(&db.archive_failed) = Some((Instant::now(), Duration::ZERO));
+            return Ok(db);
+        }
         db.settle_logs(next_generation, false)?;
         Ok(db)
+    }
+
+    /// The data file as the store is given it: itself, or where the
+    /// archive is given each checkpoint's pages, a cache of them
+    /// (`cached.rs`). One with pages missing, whose last checkpoint the
+    /// archive is not known to hold, is first emptied and given the log
+    /// files the archive has from its newest pages on: it is then
+    /// opened as of those, and recovery brings it to its last commit.
+    ///
+    /// One that is being built from the archive (`archive_read_only`)
+    /// reads a history that is not its own, as of the checkpoint it was
+    /// begun with and no later one: the server that had the history
+    /// may be adding to it still, and a page read from a checkpoint it
+    /// wrote meanwhile, among pages of the one before, is a page of
+    /// another moment than theirs.
+    #[cfg(feature = "cluster")]
+    fn cached(vfs: &dyn Vfs, dir: &Path, name: &str, file: Arc<dyn crate::vfs::File>, options: &Options, new: bool) -> Result<(Arc<dyn crate::vfs::File>, Option<Arc<crate::cached::Cached>>)> {
+        use crate::cached::{side_path, Cached};
+        let (Some(archive), Some(budget)) = (&options.archive, &options.layers) else { return Ok((file, None)) };
+        if new && vfs.exists(&side_path(dir, name)) {
+            vfs.remove(&side_path(dir, name))?;
+        }
+        let cached = Cached::open(vfs, dir, name, file, budget.clone())?;
+        if cached.is_sparse() {
+            let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and what says where the others are is damaged")))?;
+            let (from, of) = (archive.clone(), history.clone());
+            let upto = cached.layered().filter(|_| options.archive_read_only);
+            cached.read_from(Box::new(move || crate::layer::Pages::open(&from, &of, upto)));
+            let whole = cached.layered().is_some() && crate::store::Store::peek(&*cached).is_ok_and(|meta| cached.layered() == Some(meta.wal_gen));
+            if !whole {
+                let pages = crate::layer::Pages::open(archive, &history, upto)?.ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and the archive holds none of {history}")))?;
+                eprintln!("database: {name:?}: the archive does not hold the pages of this server's last checkpoint of it: its pages are read again from {history} as of log file {}, and the log since is applied", pages.generation);
+                cached.forget_all(u64::from(pages.pages))?;
+                // The log from there on: what this server still has of
+                // it, and before that what the archive took.
+                let (_, uuid) = archive::parse_history(&history).ok_or_else(|| Error::corrupt(format!("{history:?} is not a history's name")))?;
+                let local = wal::list_logs(vfs, dir, name)?;
+                let listing = archive.list(&history)?;
+                let mut generation = pages.generation;
+                while !local.contains(&generation) && listing.logs.binary_search(&generation).is_ok() {
+                    let read = archive.read_log(&history, &uuid, generation, &mut |_| Ok(()))?;
+                    let log = vfs.open(&wal::wal_path(dir, name, generation), true)?;
+                    log.set_len(0)?;
+                    archive.copy_log(&history, generation, read.at.max(wal::FIRST_RECORD), &*log)?;
+                    log.sync()?;
+                    generation += 1;
+                }
+                wal::remove_logs(vfs, dir, name, |g| g < pages.generation)?;
+                vfs.sync_dir(dir)?;
+                cached.set_layered(pages.generation)?;
+            }
+        }
+        Ok((cached.clone(), Some(cached)))
+    }
+
+    /// Keeps the cache the data file is, and tells it its history.
+    #[cfg(feature = "cluster")]
+    fn keep_cached(&self, cached: Option<Arc<crate::cached::Cached>>) -> Result<()> {
+        let Some(cached) = cached else { return Ok(()) };
+        // One that is being built from the archive reads the history it
+        // is built from, as it was told when it was opened.
+        if let Some(archiving) = &self.archiving {
+            let (from, of) = (archiving.archive.clone(), archiving.history.clone());
+            let source: crate::cached::Source = Box::new(move || crate::layer::Pages::open(&from, &of, None));
+            if cached.history().as_deref() == Some(archiving.history.as_str()) {
+                // What was opened of this history to open the database
+                // is what that gives, and is kept: in an object store
+                // each of its layers is a request every time.
+                cached.read_on_from(source);
+            } else {
+                cached.set_history(&archiving.history)?;
+                cached.read_from(source);
+            }
+        }
+        let _ = self.cached.set(cached);
+        Ok(())
+    }
+
+    /// The pages written to the data file since the archive last took
+    /// any, for whoever is about to write them there itself.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn changed_pages(&self) -> Vec<crate::page::PageId> {
+        self.cached.get().map(|cached| cached.changed()).unwrap_or_default()
+    }
+
+    /// What the data file's last checkpoint left in its header.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn checkpointed(&self) -> crate::store::Meta {
+        self.store.meta()
+    }
+
+    /// Has the log kept elsewhere as well as on this disk: see
+    /// `Wal::keep_elsewhere`.
+    #[cfg(feature = "cluster")]
+    pub fn keep_log_elsewhere(&self, keep: wal::Kept) {
+        self.wal.keep_elsewhere(keep);
+    }
+
+    /// Has `ask` asked before anything of this database's history is
+    /// removed from the archive, and nothing removed when it says no.
+    ///
+    /// A history whose log is kept on other servers may be carried on
+    /// by one of them at any moment (`Engine::take_up_with`), and what
+    /// carries it on reads the files the archive held when it began.
+    /// What this server removes is always something a file it wrote
+    /// earlier holds too: so if it is still the one server the
+    /// database is given to after that file was written, whoever
+    /// carries the history on later finds that file, and reads it and
+    /// not what goes. Once, for as long as the database is open.
+    /// While `keep` is set, removes nothing from the archive, whoever
+    /// would allow it: for a database that is made into others from
+    /// what the archive holds of one of its checkpoints (a shard split,
+    /// a database made sharded), which read those files for a while.
+    #[cfg(feature = "cluster")]
+    pub fn keep_archive(&self, keep: bool) {
+        self.keeping.store(keep, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "cluster")]
+    pub fn tidy_archive_if(&self, ask: Tidies) {
+        let _ = self.tidies.set(ask);
+    }
+
+    #[cfg(feature = "cluster")]
+    fn may_tidy(&self) -> bool {
+        !self.keeping.load(Ordering::Relaxed) && self.tidies.get().is_none_or(|ask| ask())
+    }
+
+    /// Whether a commit waits for another server as well as this disk.
+    #[cfg(feature = "cluster")]
+    pub fn log_is_kept_elsewhere(&self) -> bool {
+        self.wal.is_kept_elsewhere()
+    }
+
+    /// Where the log's records end now, and the newest checkpoint whose
+    /// pages the archive is known to hold, by the log file after it.
+    #[cfg(feature = "cluster")]
+    pub fn log_kept(&self) -> ((u64, u64), Option<u64>) {
+        (self.wal.position(), self.cached.get().and_then(|cached| cached.layered()))
+    }
+
+    /// The pages of the data file that are on this server's disk, those
+    /// read from the archive and those let go, where it keeps only some.
+    #[cfg(feature = "cluster")]
+    pub fn cached_pages(&self) -> Option<(u64, u64, u64)> {
+        self.cached.get().map(|cached| cached.counts())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn assemble(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, store: Arc<Store>, wal: Wal, version: u64, catalog: Catalog, options: Options) -> Arc<Database> {
         let snapshot = Arc::new(Snapshot { version, catalog: Arc::new(catalog) });
         let archiving = options.archive.clone().map(|archive| Archiving { history: archive::history_name(name, &store.meta().uuid), archive, progress: Mutex::new(Progress::default()) });
+        #[cfg(feature = "cluster")]
+        let archiving = archiving.filter(|_| !options.archive_read_only);
         Arc::new(Database {
             name: name.to_string(),
             dir: dir.to_path_buf(),
@@ -536,6 +757,14 @@ impl Database {
             moment: AtomicI64::new(0),
             first_commit: Mutex::new(Instant::now()),
             archive_failed: Mutex::new(None),
+            #[cfg(feature = "cluster")]
+            cached: std::sync::OnceLock::new(),
+            #[cfg(feature = "cluster")]
+            base_due: AtomicBool::new(false),
+            #[cfg(feature = "cluster")]
+            tidies: std::sync::OnceLock::new(),
+            #[cfg(feature = "cluster")]
+            keeping: AtomicBool::new(false),
         })
     }
 
@@ -604,6 +833,15 @@ impl Database {
         self.held.store(false, Ordering::Relaxed);
     }
 
+    /// Makes a checkpoint and says the log file that follows it, if the
+    /// archive holds its pages: what a shard that is split is made from.
+    #[cfg(feature = "cluster")]
+    pub fn checkpoint_layered(self: &Arc<Self>) -> Result<Option<u64>> {
+        self.checkpoint()?;
+        let generation = self.checkpointed().wal_gen;
+        Ok(self.cached.get().and_then(|cached| cached.layered()).filter(|layered| *layered == generation))
+    }
+
     #[cfg(feature = "cluster")]
     pub fn is_held(&self) -> bool {
         self.held.load(Ordering::Relaxed)
@@ -635,6 +873,13 @@ impl Database {
         let synced = self.fatal(self.wal.sync_to(version))?;
         self.publish_up_to(synced);
         Ok(())
+    }
+
+    /// Whether everything committed up to `version` is durable already:
+    /// for a holder that may not wait for it (`settle`).
+    #[cfg(feature = "cluster")]
+    pub fn is_settled(&self, version: u64) -> bool {
+        self.wal.synced_version() >= version
     }
 
     /// Whether the database was dropped or replaced: its name is then
@@ -871,9 +1116,17 @@ impl Database {
         let role = role.map(|name| crate::catalog::role_in(&snapshot.catalog, name));
         let cost = Cost::default();
         let recent = Recent { store: &self.store };
-        let ctx = Ctx { pages: &recent, catalog: &snapshot.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan: self.options.plan, role: role.as_deref() };
+        let ctx = Ctx { pages: &recent, catalog: &snapshot.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan: self.options.plan, role: role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
         let rows = exec::query(&ctx, q, &Scope::default());
         (rows, cost.take())
+    }
+
+    /// What the database keeps of its sharded database's order, as of
+    /// its newest commit: the last entry it ran, and its votes on those
+    /// not yet decided (`aside.rs`).
+    #[cfg(feature = "cluster")]
+    pub fn shard(&self) -> Arc<crate::aside::Shard> {
+        self.latest.lock().unwrap().catalog.shard.clone()
     }
 
     /// Starts a transaction that may write, waiting up to `wait` for the
@@ -891,7 +1144,7 @@ impl Database {
         }
         let mut tx = Tx::new(self.writer(false), (*base.catalog).clone(), now_micros());
         tx.plan = self.options.plan;
-        Ok(WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None })
+        Ok(WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None, #[cfg(feature = "cluster")] aside: None })
     }
 
     /// A transaction's view of the pages, told who merges the full-text
@@ -981,7 +1234,7 @@ impl Database {
                     self.merges_dropped.fetch_add(1, Ordering::Relaxed);
                     return Ok(true);
                 }
-                let txn = WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None };
+                let txn = WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None, #[cfg(feature = "cluster")] aside: None };
                 let _ = txn.commit_start()?;
                 self.write_out()?;
                 self.merges_beside.fetch_add(1, Ordering::Relaxed);
@@ -1012,6 +1265,8 @@ impl Database {
             savepoints: Vec::new(),
             guard: None,
             pinned: Some(pinned),
+            #[cfg(feature = "cluster")]
+            aside: None,
         })
     }
 
@@ -1191,6 +1446,13 @@ impl Database {
                     // A base that does not say when it was taken is
                     // taken for an old one: a new one follows it.
                     progress.base_time = progress.base.and_then(|base| archive.base(history, base).ok()).map_or(0, |base| base.time);
+                    // A history that carries on another's pages has no
+                    // base until it is as old as one may be: counted
+                    // from its first layer.
+                    #[cfg(feature = "cluster")]
+                    if progress.base.is_none() && listing.from.is_some() {
+                        progress.base_time = listing.layers.first().and_then(|first| archive.layer(history, *first).ok()).map_or_else(|| self.moment.load(Ordering::Relaxed), |layer| layer.time);
+                    }
                     progress.chain = listing.next().map_or(Chain::Broken, |next| Chain::Next(progress.known.take().map_or(next, |known| known.min(next))));
                 }
                 Err(e) => return Ok(Some(said(e))),
@@ -1221,7 +1483,25 @@ impl Database {
                 return Err(why.clone());
             }
             let len = u64::from(meta.next_page) * crate::page::PAGE_SIZE as u64;
+            // A page written from here on is not one the base is known
+            // to hold as it is.
+            #[cfg(feature = "cluster")]
+            if let Some(cached) = self.cached.get() {
+                cached.changed();
+            }
             let put = self.store.named().and_then(|named| archive.put_base(history, generation, self.moment.load(Ordering::Relaxed), len, &|buf, at| self.store.read_file(buf, at), &named));
+            #[cfg(feature = "cluster")]
+            if let Some(cached) = self.cached.get() {
+                cached.archived(put.is_ok());
+                if put.is_ok() {
+                    if let Err(e) = cached.set_layered(meta.wal_gen) {
+                        return Err(e.to_string());
+                    }
+                    self.base_due.store(false, Ordering::Relaxed);
+                    // It needs the histories it carried on no more.
+                    archive.end_parents(history, self.moment.load(Ordering::Relaxed));
+                }
+            }
             progress.damaged = None;
             match put {
                 Ok(()) => {
@@ -1305,6 +1585,8 @@ impl Database {
         // lasts, nothing below is let go of for its age meanwhile, and
         // once the file is whole again it gets its base.
         let damaged = progress.damaged.is_some();
+        #[cfg(feature = "cluster")]
+        let damaged = damaged || self.base_due.load(Ordering::Relaxed);
         if continues && (base || aged || damaged) && refused.is_none() {
             // A base that was asked for, or is due. It is written after
             // the log files before it: the archive's newest base is
@@ -1312,6 +1594,21 @@ impl Database {
             // follows, and a server that starts on it knows from the
             // base alone which file the archive lacks next.
             refused = put_base(progress).err();
+        }
+        // Where the archive is given each checkpoint's pages: those
+        // written since it last took any, unless a base just held them.
+        #[cfg(feature = "cluster")]
+        if let Some(cached) = self.cached.get().filter(|cached| refused.is_none() && cached.layered() != Some(meta.wal_gen)) {
+            let pages = cached.changed();
+            let put = archive.put_layer(history, meta.wal_gen, self.moment.load(Ordering::Relaxed), meta.next_page, &pages, &|buf, at| self.store.read_file(buf, at));
+            cached.archived(put.is_ok());
+            refused = put.map_err(Error::from).and_then(|()| Ok(cached.set_layered(meta.wal_gen)?)).err().map(said);
+            if refused.is_none() {
+                progress.layers_written += 1;
+                // Put together as they pile up. What cannot be now is
+                // at the next checkpoint: the layers read as they are.
+                let _ = archive.merge_layers(history, meta.next_page, &|| self.may_tidy());
+            }
         }
         if !keep.is_zero() && refused.is_none() && progress.chain == Chain::Next(generation) {
             // Every log file is in the archive by now. What cannot be
@@ -1336,6 +1633,10 @@ impl Database {
             // A base that cannot be read says no time: it is passed
             // over, and goes with what is before an older or a later one.
             if archive.base(history, *base).is_ok_and(|base| base.time <= horizon) {
+                #[cfg(feature = "cluster")]
+                if !self.may_tidy() {
+                    break;
+                }
                 progress.removed += archive.remove_before(history, *base)? as u64;
                 break;
             }
@@ -1392,6 +1693,15 @@ impl Database {
         }
     }
 
+    /// The database's history in the archive, which is set when the
+    /// database is opened: read without waiting for a checkpoint that
+    /// is handing the archive a base meanwhile, as `archive_progress`
+    /// waits.
+    #[cfg(feature = "cluster")]
+    pub fn archive_history(&self) -> Option<&str> {
+        self.archiving.as_ref().map(|archiving| archiving.history.as_str())
+    }
+
     /// The database's history in the archive, and how its archiving
     /// stands.
     pub fn archive_progress(&self) -> Option<(String, Progress)> {
@@ -1415,6 +1725,8 @@ impl Database {
             vfs.remove(&path)?;
             vfs.sync_dir(dir)?;
         }
+        #[cfg(feature = "cluster")]
+        crate::cached::rename_side(vfs, dir, name, None)?;
         wal::remove_all_logs(vfs, dir, name)
     }
 
@@ -1441,7 +1753,7 @@ impl Database {
         let mut rows_total = 0u64;
         for table in latest.catalog.tables.values() {
             let cost = Cost::default();
-            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None };
+            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
             // The rows, and the large values they name.
             let mut rows = 0u64;
             let mut blob_bytes: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
@@ -1565,6 +1877,20 @@ impl Database {
                 format!("archive of {}: log position {}, history {history}, {} log files and {} bases written, {} files removed for their age, {stands}{unremoved}\n", self.name, archive::position_text(generation, offset), progress.logs_written, progress.bases_written, progress.removed)
             }
         };
+        // A shard says where it is in its database's order, and how many
+        // transactions across shards hold rows of it now.
+        // Where the data file keeps only some of its pages on this
+        // server: how many, and what came and went.
+        #[cfg(feature = "cluster")]
+        let archive = match self.cached.get().filter(|cached| cached.is_sparse()).map(|cached| cached.counts()) {
+            Some((here, brought, gone)) => format!("pages of {}: {here} on this server, {brought} read from the archive and {gone} let go since it was opened\n{archive}", self.name),
+            None => archive,
+        };
+        #[cfg(feature = "cluster")]
+        let archive = match &*latest.catalog.shard {
+            shard if shard.is_empty() => archive,
+            shard => format!("shard {} of {}: version {} of the map, the order run to {}, {} transactions across shards waiting for their outcome\n{archive}", shard.number, self.name, shard.map, shard.ran, shard.votes.len()),
+        };
         format!(
             "database {}: version {}, {} tables, {} pages, {} free, {} dirty, log {} bytes, {} commits, {} syncs of the log, {} disk reads, {} disk writes, {} merges of full-text segments beside the writers and {} dropped\n{archive}",
             self.name,
@@ -1626,11 +1952,23 @@ impl Pages for Recent<'_> {
     fn view(&self, id: PageId, read: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         crate::near::view(self.store, id, read)
     }
+
+    #[cfg(feature = "cluster")]
+    fn page_once(&self, id: PageId) -> Result<crate::page::Page> {
+        self.store.read(id)
+    }
+
+    /// The pages of a version that is held are read by any thread:
+    /// what is kept at hand is each thread's own.
+    #[cfg(feature = "cluster")]
+    fn shared(&self) -> Option<&(dyn Pages + Sync)> {
+        Some(self)
+    }
 }
 
 impl ReadTxn {
     pub fn ctx(&self, deadline: Option<Instant>) -> Ctx<'_> {
-        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref() }
+        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None }
     }
 
     /// What its queries have read since this was last asked: see `Read`.
@@ -1647,7 +1985,7 @@ impl ReadTxn {
         // A version's pages never change, so what the thread has read
         // once it may read again from what it kept.
         let recent = Recent { store: &self.db.store };
-        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref() };
+        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
         exec::query(&ctx, q, &Scope::default())
     }
 
@@ -1735,6 +2073,9 @@ pub struct WriteTxn {
     guard: Option<WriteGuard>,
     /// For a fork: the version it holds as a reader would.
     pinned: Option<crate::store::Pin>,
+    /// See `WriteTxn::aside`.
+    #[cfg(feature = "cluster")]
+    aside: Option<u64>,
 }
 
 fn aborted() -> Error {
@@ -1756,6 +2097,10 @@ impl WriteTxn {
         let result = f(tx);
         if result.is_err() {
             self.failed = true;
+        }
+        #[cfg(feature = "cluster")]
+        if let Err(Error::Aside(position)) = &result {
+            self.aside = Some(*position);
         }
         result
     }
@@ -1912,6 +2257,13 @@ impl WriteTxn {
         let guard = self.db.lock_writes(wait)?;
         self.db.check_held()?;
         if self.db.latest.lock().unwrap().version != self.base {
+            return Ok(false);
+        }
+        // A fork's writes were held to nothing an entry of the order has
+        // set aside: while any is, a fork is run again, by a writer
+        // that is held to it.
+        #[cfg(feature = "cluster")]
+        if !self.db.latest.lock().unwrap().catalog.shard.votes.is_empty() {
             return Ok(false);
         }
         self.guard = Some(guard);
@@ -2076,6 +2428,52 @@ impl WriteTxn {
     pub fn rollback(self) {}
 }
 
+/// For a shard's part in the entries of its database's order: see
+/// `aside.rs`.
+#[cfg(feature = "cluster")]
+impl WriteTxn {
+    /// Has the transaction note what it reads and writes from here on,
+    /// to run a part of an entry.
+    pub fn watch(&mut self) -> Result<()> {
+        self.tx()?.watch();
+        Ok(())
+    }
+
+    /// What the transaction did since `watch`, as its shard's vote keeps
+    /// it. The transaction is then to be rolled back.
+    pub fn watched(&mut self) -> Result<crate::aside::Vote> {
+        Ok(self.tx()?.watched())
+    }
+
+    /// The position of the entry that set aside what a statement of
+    /// this transaction tried to write, or to read as a part: the
+    /// statement failed for it, and the transaction is to be run again
+    /// once that entry has its outcome.
+    pub fn aside(&self) -> Option<u64> {
+        self.aside
+    }
+
+    /// Has the random ids its statements draw from here on come from
+    /// `seed`, or with `None` from the system: see `Tape::seed`.
+    pub fn seed(&mut self, seed: Option<u64>) -> Result<()> {
+        self.tx()?.tape.seed(seed);
+        Ok(())
+    }
+
+    /// Records the shard's vote on the entry at `position`: see
+    /// `Tx::vote`.
+    pub fn vote(&mut self, position: u64, settled: u64, vote: crate::aside::Vote) -> Result<()> {
+        self.run(None, |tx| tx.vote(position, settled, vote))
+    }
+
+    /// Records the outcome of the entry at `position` and returns the
+    /// shard's vote on it, making the vote's writes if the entry
+    /// committed.
+    pub fn outcome(&mut self, position: u64, commit: bool) -> Result<Arc<crate::aside::Vote>> {
+        self.run(None, |tx| tx.outcome(position, commit))
+    }
+}
+
 impl Drop for WriteTxn {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
@@ -2090,7 +2488,6 @@ impl Drop for WriteTxn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     use crate::catalog::Table;
     use database_protocol::rights::Rights;
@@ -2098,7 +2495,7 @@ mod tests {
     use database_protocol::value::Type;
 
     fn catalog_with_foreign_keys() -> Catalog {
-        let mut catalog = Catalog { tables: BTreeMap::new(), next_table_id: 5, roles: Arc::default() };
+        let mut catalog = Catalog { next_table_id: 5, ..Catalog::default() };
         let add = |catalog: &mut Catalog, id: u32, def: TableDef| {
             let table = Table::create(&def, id, catalog).unwrap();
             catalog.tables.insert(Arc::from(table.name.as_str()), Arc::new(table));

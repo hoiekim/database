@@ -7,12 +7,13 @@ import enum
 import itertools
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Protocol, Sequence, Tuple, TypeVar, Union, overload
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Tuple, TypeVar, Union, overload
 
 from . import ast, codec
 from .builders import ColumnDef, Delete, IndexDef, Insert, Query, TableDef, Update, _column, _index, _table
 from .conn import Config, Connector, Lease, Pool
 from .errors import DbError, ErrorCode
+from .shards import Shards
 from .values import Timestamp
 
 T = TypeVar("T")
@@ -34,6 +35,11 @@ class Source(Protocol):
 #: What ``explain`` answers: four figures, and the way in.
 _EXPLAIN_COLUMNS = ("index_entries", "rows_read", "rows_returned", "micros")
 _EXPLAIN_WAY = "way"
+
+#: How many times in all ``Client.transaction`` runs work that came to
+#: span the shards of a sharded database, where it cannot become the only
+#: writer: it then gives the caller the conflict of the last run.
+_RUNS_ACROSS_SHARDS = 24
 
 
 def _unexpected(what: str) -> DbError:
@@ -453,10 +459,16 @@ class Transaction(Db):
         #: made beside it changed something it had read: it can be run
         #: again. Only an optimistic transaction ever is.
         self.conflicted = False
+        # Whether the server refused it a statement for a second shard of
+        # a sharded database, as it does a transaction that is its
+        # shard's only writer: run beside other writers, it may span them.
+        self._several_shards = False
 
     def _note(self, e: DbError) -> None:
         if e.code == ErrorCode.CONFLICT:
             self.conflicted = True
+        elif e.code == ErrorCode.SEVERAL_SHARDS:
+            self._several_shards = True
 
     def _call(self, request: ast.Request) -> ast.Response:
         with self._lock:
@@ -579,6 +591,11 @@ class LockGuard:
         self.unlock()
 
 
+#: The requests that go straight to a shard of a sharded database, where
+#: they are for one.
+_ROUTED = frozenset({codec.QUERY, codec.INSERT, codec.UPDATE, codec.DELETE, codec.PREPARED, codec.BATCH})
+
+
 class Client(Db):
     """A handle on the database, safe to share between threads. It keeps
     a small pool of connections and opens them as they are needed."""
@@ -588,6 +605,9 @@ class Client(Db):
         the address in ``config`` is not used."""
         self.config = config
         self._pool = Pool(config, connector)
+        #: What the client keeps of a sharded database, from when a server
+        #: says the database is one.
+        self._shards = Shards(self._pool)
 
     @staticmethod
     def lazy(target: Union[str, Config], connector: Optional[Connector] = None) -> "Client":
@@ -608,17 +628,66 @@ class Client(Db):
         return client
 
     def _call(self, request: ast.Request) -> ast.Response:
+        if self._pool.sharded:
+            answers = self._on_its_shard(request, 1)
+            if answers is not None:
+                return answers[0]
         with self._pool.acquire() as conn:
             return conn.call(request)
+
+    def _on_its_shard(self, request: ast.Request, statements: int) -> Optional[List[ast.Response]]:
+        """Sends a statement or a batch of a sharded database straight to
+        the shard that holds every row it names, or to any shard if it
+        reads only reference tables, and gives the answers of its
+        ``statements``. Gives ``None`` where there is no such shard: the
+        request then goes to the database itself."""
+        if request.kind not in _ROUTED:
+            return None
+        shard = self._shards.shard_for(request)
+        if shard is None:
+            return None
+        try:
+            with self._shards.pool(shard).acquire() as conn:
+                return conn.call_batch(request, statements) if request.kind == codec.BATCH else [conn.call(request)]
+        except DbError as e:
+            if e.code != ErrorCode.WRONG_SHARD:
+                raise
+        # The map this client keeps is old: it is read again, and the
+        # request, which the shard did not run, goes the long way this
+        # once.
+        self._shards.read_again()
+        return None
 
     def ping(self) -> None:
         """Whether the server answers."""
         _ok(self._call(codec.request(codec.PING)))
 
+    def create_sharded_table(self, table: Union[TableDef, ast.TableSpec], key_columns: Iterable[str]) -> None:
+        """In a sharded database: creates a table whose rows are split
+        between the shards by ``key_columns``, the first columns of its
+        primary key. Rows that agree on them are in one shard, and a
+        statement that names them runs on that shard alone."""
+        spec = _table(table)
+        key = _list(key_columns, "column names")
+        if not key or tuple(spec.primary_key[: len(key)]) != key:
+            raise DbError(
+                ErrorCode.INVALID_REQUEST,
+                f"the shard key of table {spec.name!r} is the first columns of its primary key {list(spec.primary_key)!r}: not {list(key)!r}",
+            )
+        _ok(self._call(codec.request(codec.SHARD, codec.SHARD_CREATE_TABLE, spec, len(key), False)))
+
+    def create_reference_table(self, table: Union[TableDef, ast.TableSpec]) -> None:
+        """In a sharded database: creates a reference table, copied whole
+        into every shard. For small tables read beside the others and
+        seldom written: every statement finds it on its own shard, and a
+        write to it is made on all of them at once."""
+        _ok(self._call(codec.request(codec.SHARD, codec.SHARD_CREATE_TABLE, _table(table), 0, False)))
+
     def close(self) -> None:
         """Closes idle connections. The client can still be used and will
         reconnect."""
         self._pool.clear()
+        self._shards.clear()
 
     def __enter__(self) -> "Client":
         return self
@@ -684,6 +753,12 @@ class Client(Db):
         database through the transaction it is given; use ``exclusive``
         for work that must run exactly once.
 
+        In a sharded database, a transaction that comes to several shards
+        cannot be the only writer of them all: its run as the only writer
+        is refused (``ErrorCode.SEVERAL_SHARDS``), and ``work`` is then
+        run beside the other writers again for as long as it conflicts,
+        up to 24 runs in all, after which the last conflict is raised.
+
         How many runs it gets beside the others is
         ``Config.optimistic_runs``, 2 unless set. While more than a third
         of this client's transactions conflict on their first run, a
@@ -702,9 +777,12 @@ class Client(Db):
         # conflicts: a second such run is not made, and of the first runs
         # only enough to notice when that is over.
         first = pool.first_run()
+        runs = 0
+        conflict: Optional[Exception] = None
         for run in range(self.config.optimistic_runs):
             if (first is None) if run == 0 else pool.contended():
                 break
+            runs += 1
             tx = self._begin_later(ast.TxnKind.OPTIMISTIC)
             try:
                 value = work(tx)
@@ -713,19 +791,55 @@ class Client(Db):
                 tx._abandon()
                 if not conflicted or not isinstance(e, Exception):
                     raise
+                conflict = e
             else:
                 try:
                     tx.commit()
                 except DbError as e:
                     if e.code != ErrorCode.CONFLICT:
                         raise
+                    conflict = e
                 else:
                     if run == 0:
                         pool.note_first_run(False, first or 1)
                     return value
             if run == 0:
                 pool.note_first_run(True, 1)
-        return self.exclusive(work)
+        tx = self._begin_later(ast.TxnKind.EXCLUSIVE)
+        try:
+            value = work(tx)
+            tx.commit()
+        except BaseException as e:
+            tx._abandon()
+            if not tx._several_shards or not isinstance(e, Exception):
+                raise
+        else:
+            return value
+        # The transaction came to a second shard of a sharded database,
+        # so no run of it can be the only writer: it is run beside the
+        # others for as long as it conflicts, and the caller is given the
+        # last conflict once it has been run 24 times in all.
+        for _ in range(runs + 1, _RUNS_ACROSS_SHARDS):
+            tx = self._begin_later(ast.TxnKind.OPTIMISTIC)
+            try:
+                value = work(tx)
+            except BaseException as e:
+                conflicted = tx.conflicted
+                tx._abandon()
+                if not conflicted or not isinstance(e, Exception):
+                    raise
+                conflict = e
+            else:
+                try:
+                    tx.commit()
+                except DbError as e:
+                    if e.code != ErrorCode.CONFLICT:
+                        raise
+                    conflict = e
+                else:
+                    return value
+        assert conflict is not None
+        raise conflict
 
     def batch(self, batch: Batch) -> List[Rows]:
         """Runs the statements of ``batch`` as one transaction, in one
@@ -752,8 +866,11 @@ class Client(Db):
             raise TypeError(f"expected a Batch, got {batch!r}")
         if not batch.items:
             return []
-        with self._pool.acquire() as conn:
-            answers = conn.call_batch(codec.request(codec.BATCH, batch.items), len(batch.items))
+        request = codec.request(codec.BATCH, batch.items)
+        answers = self._on_its_shard(request, len(batch.items)) if self._pool.sharded else None
+        if answers is None:
+            with self._pool.acquire() as conn:
+                answers = conn.call_batch(request, len(batch.items))
         return [_rows(answer) for answer in answers]
 
     def exclusive(self, work: Callable[[Transaction], T]) -> T:
@@ -1068,6 +1185,31 @@ class Moment:
         return Moment(codec.MOMENT_POSITION, (generation, offset))
 
 
+def _shards(shards: Any) -> int:
+    if isinstance(shards, bool) or not isinstance(shards, int):
+        raise TypeError(f"expected a number of shards, got {shards!r}")
+    if not 0 <= shards < 1 << 32:
+        raise ValueError(f"a request carries a number of shards from 0 to 2**32 - 1, not {shards}")
+    return shards
+
+
+def _keys(tables: Any) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    """The tables ``Admin.shard_database`` names, each with its columns,
+    from a dict or from (name, columns) pairs. A string, of tables or of
+    columns, is refused, as it would be taken for a list of its
+    characters."""
+    pairs = tables.items() if isinstance(tables, Mapping) else _list(tables, "tables, each (name, columns)")
+    keys = []
+    for table, columns in pairs:
+        if not isinstance(table, str):
+            raise TypeError(f"expected a table's name, got {table!r}")
+        names = _list(columns, f"column names of table {table!r}")
+        if not all(isinstance(column, str) for column in names):
+            raise TypeError(f"expected the column names of table {table!r}, got {names!r}")
+        keys.append((table, names))
+    return tuple(keys)
+
+
 class Admin:
     """Server-wide operations. See ``Client.admin``."""
 
@@ -1186,6 +1328,30 @@ class Admin:
         it is then in the cluster's archive, and the next connection to it
         has it restored on whichever server is given it."""
         _ok(self._call(codec.DETACH, name))
+
+    def create_sharded_database(self, name: str, password: str, shards: int) -> None:
+        """Asks a server of a cluster to make a database split into
+        ``shards`` shards, a power of two: each a database of its own
+        with this password, on that server until the cluster moves them
+        (``docs/SCALING.md``)."""
+        _ok(self._call(codec.CREATE_SHARDED, name, password, _shards(shards), False))
+
+    def create_sharded_database_if_not_exists(self, name: str, password: str, shards: int) -> None:
+        _ok(self._call(codec.CREATE_SHARDED, name, password, _shards(shards), True))
+
+    def shard_database(self, name: str, shards: int, tables: Union[Mapping[str, Iterable[str]], Iterable[Tuple[str, Iterable[str]]]] = ()) -> None:
+        """Asks a server of a cluster to make database ``name`` sharded
+        where it is, of at least ``shards`` shards, with nothing copied
+        and writes refused only for moments (``docs/SCALING.md``, section
+        7). A database that is not sharded names each of its tables in
+        ``tables`` with the columns it is split by, the first of its
+        primary key, or none for a reference table: a dict, such as
+        ``{"accounts": ["id"], "items": []}``, or (name, columns) pairs,
+        sent in their order. A table that may not be what that makes it
+        is refused by name, and nothing is changed. Of a sharded
+        database, ``tables`` is empty, and shards are split until there
+        are ``shards``."""
+        _ok(self._call(codec.SHARD_DATABASE, name, _shards(shards), _keys(tables)))
 
     def dump(self, out: Sink, databases: Sequence[str] = ()) -> int:
         """Writes a dump of the named databases, or of all of them when

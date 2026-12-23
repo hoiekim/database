@@ -952,23 +952,31 @@ def get_error(r: Reader) -> DbError:
 # --------------------------------------------------------------- messages
 
 #: The version of the protocol this client speaks.
-PROTOCOL_VERSION = 10
+PROTOCOL_VERSION = 11
 #: The largest frame either side accepts.
 MAX_FRAME = 256 * 1024 * 1024
 
 HELLO, PING, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, ROLLBACK_TO, RELEASE, QUERY = 1, 2, 3, 4, 5, 6, 7, 8, 9
 INSERT, UPDATE, DELETE, DDL, DESCRIBE, LOCK, UNLOCK, NOW, ADMIN = 10, 11, 12, 13, 14, 15, 16, 17, 18
-PREPARED, BEGIN_WITH, BATCH, EXPLAIN = 19, 20, 21, 22
+PREPARED, BEGIN_WITH, BATCH, EXPLAIN, SHARD = 19, 20, 21, 22, 23
 
 CREATE_TABLE, DROP_TABLE, ADD_COLUMN, DROP_COLUMN, CREATE_INDEX, DROP_INDEX = 1, 2, 3, 4, 5, 6
 
 CREATE_DATABASE, DROP_DATABASE, SET_PASSWORD, LIST_DATABASES, CHECKPOINT, CHECK, STATS = 1, 2, 3, 4, 5, 6, 7
 DUMP, RESTORE_BEGIN, RESTORE_CHUNK, RESTORE_END = 8, 9, 10, 11
 CREATE_ROLE, DROP_ROLE, SET_ROLE_PASSWORD, GRANT, REVOKE, LIST_ROLES = 12, 13, 14, 15, 16, 17
-BASE, ARCHIVE, RECOVER, HOLD, ATTACH, DETACH = 18, 19, 20, 21, 22, 23
+BASE, ARCHIVE, RECOVER, HOLD, ATTACH, DETACH, CREATE_SHARDED = 18, 19, 20, 21, 22, 23, 24
+#: The admin request ``Shard``, named apart from the request ``SHARD``.
+SHARD_DATABASE = 25
 
 #: A recovery's moment: the end of the history, a time, or a position.
 MOMENT_END, MOMENT_TIME, MOMENT_POSITION = 0, 1, 2
+
+#: What a sharded database is asked with ``SHARD``. Of what the protocol
+#: has there, this client sends the asking for its map (answered with the
+#: map as text: ``docs/PROTOCOL.md``, "The shard map") and the making of a
+#: table.
+SHARD_MAP, SHARD_CREATE_TABLE = 1, 2
 
 R_OK, R_HELLO, R_ROWS, R_TABLES, R_FLAG, R_TIME, R_NAMES, R_TEXT, R_CHUNK, R_ERROR = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 
@@ -1078,8 +1086,39 @@ def _put_admin(w: Writer, sub: int, args: Sequence[Any]) -> None:
         name, force = args
         w.text(name)
         w.flag(force)
+    elif sub == CREATE_SHARDED:
+        name, password, shards, if_not_exists = args
+        w.text(name)
+        w.text(password)
+        w.varint(_fits(shards, 0xFFFF_FFFF))
+        w.flag(if_not_exists)
+    elif sub == SHARD_DATABASE:
+        # ``tables`` is pairs of a table's name and the columns it is
+        # split by, none for a reference table, in the caller's order.
+        name, shards, tables = args
+        w.text(name)
+        w.varint(_fits(shards, 0xFFFF_FFFF))
+        w.varint(len(tables))
+        for table, columns in tables:
+            w.text(table)
+            w.texts(columns)
     else:
         raise ValueError(f"no admin request has the tag {sub}")
+
+
+def _put_shard(w: Writer, sub: int, args: Sequence[Any]) -> None:
+    w.u8(sub)
+    if sub == SHARD_MAP:
+        pass
+    elif sub == SHARD_CREATE_TABLE:
+        # ``key`` is how many of the primary key's first columns are the
+        # table's shard key: 0 for a reference table.
+        table, key, if_not_exists = args
+        put_table(w, table)
+        w.varint(_fits(key, 0xFFFF_FFFF))
+        w.flag(if_not_exists)
+    else:
+        raise ValueError(f"no request to a sharded database that this client sends has the tag {sub}")
 
 
 def _put_moment(w: Writer, moment: Tuple[int, ...]) -> None:
@@ -1170,6 +1209,8 @@ def put_request(w: Writer, req: ast.Request) -> None:
     elif kind == EXPLAIN:
         (statement,) = args
         put_request(w, statement)
+    elif kind == SHARD:
+        _put_shard(w, args[0], args[1:])
     else:
         raise ValueError(f"no request has the tag {kind}")
 

@@ -14,7 +14,7 @@ package database
 const Version = "0.2.0"
 
 // ProtocolVersion is the version of the protocol this client speaks.
-const ProtocolVersion = 10
+const ProtocolVersion = 11
 
 // MaxFrame is the largest frame either side accepts, in bytes.
 const MaxFrame = 256 * 1024 * 1024

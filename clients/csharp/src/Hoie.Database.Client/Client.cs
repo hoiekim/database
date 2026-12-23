@@ -326,6 +326,7 @@ public sealed class Transaction : Db, IAsyncDisposable
     private readonly SemaphoreSlim _turn = new(1, 1);
     private Lease? _lease;
     private volatile bool _conflicted;
+    private volatile bool _cameToSeveralShards;
     /// <summary>How to begin it, while it has not begun on the server: its first statement takes the begin along.</summary>
     private (TxnKind Kind, ulong LockWaitMs)? _pending;
 
@@ -355,6 +356,13 @@ public sealed class Transaction : Db, IAsyncDisposable
     /// </summary>
     public bool Conflicted => _conflicted;
 
+    /// <summary>
+    /// Whether the server has refused the transaction a second shard of a
+    /// sharded database, as the only writer of the first: nothing of it
+    /// took effect, and it can be run beside the other writers.
+    /// </summary>
+    internal bool CameToSeveralShards => _cameToSeveralShards;
+
     public bool Ended => Volatile.Read(ref _lease) is null;
 
     private static DbException EndedAlready() => new(ErrorCode.TransactionAborted, "the transaction has already ended");
@@ -370,6 +378,11 @@ public sealed class Transaction : Db, IAsyncDisposable
         catch (DbException e) when (e.Code == ErrorCode.Conflict)
         {
             _conflicted = true;
+            throw;
+        }
+        catch (DbException e) when (e.Code == ErrorCode.SeveralShards)
+        {
+            _cameToSeveralShards = true;
             throw;
         }
         finally
@@ -530,6 +543,13 @@ public sealed class Client : Db, IAsyncDisposable
     /// <summary>How long one request to take a named lock waits, so that a statement timeout cannot cut a longer wait.</summary>
     private const ulong LockSliceMillis = 5_000;
 
+    /// <summary>
+    /// How many runs in all <see cref="TransactionAsync{T}"/> gives a work
+    /// that spans the shards of a sharded database, which can be run only
+    /// beside the other writers, and so may conflict every time.
+    /// </summary>
+    private const int RunsAcrossShards = 24;
+
     private readonly Pool _pool;
 
     private Client(Config config, Connector? connector) => _pool = new Pool(config, connector);
@@ -566,11 +586,84 @@ public sealed class Client : Db, IAsyncDisposable
     }
 
     public override Task<Response> CallAsync(Request request, CancellationToken cancellationToken = default) =>
-        _pool.WithAsync(conn => conn.CallAsync(request, cancellationToken), cancellationToken);
+        SendAsync(request, conn => conn.CallAsync(request, cancellationToken), cancellationToken);
+
+    /// <summary>
+    /// Sends a request with <paramref name="call"/> on a connection of the
+    /// pool. Of a sharded database, a statement or a batch goes straight to
+    /// the shard that holds every row it names, if there is one.
+    /// </summary>
+    private Task<T> SendAsync<T>(Request request, Func<Conn, Task<T>> call, CancellationToken cancellationToken) =>
+        _pool.Sharded && request is Request.Query or Request.Insert or Request.Update or Request.Delete or Request.Prepared or Request.Batch
+            ? OnItsShardAsync(request, call, cancellationToken)
+            : _pool.WithAsync(call, cancellationToken);
+
+    /// <summary>
+    /// Sends a statement or a batch of a sharded database to the shard that
+    /// holds every row it names, or where there is no such shard to the
+    /// database itself.
+    /// </summary>
+    private async Task<T> OnItsShardAsync<T>(Request request, Func<Conn, Task<T>> call, CancellationToken cancellationToken)
+    {
+        Shards? shards = await _pool.ShardsAsync(cancellationToken).ConfigureAwait(false);
+        if (shards?.ShardFor(request) is uint shard)
+        {
+            try
+            {
+                return await shards.PoolOf(_pool, shard).WithAsync(call, cancellationToken).ConfigureAwait(false);
+            }
+            catch (DbException e) when (e.Code == ErrorCode.WrongShard)
+            {
+                // The map this client keeps is old: it is read again, and the
+                // statement, which the shard did not run, goes the long way
+                // this once.
+                await shards.ReadAgainAsync(_pool, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        return await _pool.WithAsync(call, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>Whether the server answers.</summary>
     public async Task PingAsync(CancellationToken cancellationToken = default) =>
         Ok(await CallAsync(new Request.Ping(), cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// In a sharded database: creates a table whose rows are split between
+    /// the shards by <paramref name="keyColumns"/>, the first columns of its
+    /// primary key. Rows that agree on them are in one shard, and a
+    /// statement that names them runs on that shard alone. Columns that are
+    /// not the first of the primary key, or none, are refused with
+    /// <see cref="ErrorCode.InvalidRequest"/> before anything is sent.
+    /// </summary>
+    public async Task CreateShardedTableAsync(TableDef def, IEnumerable<string> keyColumns, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(def);
+        ArgumentNullException.ThrowIfNull(keyColumns);
+        TableSpec spec = def.Spec;
+        string[] key = keyColumns.ToArray();
+        if (key.Length == 0 || !spec.PrimaryKey.Take(key.Length).SequenceEqual(key))
+        {
+            throw new DbException(
+                ErrorCode.InvalidRequest,
+                $"the shard key of table {TlsContext.Debugged(spec.Name)} is the first columns of its primary key {Listed(spec.PrimaryKey)}: not {Listed(key)}");
+        }
+        Ok(await CallAsync(new Request.Shard(new ShardRequest.CreateTable(spec, (uint)key.Length, false)), cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>Names as a message lists them: <c>["customer", "n"]</c>.</summary>
+    private static string Listed(IEnumerable<string> names) => "[" + string.Join(", ", names.Select(TlsContext.Debugged)) + "]";
+
+    /// <summary>
+    /// In a sharded database: creates a reference table, copied whole into
+    /// every shard. For small tables read beside the others and seldom
+    /// written: every statement finds it on its own shard, and a write to it
+    /// is made on all of them at once.
+    /// </summary>
+    public async Task CreateReferenceTableAsync(TableDef def, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(def);
+        Ok(await CallAsync(new Request.Shard(new ShardRequest.CreateTable(def.Spec, 0, false)), cancellationToken).ConfigureAwait(false));
+    }
 
     /// <summary>
     /// Closes the idle connections now, and the ones in use as they are
@@ -670,6 +763,13 @@ public sealed class Client : Db, IAsyncDisposable
     /// need no answers from each other, <see cref="BatchAsync"/> sends the
     /// whole transaction as one.)
     /// </para>
+    /// <para>
+    /// On a sharded database the only writer is one shard's. A work that is
+    /// refused when run as one, because it came to a second shard
+    /// (<see cref="ErrorCode.SeveralShards"/>), is run beside the other
+    /// writers again, after each conflict, until it has had 24 runs in all:
+    /// the conflict of the last is thrown.
+    /// </para>
     /// </remarks>
     public async Task<T> TransactionAsync<T>(Func<Transaction, Task<T>> work, CancellationToken cancellationToken = default)
     {
@@ -678,12 +778,35 @@ public sealed class Client : Db, IAsyncDisposable
         // conflicts: a second such run is not made, and of the first runs
         // only enough to notice when that is over.
         int? first = _pool.FirstRun();
-        for (int run = 0; run < Config.OptimisticRuns; run++)
+        // Whether the work spans the shards of a sharded database: its run
+        // as the only writer was refused for it. Every run after that is
+        // beside the others, whatever conflicts there have been.
+        bool spans = false;
+        for (int run = 0; ; run++)
         {
-            if (run == 0 ? first is null : _pool.Contended)
+            if (!spans && (run >= Config.OptimisticRuns || (run == 0 ? first is null : _pool.Contended)))
             {
-                break;
+                Transaction only = await BeginLaterAsync(TxnKind.Exclusive, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    T made = await work(only).ConfigureAwait(false);
+                    await only.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    return made;
+                }
+                // By what the transaction was told, not by what the work
+                // throws, which may be an exception of its own making.
+                catch when (only.CameToSeveralShards)
+                {
+                    spans = true;
+                    continue;
+                }
+                finally
+                {
+                    await only.AbandonAsync().ConfigureAwait(false);
+                }
             }
+            // The last run such a work is given: its conflict is the caller's.
+            bool last = spans && run >= RunsAcrossShards - 1;
             Transaction tx = await BeginLaterAsync(TxnKind.Optimistic, cancellationToken).ConfigureAwait(false);
             T value;
             try
@@ -694,7 +817,7 @@ public sealed class Client : Db, IAsyncDisposable
             {
                 bool conflicted = tx.Conflicted;
                 await tx.AbandonAsync().ConfigureAwait(false);
-                if (!conflicted)
+                if (!conflicted || last)
                 {
                     throw;
                 }
@@ -713,7 +836,7 @@ public sealed class Client : Db, IAsyncDisposable
                 }
                 return value;
             }
-            catch (DbException e) when (e.Code == ErrorCode.Conflict)
+            catch (DbException e) when (e.Code == ErrorCode.Conflict && !last)
             {
                 if (run == 0)
                 {
@@ -727,7 +850,6 @@ public sealed class Client : Db, IAsyncDisposable
                 await tx.AbandonAsync().ConfigureAwait(false);
             }
         }
-        return await ExclusiveAsync(work, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The same for work that gives nothing back.</summary>
@@ -907,7 +1029,8 @@ public sealed class Client : Db, IAsyncDisposable
         {
             return [];
         }
-        Response[] answers = await _pool.WithAsync(conn => conn.CallBatchAsync(new Request.Batch(batch.Items), statements, cancellationToken), cancellationToken).ConfigureAwait(false);
+        var request = new Request.Batch(batch.Items);
+        Response[] answers = await SendAsync(request, conn => conn.CallBatchAsync(request, statements, cancellationToken), cancellationToken).ConfigureAwait(false);
         return answers.Select(RowsOf).ToArray();
     }
 
@@ -1097,6 +1220,56 @@ public sealed class Admin
 
     public async Task CreateDatabaseIfNotExistsAsync(string name, string password, CancellationToken cancellationToken = default) =>
         Db.Ok(await CallAsync(new AdminRequest.CreateDatabase(name, password, true), cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// Asks a server of a cluster to make a database split into
+    /// <paramref name="shards"/> shards, a power of two from 1 to 1024: each
+    /// a database of its own with this password, given to a server of the
+    /// cluster when it is first asked for. A client connects to it by its
+    /// name as to any database, and makes its tables with
+    /// <see cref="Client.CreateShardedTableAsync"/> and
+    /// <see cref="Client.CreateReferenceTableAsync"/>.
+    /// </summary>
+    public Task CreateShardedDatabaseAsync(string name, string password, int shards, CancellationToken cancellationToken = default) =>
+        CreateShardedAsync(name, password, shards, false, cancellationToken);
+
+    /// <summary>The same unless a database of that name exists, which is left as it is.</summary>
+    public Task CreateShardedDatabaseIfNotExistsAsync(string name, string password, int shards, CancellationToken cancellationToken = default) =>
+        CreateShardedAsync(name, password, shards, true, cancellationToken);
+
+    private async Task CreateShardedAsync(string name, string password, int shards, bool ifNotExists, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(password);
+        if (shards < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(shards), $"{shards} is not a number of shards");
+        }
+        Db.Ok(await CallAsync(new AdminRequest.CreateSharded(name, password, (uint)shards, ifNotExists), cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// Asks a server of a cluster to make database <paramref name="name"/>
+    /// sharded where it is, of at least <paramref name="shards"/> shards,
+    /// with nothing copied and writes refused only for moments. A database
+    /// that is not sharded names each of its tables in
+    /// <paramref name="tables"/> with the columns it is split by, the first
+    /// of its primary key, or none for a reference table; a table that may
+    /// not be what that makes it is refused by name, and nothing is changed.
+    /// Of a sharded database, <paramref name="tables"/> is empty, and shards
+    /// are split until there are <paramref name="shards"/>.
+    /// </summary>
+    public async Task ShardDatabaseAsync(string name, int shards, IEnumerable<(string Table, IEnumerable<string> Columns)> tables, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(tables);
+        if (shards < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(shards), $"{shards} is not a number of shards");
+        }
+        (string, IReadOnlyList<string>)[] keys = tables.Select(t => (t.Table, (IReadOnlyList<string>)t.Columns.ToArray())).ToArray();
+        Db.Ok(await CallAsync(new AdminRequest.Shard(name, (uint)shards, keys), cancellationToken).ConfigureAwait(false));
+    }
 
     /// <summary>Removes a database and its files.</summary>
     public async Task DropDatabaseAsync(string name, CancellationToken cancellationToken = default) =>

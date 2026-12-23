@@ -63,6 +63,18 @@ class ErrorCode(IntEnum):
     #: A statement of a batch did not affect as many rows as the batch
     #: said it must (``Batch.expect``). Nothing of the batch took effect.
     UNMET = 24
+    #: A shard of a sharded database was sent a row whose shard key
+    #: another shard holds. Nothing was written. Only in answer to a
+    #: statement sent to a shard by its own name: a client of the database
+    #: that sends one to its shard and is answered so reads the shard map
+    #: again and sends the statement to the database, which takes it to
+    #: its shard.
+    WRONG_SHARD = 25
+    #: A transaction that is its shard's only writer (``exclusive``,
+    #: ``begin``) was sent a statement for a second shard of a sharded
+    #: database. The statement was not run. ``Client.transaction`` runs
+    #: its work again beside other writers, where it may span shards.
+    SEVERAL_SHARDS = 26
 
     @staticmethod
     def from_wire(number: int) -> "ErrorCode":

@@ -31,7 +31,9 @@ final class Pool {
     private final AtomicInteger begunContended = new AtomicInteger();
 
     final Config config;
-    private final Connector connector;
+    final Connector connector;
+    /** Whether a server has said the database is a sharded one. */
+    volatile boolean sharded;
     private final List<Conn> idle = new ArrayList<>();
     private SSLContext context;
     private final ReentrantLock lock = new ReentrantLock();
@@ -108,7 +110,11 @@ final class Pool {
                     lock.unlock();
                 }
                 if (conn == null) {
-                    return new Lease(this, new Conn(config, ctx, connector), gen);
+                    Conn opened = new Conn(config, ctx, connector);
+                    if (opened.sharded) {
+                        sharded = true;
+                    }
+                    return new Lease(this, opened, gen);
                 }
                 if (System.nanoTime() - conn.lastUsed > IDLE_CHECK_NANOS) {
                     try {

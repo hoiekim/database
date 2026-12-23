@@ -19,7 +19,7 @@ tls = ["dep:rustls", "dep:tokio-rustls"]
 # What an administrator of several servers asks of them: to hold a
 # database, to move one, to have one attached or let go. Off unless
 # asked for.
-cluster = []
+cluster = ["database-protocol/cluster"]
 # JSON passed in and read out as `serde_json::Value`, as well as this
 # crate's own `Json`: conversions both ways, for an application that
 # keeps its JSON in `serde_json`. Off unless asked for.

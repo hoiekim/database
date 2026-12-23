@@ -79,13 +79,19 @@ tables. The bytes on the wire are `docs/PROTOCOL.md`.
   fields of `Explained` and `RoleRights` are methods; a missing value
   that Rust has as `None`, such as the table of rights held on every
   table, is `null`.
-- **It greets the server with protocol version 10**, so it needs a
-  server that speaks it: one released with summary indexes
-  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the greeting with
+- **It greets the server with protocol version 11**, so it needs a
+  server that speaks it: one released with sharded databases
+  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the greeting with
   `ProtocolMismatch`, which `connect` (or a lazy client's first request)
   throws as a `DbException` of `ErrorCode.PROTOCOL_MISMATCH`; the client
   does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
+- **A transaction of a sharded database goes through the server the
+  client is connected to**, which sends each of its statements on to its
+  shard: one round trip more inside the cluster, where the Rust client
+  begins the transaction on each shard itself. A statement outside a
+  transaction that is for one shard goes straight to that shard, as in
+  the Rust client (below).
 - `serial(work)` begins a serial transaction on a directory held in the
   application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).
@@ -427,6 +433,67 @@ A server built with the cluster feature holds and moves databases:
   takes it from a server that is gone for good, at the price of what it
   committed since its last log file reached the archive.
 
+A cluster also holds sharded databases: one database to the
+application, at one URL, whose tables are split between shards
+(`docs/CLIENT.md`, "A sharded database").
+
+```java
+admin.admin().createShardedDatabase("shop", "<password>", 16);   // 16 shards: a power of two, from 1 to 1024
+Client db = Client.connect("database://shop:<password>@router:5454");
+db.createShardedTable(orders, List.of("customer"));               // split by the first column of its primary key
+db.createReferenceTable(items);                                   // copied whole into every shard
+```
+
+- `createShardedDatabase` is asked of a server of the cluster, with the
+  administrator's password. `createShardedDatabaseIfNotExists` leaves a
+  database of that name as it is.
+- `shardDatabase(name, shards, tables)` makes a database sharded where
+  it is, of at least `shards` shards, with nothing copied and writes
+  refused only for moments (`docs/SCALING.md`, section 7). Of a database
+  that is not sharded, each `ShardKey` of `tables` names one of its
+  tables with the columns it is split by, the first of its primary key,
+  or none for a reference table: `List.of(new ShardKey("accounts",
+  List.of("id")), new ShardKey("items", List.of()))`. A table that may
+  not be that is refused by name, and nothing is changed. Of a sharded
+  database, `shardDatabase(name, shards)` splits shards until there are
+  `shards`.
+- `createShardedTable(table, keyColumns)` takes the table's shard key:
+  the first column of its primary key, or the first several. Other
+  columns, or none, throw `DbException` with `ErrorCode.INVALID_REQUEST`
+  before anything is sent. The server refuses `createTable` on a sharded
+  database. Every other call is the one it is on any database, and
+  `docs/CLIENT.md` says what a statement or a transaction may do there.
+- `db.transaction(work)` may write on several shards. `exclusive` and
+  `begin()` are the only writer of one shard, and a statement of theirs
+  for a second is refused with `ErrorCode.SEVERAL_SHARDS`. Where
+  `transaction` has gone over to its run as the only writer
+  ("Transactions") and is refused so, it runs `work` beside the other
+  writers again, up to 24 runs in all, and then throws the last
+  conflict.
+- Where the server's greeting says the database is sharded, the client
+  reads its shard map once, with the tables, and from then on sends a
+  statement outside a transaction (`query`, `insert`, `update`,
+  `delete`, `execute` or `batch`) that names the shard key of every row
+  it is for, all in one shard, straight to that shard: shard `n` of
+  `shop` as the database `shop--<n>`, with the client's password, role,
+  options and TLS, on connections of its own opened when first needed.
+  It then costs what it costs on any database. A query that names no
+  way in (`planned()`), or the rows of an update or a delete, counts as
+  naming its shard key too where its filter is conditions joined by
+  `and` alone, each comparing a column of its table with a value of the
+  column's own type (or `isNull()`), and one says each column of the
+  shard key `eq` one value: such a filter fails on no row, so leaving
+  out the other shards' rows changes nothing. A statement that reads
+  only reference tables goes to any shard. Everything else, every
+  transaction included, goes through the server the client is connected
+  to, which sends it on. A value given for the shard key counts only if
+  it is of its column's own type (a `Long` or another integer for an int
+  column, never `"1"` or `1.0`); a statement given another goes to the
+  database itself. A shard that says the map is old
+  (`ErrorCode.WRONG_SHARD`) has run nothing: the client reads the map
+  again and sends the statement to the database itself that once. Any
+  other error is thrown, as on any connection, and nothing is sent twice.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -492,18 +559,25 @@ mvn verify
   server, describes it back as sent, and reads its totals after inserts,
   updates and deletes.
 - `ValuesTest`: Java values, URLs and rows, without a server.
-- `NewRequestsTest`: the requests of protocol versions 3 to 10, byte for
+- `NewRequestsTest`: the requests of protocol versions 3 to 11, byte for
   byte as `docs/PROTOCOL.md` gives them, the settings that came with
   them, and, against a transport that answers what each test says,
   prepared statements sent again when the server let them go, the
   retry loop, transactions begun with their first statement, and a
   move that fails at each step.
+- `ShardsTest`: the hash of a shard key, byte for byte as
+  `docs/PROTOCOL.md` gives it, the shard map read, the shard each kind
+  of statement goes to, and what a transport whose database is sharded
+  is sent: a statement for one shard on a connection to it, and after
+  `WRONG_SHARD` the map again and the statement, whole, to the database.
 - `IntegrationTest`: every kind of request against a real server, in the
   clear, under TLS with the certificates of `protocol/fixtures/tls` and
   with ones `Pki` makes as each test runs, by `openssl` (3.x) on the
   `PATH`, and over a Unix domain socket; roles made, granted and connected as; a
-  server with an archive; and holding, moving, letting go of and asking
-  for databases on servers started with a cluster of their own. Skipped
+  server with an archive; holding, moving, letting go of and asking for
+  databases on servers started with a cluster of their own; and a
+  sharded database on a server that is a cluster of one, with a statement
+  for one shard sent straight to it. Skipped
   if no server binary is found; `DATABASE_BIN` names one, and the tests
   fail if it is not there. A binary built without the cluster feature
   fails the tests of moves, saying so.

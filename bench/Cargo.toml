@@ -6,9 +6,19 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[lib]
+name = "database_bench"
+path = "src/lib.rs"
+
 [[bin]]
 name = "bench"
 path = "src/main.rs"
+
+# TPC-C, YCSB and a model of a cluster's order: a program of its own,
+# so that `bench`, which the benchmark guard runs, holds none of it.
+[[bin]]
+name = "bench-standard"
+path = "src/bin/bench-standard/main.rs"
 
 # Embedded SQLite as a target (`--only sqlite`). Off by default, because
 # it compiles SQLite's C source: an ordinary build of the workspace then
@@ -18,12 +28,19 @@ sqlite = ["dep:rusqlite"]
 # The benchmark's client under TLS (`BENCH_TLS=1`), against a server
 # built with the same feature.
 tls = ["database-client/tls"]
+# The `sharded` target of `bench-standard`: a database split into
+# shards over several of this server, built with its `cluster` feature.
+cluster = ["database-client/cluster"]
 
 [dependencies]
 database-client = { package = "hoie-database-client", path = "../clients/rust" }
 # The server as a library: the `embedded` target holds the database in
 # the benchmark's own process, as an application can (`Embedded`).
 database-server = { package = "hoie-database", path = "../server" }
+# The engine itself, for `bench-standard`'s model of the cluster's order
+# (`order.rs`).
+database-engine = { package = "hoie-database-engine", path = "../engine" }
+database-protocol = { package = "hoie-database-protocol", path = "../protocol" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
 tokio-postgres = "0.7"
 # What rqlite and libSQL's server are spoken to in.

@@ -1,7 +1,7 @@
 // What the client sends, and what it makes of the answers, with no server:
-// the bytes `docs/PROTOCOL.md` gives for the requests of versions 3 to 7,
-// and a transport that answers as a script says, to see which requests a
-// client sends when.
+// the bytes `docs/PROTOCOL.md` gives for the requests of versions 3 to 7
+// and of version 11, and a transport that answers as a script says, to
+// see which requests a client sends when.
 
 import Foundation
 import XCTest
@@ -35,6 +35,21 @@ private let byKeyHex = "09 01 74 00 01 00 01 01 01 16 00 01 01 16 00 00 00 00 00
 
 /// Statement 7 with the value 5, by its number alone.
 private let seven = Request.prepared(id: 7, statement: nil, params: [.int(5)])
+
+/// The table PROTOCOL.md splits by `customer`, the first column of its
+/// primary key.
+private func splitOrders() -> TableDef {
+    return TableDef("orders").column(ColumnDef("customer", .int)).column(ColumnDef("n", .int)).primaryKey(["customer", "n"])
+}
+
+private let splitOrdersHex = "06 6f 72 64 65 72 73 02 08 63 75 73 74 6f 6d 65 72 02 00 00 00 01 6e 02 00 00 00 02 08 63 75 73 74 6f 6d 65 72 01 6e 00 00 00 00"
+
+/// Its reference table.
+private func referenceItems() -> TableDef {
+    return TableDef("items").column(ColumnDef("id", .int)).primaryKey(["id"])
+}
+
+private let referenceItemsHex = "05 69 74 65 6d 73 01 02 69 64 02 00 00 00 01 02 69 64 00 00 00 00"
 
 final class RequestBytesTests: XCTestCase {
     private func same(_ request: Request, _ expected: String, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -118,6 +133,35 @@ final class RequestBytesTests: XCTestCase {
         try same(.admin(.hold("a")), "e8 07 12 15 01 61")
         try same(.admin(.attach("a", force: true)), "e8 07 12 16 01 61 01")
         try same(.admin(.detach("a")), "e8 07 12 17 01 61")
+    }
+
+    func testTheRequestsOfAShardedDatabase() throws {
+        try same(.admin(.createSharded("shop", password: "pw", shards: 64, ifNotExists: true)), "e8 07 12 18 04 73 68 6f 70 02 70 77 40 01")
+        try same(
+            .shard(.createTable(splitOrders().spec, key: 1, ifNotExists: false)),
+            """
+            e8 07 17 02
+            06 6f 72 64 65 72 73
+            02
+            08 63 75 73 74 6f 6d 65 72 02 00 00 00
+            01 6e 02 00 00 00
+            02 08 63 75 73 74 6f 6d 65 72 01 6e
+            00 00 00 00
+            01
+            00
+            """
+        )
+        try same(.shard(.createTable(referenceItems().spec, key: 0, ifNotExists: true)), "e8 07 17 02 " + referenceItemsHex + " 00 01")
+        // A number of shards past one byte is a varint, as every count is.
+        try same(.admin(.createSharded("a", password: "", shards: 1024, ifNotExists: false)), "e8 07 12 18 01 61 00 80 08 00")
+        // Made sharded where it is: a table split by a column, and a
+        // reference table, split by none.
+        try same(
+            .admin(.shard("shop", shards: 4, tables: [ShardKeys(table: "accounts", columns: ["id"]), ShardKeys(table: "items", columns: [])])),
+            "e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"
+        )
+        // Sharded already: no tables.
+        try same(.admin(.shard("shop", shards: 8, tables: [])), "e8 07 12 19 04 73 68 6f 70 08 00")
     }
 }
 
@@ -771,6 +815,8 @@ private func shapeOf(_ r: Reader) throws -> String {
 /// prepared statements a connection sent it.
 final class Scripted: KeepsStatements {
     private(set) var sent: [String] = []
+    /// Each request after the greeting, as it was sent.
+    private(set) var requests: [[UInt8]] = []
     private(set) var greetings = 0
     private let answer: (String) -> [Writer]
 
@@ -792,6 +838,7 @@ final class Scripted: KeepsStatements {
         }
         let what = try shape(payload)
         sent.append(what)
+        requests.append(payload)
         return answer(what).flatMap { framed($0) }
     }
 
@@ -1010,6 +1057,61 @@ final class ScriptedTests: XCTestCase {
         }
     }
 
+    /// On a sharded database the only writer of one shard is not the
+    /// only writer of two: a transaction refused a second shard in its
+    /// run as the only writer is run beside the others again.
+    func testARunRefusedASecondShardIsFollowedByRunsBesideTheOthers() throws {
+        // A server that refuses the only writer of a shard its second
+        // statement, as one for another shard, and answers each commit
+        // made beside the others with a conflict while `conflicting`.
+        var conflicting = true
+        func sharded() -> Scripted {
+            var kind = ""
+            return Scripted { what in
+                if what.hasPrefix("begin") {
+                    kind = what
+                }
+                if what == "query" && kind.hasPrefix("begin 1") {
+                    return [errorFrame(.severalShards, "this one has come to a second shard")]
+                }
+                if what == "commit" {
+                    return [conflicting ? errorFrame(.conflict, "changed meanwhile") : okFrame()]
+                }
+                return [what == "rollback" ? okFrame() : rowsFrame()]
+            }
+        }
+        var runs = 0
+        func work(_ tx: Transaction) throws -> Int {
+            runs += 1
+            _ = try tx.query(Query.table("t").planned())
+            _ = try tx.query(Query.table("t").planned())
+            return runs
+        }
+
+        // Beaten every time: two runs beside the others, one as the only
+        // writer, which is refused and undone, and then beside the others
+        // until 24 runs were made in all. The last conflict is the
+        // caller's.
+        let transport = sharded()
+        let db = try scriptedClient(transport)
+        XCTAssertThrowsError(try db.transaction(work)) { error in
+            XCTAssertEqual((error as? DbError)?.code, .conflict, "\(error)")
+        }
+        XCTAssertEqual(runs, 24)
+        XCTAssertEqual(runsAcrossShards, 24)
+        XCTAssertEqual(transport.begun, [2, 2, 1] + [UInt8](repeating: 2, count: 21))
+        XCTAssertEqual(Array(transport.sent[6..<9]), ["begin 1 query", "query", "rollback"])
+
+        // Sent to the write lock at once and refused there, it commits
+        // beside the others where nothing conflicts.
+        conflicting = false
+        runs = 0
+        let atOnce = sharded()
+        let alone = try scriptedClient(atOnce, optimisticRuns: 0)
+        XCTAssertEqual(try alone.transaction(work), 2)
+        XCTAssertEqual(atOnce.sent, ["begin 1 query", "query", "rollback", "begin 2 query", "query", "commit"])
+    }
+
     func testABatchHasOneResultForEachStatement() throws {
         var unmet = false
         let transport = Scripted { what in
@@ -1036,5 +1138,44 @@ final class ScriptedTests: XCTestCase {
         try db.ping()
         XCTAssertEqual(transport.sent, ["batch", "batch", "ping"])
         XCTAssertEqual(transport.greetings, 1)
+    }
+
+    func testATableOfAShardedDatabaseIsSentWithItsShardKeyOrRefusedHere() throws {
+        let transport = Scripted { _ in [okFrame()] }
+        var config = Config(host: "", port: 0, database: "shop")
+        config.poolSize = 1
+        // A second for each statement, as PROTOCOL.md's examples have it.
+        config.statementTimeout = 1
+        let db = try Client.lazy(config, connector: { transport })
+        // A shard key that is not the first columns of the primary key is
+        // refused before anything is sent.
+        let wrong: [[String]] = [[], ["n"], ["n", "customer"], ["customer", "n", "item"]]
+        for key in wrong {
+            XCTAssertThrowsError(try db.createShardedTable(splitOrders(), key: key), "\(key)") { error in
+                XCTAssertEqual((error as? DbError)?.code, .invalidRequest, "\(error)")
+            }
+        }
+        XCTAssertThrowsError(try db.createShardedTable(splitOrders(), key: ["n"])) { error in
+            XCTAssertEqual((error as? DbError)?.message, "the shard key of table \"orders\" is the first columns of its primary key [\"customer\", \"n\"]: not [\"n\"]")
+        }
+        XCTAssertEqual(transport.greetings, 0)
+        XCTAssertEqual(transport.sent, [])
+
+        try db.createShardedTable(splitOrders(), key: ["customer"])
+        try db.createShardedTable(splitOrders(), key: ["customer", "n"])
+        try db.createReferenceTable(referenceItems())
+        try db.admin.createShardedDatabase("shop", password: "pw", shards: 64)
+        try db.admin.createShardedDatabaseIfNotExists("shop", password: "pw", shards: 64)
+        try db.admin.shardDatabase("shop", shards: 4, tables: [("accounts", ["id"]), ("items", [])])
+        try db.admin.shardDatabase("shop", shards: 8, tables: [])
+        XCTAssertEqual(transport.requests.map { hex($0) }, [
+            spaced("e8 07 17 02 " + splitOrdersHex + " 01 00"),
+            spaced("e8 07 17 02 " + splitOrdersHex + " 02 00"),
+            spaced("e8 07 17 02 " + referenceItemsHex + " 00 00"),
+            spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 00"),
+            spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 01"),
+            spaced("e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"),
+            spaced("e8 07 12 19 04 73 68 6f 70 08 00"),
+        ])
     }
 }

@@ -79,12 +79,27 @@ rest; `ast.hpp` holds what the builders build, as plain data.
   cannot lose half of itself to the language's own logic.
 - **Builders do not change:** each method returns a new builder, so a
   query kept in a variable can be narrowed twice.
-- **It greets the server with protocol version 10** (`codec::PROTOCOL_VERSION`),
-  so it needs a server that speaks it: one released with summary indexes
-  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
+- **It greets the server with protocol version 11** (`codec::PROTOCOL_VERSION`),
+  so it needs a server that speaks it: one released with sharded databases
+  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
   greeting with `ProtocolMismatch`, which the connection throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
+- **A transaction of a sharded database goes through the server the
+  client is connected to**, which sends each of its statements on: one
+  round trip more inside the cluster, where the Rust client runs it on
+  the shards itself. Outside a transaction a statement for one shard
+  goes straight to it, as with the Rust client: told by the server's
+  greeting that the database is sharded, the client reads its shard map
+  (and its tables) once, and sends a query, insert, update, delete,
+  prepared statement or batch whose rows are all one shard's by their
+  shard key to that shard, as the database `shop--<n>` with the same
+  password, role, options and TLS; one that reads only reference tables
+  to any shard; and everything else to the server it is connected to.
+  A statement names its rows' shard by key ranges that fix the shard
+  key, by the rows it inserts, or, for a query of no way in (`planned`),
+  by a filter of `and`ed comparisons of its own columns with values of
+  their own types, one of which is the shard key `eq` one value.
 - `serial(work)` begins a serial transaction on a directory held in the
   application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).
@@ -126,6 +141,13 @@ a second run beside the others, and only one in eight is run beside them
 first, until those commit again: the client counts, per pool, how its
 first runs end. Only a conflict runs `work` again; any other error, the
 work's own included, is thrown once.
+
+On a sharded database `exclusive(work)` and `begin()` are on one shard:
+a statement of theirs for a second shard throws `ErrorCode::SeveralShards`.
+When `transaction`'s run as the only writer throws it, `work` is run
+beside the other writers again, and again after each conflict, until it
+commits or 24 runs were made in all; the last one's `Conflict` is then
+thrown.
 
 `transaction`, `exclusive(work)` and `read(work)` begin on the server
 with their first statement, in one request (`BeginWith`): a transaction
@@ -411,6 +433,41 @@ have the database and `detach(name)` to let it go to the cluster's
 archive. `hold`, and so `move_database`, need a server built with its
 `cluster` feature.
 
+A sharded database (`docs/CLIENT.md`, "A sharded database") is made on
+a server of a cluster, with the number of its shards, a power of two
+from 1 to 1024. A client connects to it by its name as to any other
+database, and makes each table with how it is split between the shards:
+
+```cpp
+admin.admin().create_sharded_database("shop", "secret", 16);   // or create_sharded_database_if_not_exists
+Client db = Client::connect("database://shop:secret@router:5454");
+db.create_sharded_table(orders, {"customer"});   // split by the first column of its primary key, or the first several
+db.create_reference_table(items);                // copied whole into every shard
+```
+
+Both are methods of `Client`. `create_table` is refused on a sharded
+database (`InvalidRequest`), and the other changes to tables are the
+same calls; `docs/CLIENT.md` says what else differs there. A shard key
+that is empty, or is not the first columns of the table's primary key,
+throws a `DbError` of code `InvalidRequest` before anything is sent.
+`ErrorCode::WrongShard` is what a shard answers when it is sent a row
+that is another shard's, as when the shards changed since the client
+read its map: the client then reads the map again and sends the
+statement to the database itself, that once, so only a client
+connected to a shard by the shard's own name (`shop--0`) is told so.
+
+`admin.admin().shard_database(name, shards, tables)` makes a database
+sharded where it is, of at least `shards` shards, with nothing copied
+and writes refused only for moments. Of one that is not sharded,
+`tables` names each of its tables with the columns it is split by, the
+first of its primary key, or none for a reference table; of one that is
+sharded already, `tables` is empty, and its shards are split until there
+are `shards`:
+
+```cpp
+admin.admin().shard_database("shop", 4, {{"accounts", {"id"}}, {"items", {}}});
+```
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -491,23 +548,38 @@ has no server to run against is reported as skipped.
   Among them the summary index of `tests/summary.hpp`, which is the
   golden vector `request.ddl.create_index.summary`: `integration.cpp`
   makes it on a server, describes it back as sent, and reads its totals
-  after inserts, updates and deletes.
+  after inserts, updates and deletes. The requests of a sharded
+  database, which have no golden vector, come out as `docs/PROTOCOL.md`
+  writes them byte by byte, from the codec and from the client's
+  methods, and a shard key that is not the first columns of the primary
+  key is refused before a connection is opened.
 - `tests/values.cpp`: values, URLs and rows, without a server.
+- `tests/shards.cpp`: the hash of a shard key and the shard map as
+  `docs/PROTOCOL.md` gives them, which shard each kind of statement is
+  for, and, against a sharded database played as a `Transport`, that a
+  statement for one shard is sent on a connection to that shard, and
+  that one refused with `WrongShard` is sent to the database itself
+  once the map is read again.
 - `tests/transport.cpp`: what a connection sends, seen by a server played
   by the test over a Unix domain socket: when a prepared statement goes
   with its text and when by its number, and that a transaction's
   beginning goes with its first statement that is sent, and not
   otherwise; and that the same server played as a `Transport`, as the
-  database held in a process is, is handed every statement whole.
+  database held in a process is, is handed every statement whole. Played
+  as a sharded database that refuses a transaction on two shards its run
+  as the only writer, it shows `transaction` running beside the others
+  again, 24 runs in all.
 - `tests/integration.cpp`: every kind of request against a real server,
   in the clear, under TLS with the certificates of
   `protocol/fixtures/tls` and over a Unix domain socket; connecting as a
-  role; the archive, holds, moves and two servers of a cluster.
+  role; the archive, holds, moves, two servers of a cluster, and a
+  sharded database on a cluster of one server, whose statements for one
+  shard go straight to it.
   Skipped if no server binary is found; `DATABASE_BIN` names
   one, and a test fails if it names one that is not there. The tests of
-  holds, moves and clusters are skipped when the binary was built
-  without `cluster`, and fail then with `DATABASE_TEST_CLUSTER` set, as
-  CI sets it. With
+  holds, moves, clusters and the sharded database are skipped when the
+  binary was built without `cluster`, and fail then with
+  `DATABASE_TEST_CLUSTER` set, as CI sets it. With
   `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory held
   in the test's process by `bindings/cpp`, but for those about what only
   a server has; CTest runs it so as `integration_embedded` when the

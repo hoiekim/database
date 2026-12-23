@@ -195,6 +195,9 @@ final class Conn {
     /// Whether the other end keeps prepared statements at all: a server
     /// does, the database held in this process does not.
     private var keepsStatements = true
+    /// Whether the server's answer to the greeting said the database is a
+    /// sharded one.
+    private(set) var sharded = false
     /// Set while a request has not left: from the moment it is asked for
     /// until its first byte is written. A request refused here (too
     /// large to send) leaves it set, and the server has seen nothing.
@@ -230,9 +233,10 @@ final class Conn {
         do {
             let hello = Request.hello(version: protocolVersion, database: config.greetingDatabase, password: config.password, client: config.name)
             let answer = try exchange(hello, deadline: deadline)
-            guard case .hello = answer else {
+            guard case .hello(_, let server) = answer else {
                 throw lost("unexpected answer to the greeting")
             }
+            sharded = server.hasSuffix(shardedSuffix)
         } catch {
             close()
             throw error
@@ -570,11 +574,58 @@ final class Pool {
     /// Counts the calls of `clear`: a connection leased before one is
     /// closed when it comes back.
     private var generation = 0
+    /// Whether a server has said that the database is a sharded one.
+    private var sharded = false
+    /// What the client keeps of the sharded database, once read: see
+    /// `shards`.
+    private var kept: Shards?
+    /// One reading of the shard map at a time.
+    private let reading = NSLock()
 
     init(_ config: Config, connector: Connector?) {
         self.config = config
         self.connector = connector
         self.free = Swift.max(1, config.poolSize)
+    }
+
+    /// The connections to another database, as this pool's are made: the
+    /// same address, password, role, options and TLS, or the same
+    /// connector.
+    func of(_ database: String) -> Pool {
+        var config = self.config
+        config.database = database
+        return Pool(config, connector: connector)
+    }
+
+    /// What the client keeps of the sharded database this pool is
+    /// connected to (Shards.swift), read from the server the first time it
+    /// is asked for: nil if no server has said that the database is one.
+    func shards() throws -> Shards? {
+        lock.lock()
+        let known = sharded
+        let found = kept
+        lock.unlock()
+        guard known else {
+            return nil
+        }
+        if let found = found {
+            return found
+        }
+        reading.lock()
+        defer {
+            reading.unlock()
+        }
+        lock.lock()
+        let meanwhile = kept
+        lock.unlock()
+        if let meanwhile = meanwhile {
+            return meanwhile
+        }
+        let read = try Shards.read(self)
+        lock.lock()
+        kept = read
+        lock.unlock()
+        return read
     }
 
     func acquire() throws -> Lease {
@@ -591,7 +642,13 @@ final class Pool {
                 let current = generation
                 lock.unlock()
                 guard let found = conn else {
-                    return Lease(self, try Conn(config, connector: connector), current)
+                    let made = try Conn(config, connector: connector)
+                    if made.sharded {
+                        lock.lock()
+                        sharded = true
+                        lock.unlock()
+                    }
+                    return Lease(self, made, current)
                 }
                 if monotonicSeconds() - found.lastUsed > idleCheckSeconds {
                     do {
@@ -626,15 +683,18 @@ final class Pool {
         }
     }
 
-    /// Closes the idle connections. Ones in use close when released.
+    /// Closes the idle connections, and those of the shards. Ones in use
+    /// close when released.
     func clear() {
         lock.lock()
         generation += 1
         let closing = idle
         idle = []
+        let shards = kept
         lock.unlock()
         for conn in closing {
             conn.close()
         }
+        shards?.clear()
     }
 }

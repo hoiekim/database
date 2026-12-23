@@ -407,6 +407,49 @@ impl Client {
         ok(self.call(Request::Ping).await?)
     }
 
+    /// In a sharded database: creates a table whose rows are split
+    /// between the shards by `key`, the first columns of its primary
+    /// key. Rows that agree on it are in one shard, and a statement
+    /// that names it runs on that shard alone.
+    #[cfg(feature = "cluster")]
+    pub async fn create_sharded_table<S: AsRef<str>>(&self, def: TableDef, key: impl IntoIterator<Item = S>) -> DbResult<()> {
+        let key: Vec<String> = key.into_iter().map(|column| column.as_ref().to_string()).collect();
+        if key.is_empty() || !def.primary_key.starts_with(&key) {
+            return Err(DbError::invalid(format!("the shard key of table {:?} is the first columns of its primary key {:?}: not {key:?}", def.name, def.primary_key)));
+        }
+        ok(self.call(Request::Shard(database_protocol::message::Shard::CreateTable { def, key: key.len() as u32, if_not_exists: false })).await?)
+    }
+
+    /// In a sharded database: creates a reference table, copied whole
+    /// into every shard. For small tables read beside the others and
+    /// seldom written: every statement finds it on its own shard, and a
+    /// write to it is made on all of them at once.
+    #[cfg(feature = "cluster")]
+    pub async fn create_reference_table(&self, def: TableDef) -> DbResult<()> {
+        ok(self.call(Request::Shard(database_protocol::message::Shard::CreateTable { def, key: 0, if_not_exists: false })).await?)
+    }
+
+    /// Sends a request that is answered in `answers` parts, and gives
+    /// them: what a server of a cluster asks another on behalf of a
+    /// connection of its own, whose every answer it passes on.
+    #[cfg(feature = "cluster")]
+    #[doc(hidden)]
+    pub async fn answers(&self, request: Request, answers: usize) -> DbResult<Vec<Response>> {
+        let mut conn = self.pool.acquire().await?;
+        conn.conn().call_batch(request, answers).await
+    }
+
+    /// A connection of its own for several requests in a row: what a
+    /// server of a cluster holds to another for a transaction of one of
+    /// its own connections.
+    #[cfg(feature = "cluster")]
+    #[doc(hidden)]
+    pub async fn keep(&self) -> DbResult<Kept> {
+        let mut conn = self.pool.acquire().await?;
+        conn.held = true;
+        Ok(Kept(std::sync::Mutex::new(conn)))
+    }
+
     /// Closes idle connections. The client can still be used and will
     /// reconnect.
     pub fn close(&self) {
@@ -440,6 +483,10 @@ impl Client {
     async fn begin_with(&self, kind: TxnKind) -> DbResult<Transaction> {
         let mut conn = self.pool.acquire().await?;
         let lock_wait_ms = self.pool.config.lock_wait.as_millis() as u64;
+        #[cfg(feature = "cluster")]
+        if let Some(shards) = self.pool.shards().await? {
+            return Ok(Transaction::across(crate::shards::Across::new(self.pool.clone(), shards.clone(), kind, lock_wait_ms)));
+        }
         ok(conn.conn().call(Request::Begin { kind, lock_wait_ms }).await?)?;
         conn.held = true;
         Ok(Transaction::on(conn, None))
@@ -451,7 +498,58 @@ impl Client {
     async fn begin_later(&self, kind: TxnKind) -> DbResult<Transaction> {
         let conn = self.pool.acquire().await?;
         let lock_wait_ms = self.pool.config.lock_wait.as_millis() as u64;
+        // In a sharded database a transaction begins on each shard its
+        // statements come to, and on none before.
+        #[cfg(feature = "cluster")]
+        if let Some(shards) = self.pool.shards().await? {
+            return Ok(Transaction::across(crate::shards::Across::new(self.pool.clone(), shards.clone(), kind, lock_wait_ms)));
+        }
         Ok(Transaction::on(conn, Some((kind, lock_wait_ms))))
+    }
+
+    /// `transaction`, in a sharded database. A transaction that came to
+    /// span shards cannot be the only writer of them all, so it is run
+    /// beside the others again for as long as it conflicts, some dozens
+    /// of times, and then fails with `ErrorCode::Conflict`. One that
+    /// stayed on one shard is run there as on any database.
+    #[cfg(feature = "cluster")]
+    async fn transaction_across<T, E, F, Fut>(&self, mut work: F) -> Result<T, E>
+    where
+        F: FnMut(Transaction) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: From<DbError>,
+    {
+        const RUNS_ACROSS: usize = 24;
+        let mut spanned = false;
+        for run in 0..RUNS_ACROSS {
+            if run >= self.pool.config.optimistic_runs && !spanned {
+                break;
+            }
+            if run > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(run.min(10) as u64)).await;
+            }
+            let tx = self.begin_later(TxnKind::Optimistic).await?;
+            let outcome = work(tx.clone()).await;
+            spanned = tx.spanned();
+            match outcome {
+                Ok(value) => match tx.commit().await {
+                    Ok(()) => return Ok(value),
+                    Err(e) if e.code == ErrorCode::Conflict => {}
+                    Err(e) => return Err(e.into()),
+                },
+                Err(e) => {
+                    let conflicted = tx.conflicted();
+                    let _ = tx.rollback().await;
+                    if !conflicted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if spanned {
+            return Err(DbError::new(ErrorCode::Conflict, "the transaction across shards conflicted with other commits every time it was run").into());
+        }
+        self.exclusive(work).await
     }
 
     /// Runs `work` in a writing transaction: commits if it returns `Ok`,
@@ -495,6 +593,10 @@ impl Client {
         Fut: Future<Output = Result<T, E>>,
         E: From<DbError>,
     {
+        #[cfg(feature = "cluster")]
+        if self.pool.is_sharded() {
+            return self.transaction_across(work).await;
+        }
         // Where conflicts are the rule, a run beside the others mostly
         // conflicts: a second such run is not made, and of the first
         // runs only enough to notice when that is over.
@@ -559,8 +661,14 @@ impl Client {
         if statements == 0 {
             return Ok(Vec::new());
         }
+        let request = Request::Batch(batch.items);
+        #[cfg(feature = "cluster")]
+        let request = match self.on_its_shard(Box::new(request), statements).await {
+            Ok(answers) => return answers?.into_iter().map(rows).collect(),
+            Err(request) => *request,
+        };
         let mut conn = self.pool.acquire().await?;
-        let answers = conn.conn().call_batch(Request::Batch(batch.items), statements).await?;
+        let answers = conn.conn().call_batch(request, statements).await?;
         answers.into_iter().map(rows).collect()
     }
 
@@ -725,8 +833,46 @@ impl Db for Client {
             },
             None => request,
         };
+        #[cfg(feature = "cluster")]
+        let request = match self.on_its_shard(request, 1).await {
+            Ok(answer) => return answer.map(|mut answers| answers.pop().expect("one answer was asked for")),
+            Err(request) => request,
+        };
         let mut conn = self.pool.acquire().await?;
         conn.conn().call_boxed(request).await
+    }
+}
+
+#[cfg(feature = "cluster")]
+impl Client {
+    /// Sends a statement or a batch of a sharded database straight to
+    /// the shard that holds every row it names, and gives its `answers`
+    /// answers. Gives the request back where there is no such shard, or
+    /// the database is not sharded: it then goes to the database itself.
+    async fn on_its_shard(&self, mut request: Box<Request>, answers: usize) -> Result<DbResult<Vec<Response>>, Box<Request>> {
+        if !matches!(*request, Request::Query(_) | Request::Insert(_) | Request::Update(_) | Request::Delete(_) | Request::Prepared { .. } | Request::Batch(_)) {
+            return Err(request);
+        }
+        let shards = match self.pool.shards().await {
+            Ok(Some(shards)) => shards,
+            Ok(None) => return Err(request),
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(shard) = shards.shard_for(&request) else { return Err(request) };
+        let mut conn = match shards.pool(&self.pool, shard).acquire().await {
+            Ok(conn) => conn,
+            Err(e) => return Ok(Err(e)),
+        };
+        match conn.conn().call_lent(&mut request, answers).await {
+            // The map this client keeps is old: it is read again, and
+            // the request, which the shard did not run, goes the long
+            // way this once.
+            Err(e) if e.code == ErrorCode::WrongShard => match shards.read_again(&self.pool).await {
+                Ok(()) => Err(request),
+                Err(e) => Ok(Err(e)),
+            },
+            answer => Ok(answer),
+        }
     }
 }
 
@@ -736,12 +882,19 @@ struct TxState {
     /// How to begin it, while it has not begun on the server: its first
     /// statement takes the begin along.
     pending: Option<(TxnKind, u64)>,
+    /// In a sharded database: the transaction as it is on each shard
+    /// it has come to, in place of `conn`. `None` once it has ended.
+    #[cfg(feature = "cluster")]
+    across: Option<Box<crate::shards::Across>>,
 }
 
 struct TxInner {
     state: Mutex<TxState>,
     /// Whether the server has said that the transaction conflicted.
     conflicted: AtomicBool,
+    /// Whether it has come to more than one shard of a sharded database.
+    #[cfg(feature = "cluster")]
+    spanned: AtomicBool,
 }
 
 /// An open transaction. Statements run through it see each other's
@@ -761,7 +914,31 @@ fn ended() -> DbError {
 
 impl Transaction {
     fn on(conn: PooledConn, pending: Option<(TxnKind, u64)>) -> Transaction {
-        Transaction { inner: Arc::new(TxInner { state: Mutex::new(TxState { conn: Some(conn), pending }), conflicted: AtomicBool::new(false) }) }
+        Transaction {
+            inner: Arc::new(TxInner {
+                state: Mutex::new(TxState {
+                    conn: Some(conn),
+                    pending,
+                    #[cfg(feature = "cluster")]
+                    across: None,
+                }),
+                conflicted: AtomicBool::new(false),
+                #[cfg(feature = "cluster")]
+                spanned: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// A transaction of a sharded database, which has begun nowhere.
+    #[cfg(feature = "cluster")]
+    fn across(across: crate::shards::Across) -> Transaction {
+        Transaction { inner: Arc::new(TxInner { state: Mutex::new(TxState { conn: None, pending: None, across: Some(Box::new(across)) }), conflicted: AtomicBool::new(false), spanned: AtomicBool::new(false) }) }
+    }
+
+    /// Whether the transaction has come to more than one shard.
+    #[cfg(feature = "cluster")]
+    fn spanned(&self) -> bool {
+        self.inner.spanned.load(Ordering::Relaxed)
     }
 
     /// Makes the transaction's changes permanent and visible. When this
@@ -776,6 +953,11 @@ impl Transaction {
 
     async fn finish(self, request: Request) -> DbResult<()> {
         let mut state = self.inner.state.lock().await;
+        #[cfg(feature = "cluster")]
+        if let Some(across) = state.across.take() {
+            let result = across.finish(matches!(request, Request::Commit)).await;
+            return self.inner.note(result.map(|()| Response::Ok)).map(|_| ());
+        }
         let mut conn = state.conn.take().ok_or_else(ended)?;
         if state.pending.take().is_some() {
             // It ran no statement, so it never began: there is nothing
@@ -792,7 +974,12 @@ impl Transaction {
     /// Whether the transaction was committed or rolled back already,
     /// through this handle or a clone of it.
     async fn has_ended(&self) -> bool {
-        self.inner.state.lock().await.conn.is_none()
+        let state = self.inner.state.lock().await;
+        #[cfg(feature = "cluster")]
+        if state.across.is_some() {
+            return false;
+        }
+        state.conn.is_none()
     }
 
     /// Whether the server has ended the transaction because a commit
@@ -835,7 +1022,15 @@ impl Db for Transaction {
 
     async fn call_boxed(&self, request: Box<Request>) -> DbResult<Response> {
         let mut state = self.inner.state.lock().await;
-        let TxState { conn, pending } = &mut *state;
+        #[cfg(feature = "cluster")]
+        if let Some(across) = &mut state.across {
+            let result = across.call(request).await;
+            if across.spans() {
+                self.inner.spanned.store(true, Ordering::Relaxed);
+            }
+            return self.inner.note(result);
+        }
+        let TxState { conn, pending, .. } = &mut *state;
         let conn = conn.as_mut().ok_or_else(ended)?;
         let begin = pending.take();
         let request = match begin {
@@ -893,6 +1088,29 @@ pub struct RoleRights {
     /// on every table, which every role is listed with, held or not.
     pub table: Option<String>,
     pub rights: Rights,
+}
+
+/// A connection kept for several requests in a row (`Client::keep`).
+/// Dropped, it is closed, and its server undoes what it held: unless it
+/// was `settled` after the last of them.
+///
+/// Behind a lock that is never waited for: whoever asks has it to
+/// itself, and the lock is what lets a task that holds one be shared.
+#[cfg(feature = "cluster")]
+#[doc(hidden)]
+pub struct Kept(std::sync::Mutex<crate::conn::PooledConn>);
+
+#[cfg(feature = "cluster")]
+impl Kept {
+    /// Sends a request that is answered in `answers` parts.
+    pub async fn ask(&mut self, request: Request, answers: usize) -> DbResult<Vec<Response>> {
+        self.0.get_mut().unwrap_or_else(|held| held.into_inner()).conn().call_batch(request, answers).await
+    }
+
+    /// The server holds nothing for it any more: it may serve others.
+    pub fn settled(mut self) {
+        self.0.get_mut().unwrap_or_else(|held| held.into_inner()).held = false;
+    }
 }
 
 /// The roles of a database. See `Client::roles`.
@@ -1113,6 +1331,34 @@ impl Admin<'_> {
     #[cfg(feature = "cluster")]
     pub async fn detach(&self, name: &str) -> DbResult<()> {
         ok(self.call(AdminRequest::Detach { name: name.into() }).await?)
+    }
+
+    /// Asks a server of a cluster to make a database split into `shards`
+    /// shards, a power of two: each a database of its own with this
+    /// password, on that server until the cluster moves them
+    /// (`docs/SCALING.md`).
+    #[cfg(feature = "cluster")]
+    pub async fn create_sharded_database(&self, name: &str, password: &str, shards: u32) -> DbResult<()> {
+        ok(self.call(AdminRequest::CreateSharded { name: name.into(), password: password.into(), shards, if_not_exists: false }).await?)
+    }
+
+    #[cfg(feature = "cluster")]
+    pub async fn create_sharded_database_if_not_exists(&self, name: &str, password: &str, shards: u32) -> DbResult<()> {
+        ok(self.call(AdminRequest::CreateSharded { name: name.into(), password: password.into(), shards, if_not_exists: true }).await?)
+    }
+
+    /// Asks a server of a cluster to make database `name` sharded where it
+    /// is, of at least `shards` shards, with nothing copied and writes
+    /// refused only for moments (`docs/SCALING.md`, section 7). A database
+    /// that is not sharded names each of its tables in `tables` with the
+    /// columns it is split by, the first of its primary key, or none for
+    /// a reference table; a table that may not be what that makes it is
+    /// refused by name, and nothing is changed. Of a sharded database,
+    /// `tables` is empty, and shards are split until there are `shards`.
+    #[cfg(feature = "cluster")]
+    pub async fn shard_database(&self, name: &str, shards: u32, tables: &[(&str, &[&str])]) -> DbResult<()> {
+        let tables = tables.iter().map(|(table, columns)| (table.to_string(), columns.iter().map(|column| column.to_string()).collect())).collect();
+        ok(self.call(AdminRequest::Shard { name: name.into(), shards, tables }).await?)
     }
 
     /// Writes a dump of the named databases, or of all of them when none

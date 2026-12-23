@@ -16,6 +16,7 @@
 #include <limits>
 #include <mutex>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -35,6 +36,7 @@
 #include "json.hpp"
 #include "summary.hpp"
 #include "../src/pool.hpp"
+#include "../src/shards.hpp"
 
 #if HOIE_DATABASE_TEST_TLS
 #include <netdb.h>
@@ -1838,6 +1840,172 @@ TEST(servers_of_a_cluster_hand_a_database_on) {
     // A server of no cluster has nothing to attach.
     DbError alone = CODE(InvalidRequest, harness::shared_server().admin().admin().attach("shop"));
     CHECK(contains(alone.message(), "not one of a cluster"));
+}
+
+TEST(a_sharded_database_is_one_database_to_its_client) {
+    // A binary without `cluster` would not start as one of a cluster.
+    harness::need_cluster(harness::shared_server());
+    harness::Options options;
+    options.archive = harness::temp_dir();
+    options.cluster = harness::temp_dir();
+    harness::Server& own = harness::own_server("sharded", options);
+    Client admin = own.admin();
+    admin.admin().create_sharded_database("shop", PASSWORD, 2);
+    CODE(AlreadyExists, admin.admin().create_sharded_database("shop", PASSWORD, 2));
+    admin.admin().create_sharded_database_if_not_exists("shop", PASSWORD, 2);
+    CHECK_EQ(admin.admin().list_databases(), std::vector<std::string>{"shop"});
+    Client db = Client::connect(own.config("shop"));
+
+    // A table says how it is split when it is made: by the first columns
+    // of its primary key, or not at all, a copy in every shard.
+    TableDef orders = TableDef("orders")
+                          .column(ColumnDef("customer", Type::Int))
+                          .column(ColumnDef("n", Type::Int))
+                          .column(ColumnDef("item", Type::Int))
+                          .primary_key({"customer", "n"});
+    TableDef items = TableDef("items").column(ColumnDef("id", Type::Int)).column(ColumnDef("price", Type::Int)).primary_key({"id"});
+    CODE(InvalidRequest, db.create_table(orders));
+    db.create_sharded_table(orders, {"customer"});
+    db.create_reference_table(items);
+    db.insert(Insert::into("items").columns({"id", "price"}).values({1, 10}).values({2, 20}));
+    std::vector<Value> customers;
+    for (std::int64_t customer = 1; customer <= 20; ++customer) {
+        customers.emplace_back(customer);
+        CHECK_EQ(db.insert(Insert::into("orders").set("customer", customer).set("n", 1).set("item", 1)).affected(), std::uint64_t{1});
+    }
+
+    // A query that names no shard key is answered by both shards, and its
+    // order and limit hold over the rows of both.
+    CHECK_EQ(sorted(db.query(Query::table("orders").planned()).column("customer")), customers);
+    CHECK_EQ(db.query(Query::table("orders").planned().order_by(col("customer").desc()).limit(3)).column("customer"), ints({20, 19, 18}));
+    // Each shard is a database of its own, which holds the orders of its
+    // customers and every item. Of two shards, customer 1 is in the first
+    // and customer 2 in the second.
+    Client first = Client::connect(own.config("shop--0"));
+    Client second = Client::connect(own.config("shop--1"));
+    CHECK(first.get("orders", {1, 1}).has_value());
+    CHECK(second.get("orders", {2, 1}).has_value());
+    CHECK_EQ(first.query(Query::table("orders").planned()).size() + second.query(Query::table("orders").planned()).size(), std::size_t{20});
+    CHECK_EQ(first.query(Query::table("items").planned()).size(), std::size_t{2});
+    CHECK_EQ(second.query(Query::table("items").planned()).size(), std::size_t{2});
+    // A shard takes no row that is another's.
+    CODE(WrongShard, second.insert(Insert::into("orders").set("customer", 1).set("n", 2).set("item", 1)));
+
+    // A transaction that writes in both shards takes effect in both or in
+    // neither.
+    const auto item = [&](std::int64_t customer) {
+        std::optional<Row> row = db.get("orders", {customer, 1});
+        if (!row) check::fail("no order of customer " + std::to_string(customer));
+        return (*row)["item"].get<std::int64_t>();
+    };
+    const auto set_item = [](std::int64_t customer, std::int64_t to) { return Update::table("orders").key({customer, 1}).set("item", to); };
+    db.transaction([&](Transaction& tx) {
+        CHECK_EQ(tx.update(set_item(1, 2)).affected(), std::uint64_t{1});
+        CHECK_EQ(tx.update(set_item(2, 2)).affected(), std::uint64_t{1});
+    });
+    CHECK_EQ(item(1), std::int64_t{2});
+    CHECK_EQ(item(2), std::int64_t{2});
+    CHECK_THROWS(std::runtime_error, db.transaction([&](Transaction& tx) {
+        tx.update(set_item(1, 1));
+        tx.update(set_item(2, 1));
+        throw std::runtime_error("changed my mind");
+    }));
+    CHECK_EQ(item(1), std::int64_t{2});
+    CHECK_EQ(item(2), std::int64_t{2});
+
+    // A transaction that is the only writer is on one shard: its statement
+    // for a second is refused, and nothing of it is kept.
+    CODE(SeveralShards, db.exclusive([&](Transaction& tx) {
+        tx.update(set_item(1, 3));
+        tx.update(set_item(2, 3));
+    }));
+    CHECK_EQ(item(1), std::int64_t{2});
+    CHECK_EQ(item(2), std::int64_t{2});
+    // `transaction`, refused so in its run as the only writer, which a
+    // client of no runs beside the others makes first, runs beside them
+    // after all, and commits in both shards.
+    Config at_once = own.config("shop");
+    at_once.optimistic_runs = 0;
+    Client alone = Client::connect(at_once);
+    int runs = 0;
+    alone.transaction([&](Transaction& tx) {
+        ++runs;
+        tx.update(set_item(1, 3));
+        tx.update(set_item(2, 3));
+    });
+    CHECK_EQ(runs, 2);
+    CHECK_EQ(item(1), std::int64_t{3});
+    CHECK_EQ(item(2), std::int64_t{3});
+
+    admin.admin().drop_database("shop");
+    CHECK(admin.admin().list_databases().empty());
+}
+
+// A statement of a sharded database that names its shard key goes
+// straight to its shard, on a connection to the shard's own database, and
+// is answered there as the database itself would answer it.
+TEST(a_statement_for_one_shard_goes_straight_to_it) {
+    harness::need_cluster(harness::shared_server());
+    harness::Options options;
+    options.archive = harness::temp_dir();
+    options.cluster = harness::temp_dir();
+    harness::Server& own = harness::own_server("sharded straight", options);
+    own.admin().admin().create_sharded_database("shop", PASSWORD, 4);
+    Client db = Client::connect(own.config("shop"));
+    db.create_sharded_table(TableDef("orders")
+                                .column(ColumnDef("customer", Type::Int))
+                                .column(ColumnDef("n", Type::Int))
+                                .column(ColumnDef("item", Type::Int))
+                                .primary_key({"customer", "n"}),
+                            {"customer"});
+    db.create_reference_table(TableDef("items").column(ColumnDef("id", Type::Int)).column(ColumnDef("price", Type::Int)).primary_key({"id"}));
+    db.insert(Insert::into("items").set("id", 1).set("price", 10));
+
+    // Customers 1 to 16 are in all four shards.
+    std::vector<Value> tens;
+    for (std::int64_t customer = 1; customer <= 16; ++customer) {
+        CHECK_EQ(db.insert(Insert::into("orders").set("customer", customer).set("n", 1).set("item", customer)).affected(), std::uint64_t{1});
+        tens.emplace_back(customer * 10);
+    }
+    const Prepared second(Insert::into("orders").set("customer", param(0)).set("n", 2).set("item", param(1)));
+    for (std::int64_t customer = 1; customer <= 16; ++customer) {
+        std::optional<Row> row = db.get("orders", {customer, 1});
+        CHECK(row.has_value());
+        CHECK_EQ((*row)["item"].get<std::int64_t>(), customer);
+        CHECK_EQ(db.update(Update::table("orders").key({customer, 1}).set("item", customer * 10)).affected(), std::uint64_t{1});
+        db.execute(second, {customer, 1});
+    }
+    std::vector<Rows> both = db.batch(Batch().add(Update::table("orders").key({7, 1}).set("item", 70)).add(Query::table("orders").range(KeyRange::eq({7}))));
+    CHECK_EQ(both.at(1).column("item"), ints({70, 1}));
+    CHECK_EQ(db.delete_(Delete::from("orders").key({7, 2})).affected(), std::uint64_t{1});
+    CHECK_EQ(db.query_one(Query::table("items").key({1}))["price"].get<std::int64_t>(), std::int64_t{10});
+
+    // Each shard was reached on a connection of its own, which waits in
+    // that shard's pool.
+    detail::Pool& whole = detail::Access::pool(db);
+    std::shared_ptr<detail::Shards> shards = whole.shards();
+    CHECK(shards != nullptr);
+    CHECK(shards->map()->bits == std::vector<std::uint8_t>({2, 2, 2, 2}));
+    std::set<std::uint32_t> reached;
+    for (std::int64_t customer = 1; customer <= 16; ++customer) reached.insert(shards->map()->shard_of({customer}).value());
+    CHECK_EQ(reached.size(), std::size_t{4});
+    for (const std::uint32_t shard : reached) CHECK(shards->pool(whole, shard)->idle_count() > 0);
+
+    // A query that names no way in, whose filter gives the shard key one
+    // value, goes to that key's shard: a client that has asked nothing
+    // else has a connection to that shard alone.
+    Client fresh = Client::connect(own.config("shop"));
+    CHECK_EQ(fresh.query(Query::table("orders").planned().filter(col("customer").eq(5)).order_by(col("n").asc())).column("item"), ints({50, 1}));
+    detail::Pool& freshly = detail::Access::pool(fresh);
+    std::shared_ptr<detail::Shards> seen = freshly.shards();
+    CHECK(seen != nullptr);
+    const std::uint32_t five = seen->map()->shard_of({5}).value();
+    for (std::uint32_t shard = 0; shard < 4; ++shard) CHECK_EQ(seen->pool(freshly, shard)->idle_count() > 0, shard == five);
+
+    // The database itself answers for all of it.
+    CHECK_EQ(db.query(Query::table("orders").planned().filter(col("n").eq(1)).order_by(col("customer").asc())).column("item"), tens);
+    CHECK_EQ(db.query(Query::table("orders").planned()).size(), std::size_t{31});
+    own.admin().admin().drop_database("shop");
 }
 
 // ---------------------------------------------------------------- restarts

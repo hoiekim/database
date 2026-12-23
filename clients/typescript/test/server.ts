@@ -4,7 +4,7 @@
 // The binary is `$DATABASE_BIN` if that is set, and otherwise
 // `target/debug/database` of this repository (`cargo build -p hoie-database
 // --features tls,cluster`, since the tests ask TLS of it, and a hold, a
-// move and a cluster's attach and detach). With
+// move, a cluster's attach and detach and a sharded database). With
 // neither there, the tests that need a server
 // are skipped; with `DATABASE_BIN` set to something that is not there,
 // they fail, so that CI cannot pass by testing nothing.

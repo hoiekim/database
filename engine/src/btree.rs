@@ -63,6 +63,72 @@ pub trait Pages {
     fn view(&self, id: PageId, read: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         read(&self.page(id)?)
     }
+
+    /// A page for a reader that comes to it once, as a reader of a
+    /// whole table comes to each of its leaves: a holder that keeps
+    /// what was read lately at hand for the next look keeps nothing of
+    /// this.
+    #[cfg(feature = "cluster")]
+    fn page_once(&self, id: PageId) -> Result<Page> {
+        self.page(id)
+    }
+
+    /// This holder as several threads may ask it at once, if they
+    /// may: one that only reads what is shared already. A reader of a
+    /// whole table then reads parts of it on threads of their own.
+    #[cfg(feature = "cluster")]
+    fn shared(&self) -> Option<&(dyn Pages + Sync)> {
+        None
+    }
+}
+
+/// Keys that cut the entries of a tree into runs, at most `most` of
+/// them: where its upper branches divide, so that each run is whole
+/// subtrees, read without any page of another run but those on the
+/// way down. The keys ascend, and a run begins at one and ends before
+/// the next. None for a tree whose root is a leaf, and none where the
+/// root's children are leaves unless `small` says so: such a tree is
+/// read sooner than it is cut.
+///
+/// The cuts are a matter of the tree's shape alone, so that what is
+/// worked out run by run, and put together in their order, is the
+/// same however many threads read them.
+#[cfg(feature = "cluster")]
+pub fn cuts<P: Pages + ?Sized>(pages: &P, root: PageId, most: usize, small: bool) -> Result<Vec<Vec<u8>>> {
+    if root == NO_PAGE || most < 2 {
+        return Ok(Vec::new());
+    }
+    let page = pages.page(root)?;
+    let top = Node::new(&page, root)?;
+    if top.is_leaf() {
+        return Ok(Vec::new());
+    }
+    // The root's own divisions, and under each those of its child,
+    // where the root has too few to go round.
+    let finer = top.len() < most;
+    let (mut keys, mut branches) = (Vec::new(), false);
+    for i in 0..top.len() {
+        if i > 0 {
+            keys.push(top.key(i).to_vec());
+        }
+        if finer || i == 0 {
+            let id = top.child(i);
+            let page = pages.page(id)?;
+            let child = Node::new(&page, id)?;
+            branches |= !child.is_leaf();
+            if finer && !child.is_leaf() {
+                keys.extend((1..child.len()).map(|j| child.key(j).to_vec()));
+            }
+        }
+    }
+    if !branches && !small {
+        return Ok(Vec::new());
+    }
+    if keys.len() >= most {
+        let all = keys.len() + 1;
+        keys = (1..most).map(|run| std::mem::take(&mut keys[run * all / most - 1])).collect();
+    }
+    Ok(keys)
 }
 
 pub trait PagesMut: Pages {
@@ -180,6 +246,19 @@ fn leaf_parts(cell: &[u8]) -> (&[u8], &[u8]) {
     let klen = get_varint(cell, &mut pos).unwrap_or(0) as usize;
     let vlen = get_varint(cell, &mut pos).unwrap_or(0) as usize;
     (&cell[pos..pos + klen], &cell[pos + klen..pos + klen + vlen])
+}
+
+/// A count at `pos` of a cell, and where what follows it starts: as
+/// `get_varint` reads it, without a call for one of a byte or two, which
+/// the lengths of nearly every key and row are.
+#[cfg(feature = "cluster")]
+#[inline(always)]
+fn short_count(cell: &[u8], mut pos: usize) -> (usize, usize) {
+    match (cell.get(pos), cell.get(pos + 1)) {
+        (Some(one), _) if *one < 0x80 => (usize::from(*one), pos + 1),
+        (Some(low), Some(high)) if *high < 0x80 => (usize::from(low & 0x7f) | usize::from(*high) << 7, pos + 2),
+        _ => (get_varint(cell, &mut pos).unwrap_or(0) as usize, pos),
+    }
 }
 
 fn branch_key(cell: &[u8]) -> &[u8] {
@@ -876,11 +955,20 @@ pub struct Scan {
     /// cell the scan is at or went down through. Empty when the scan is
     /// off either end.
     path: Vec<(Page, usize)>,
+    /// The leaf after the scan's own, where `rest_of_leaf` has asked
+    /// for it ahead.
+    #[cfg(feature = "cluster")]
+    ahead: Option<(PageId, Page)>,
 }
 
 impl Scan {
     pub fn new(root: PageId) -> Scan {
-        Scan { root, path: Vec::new() }
+        Scan {
+            root,
+            path: Vec::new(),
+            #[cfg(feature = "cluster")]
+            ahead: None,
+        }
     }
 
     pub fn valid(&self) -> bool {
@@ -898,6 +986,90 @@ impl Scan {
 
     pub fn value(&self) -> Option<&[u8]> {
         self.leaf().map(|(node, i)| node.value(i))
+    }
+
+    /// The values of the entries from the scan's own to the last of its
+    /// leaf, or to the last whose key is below `end`: where each lies
+    /// in the leaf's page, which is returned. The scan is then at the
+    /// next leaf's first entry, or nowhere if `end` was come to. `None`
+    /// when the scan is nowhere. For a reader of every entry of a run:
+    /// `key`, `value` and `next` find the leaf and the entry's bounds
+    /// again for each.
+    #[cfg(feature = "cluster")]
+    pub fn rest_of_leaf<P: Pages + ?Sized>(&mut self, pages: &P, end: Option<&[u8]>, values: &mut Vec<(u32, u32)>) -> Result<Option<Page>> {
+        values.clear();
+        let Some((page, at)) = self.path.last_mut() else { return Ok(None) };
+        let node = Node { page };
+        let mut ended = false;
+        // Where each entry lies is two bytes of the page's head.
+        for offset in page[HEADER..HEADER + 2 * node.len()].chunks_exact(2).skip(*at) {
+            let offset = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
+            let cell = &page[offset..];
+            let (klen, pos) = short_count(cell, 0);
+            let (vlen, pos) = short_count(cell, pos);
+            let value = offset + pos + klen;
+            if value + vlen > page.len() {
+                return Err(Error::corrupt("an entry runs past its page"));
+            }
+            if end.is_some_and(|end| &page[offset + pos..value] >= end) {
+                ended = true;
+                break;
+            }
+            values.push((value as u32, (value + vlen) as u32));
+        }
+        let page = page.clone();
+        if ended {
+            self.path.clear();
+        } else {
+            self.next_leaf(pages)?;
+        }
+        Ok(Some(page))
+    }
+
+    /// Moves from a leaf that has been read to its end to the first
+    /// entry of the next, and asks for the leaf after that one: a leaf
+    /// is some hundred lines of memory that nothing else has touched
+    /// lately, and what is asked for now has arrived by the time the
+    /// leaf between is read.
+    #[cfg(feature = "cluster")]
+    fn next_leaf<P: Pages + ?Sized>(&mut self, pages: &P) -> Result<()> {
+        let ahead = self.ahead.take();
+        // The leaves under one branch are come to by their numbers
+        // there. Past a branch's last, `next` finds the way.
+        if let [.., (parent, at), _] = &self.path[..] {
+            let (branch, at) = (Node { page: parent }, *at + 1);
+            if at < branch.len() {
+                let id = branch.child(at);
+                let page = match ahead {
+                    Some((asked, page)) if asked == id => page,
+                    _ => pages.page_once(id)?,
+                };
+                if Node::new(&page, id)?.is_leaf() {
+                    if at + 1 < branch.len() {
+                        let id = branch.child(at + 1);
+                        if let Ok(page) = pages.page_once(id) {
+                            #[cfg(target_arch = "x86_64")]
+                            for line in page.chunks(64) {
+                                // SAFETY: a prefetch reads and writes
+                                // nothing the program can see, whatever
+                                // address it is given, and every x86-64
+                                // processor has the instruction.
+                                unsafe { std::arch::x86_64::_mm_prefetch(line.as_ptr().cast(), std::arch::x86_64::_MM_HINT_T0) };
+                            }
+                            self.ahead = Some((id, page));
+                        }
+                    }
+                    let depth = self.path.len();
+                    self.path[depth - 2].1 = at;
+                    self.path[depth - 1] = (page, 0);
+                    return Ok(());
+                }
+            }
+        }
+        if let Some((_, at)) = self.path.last_mut() {
+            *at = usize::MAX - 1;
+        }
+        self.next(pages)
     }
 
     fn descend<P: Pages + ?Sized>(&mut self, pages: &P, mut id: PageId, pick: &dyn Fn(Node) -> usize) -> Result<()> {
@@ -1044,6 +1216,12 @@ impl<'p, P: Pages + ?Sized> Cursor<'p, P> {
 
     pub fn next(&mut self) -> Result<()> {
         self.scan.next(self.pages)
+    }
+
+    /// See `Scan::rest_of_leaf`.
+    #[cfg(feature = "cluster")]
+    pub fn rest_of_leaf(&mut self, end: Option<&[u8]>, values: &mut Vec<(u32, u32)>) -> Result<Option<Page>> {
+        self.scan.rest_of_leaf(self.pages, end, values)
     }
 
     pub fn prev(&mut self) -> Result<()> {
@@ -1263,6 +1441,115 @@ pub(crate) mod tests {
             }
             assert_eq!(root, NO_PAGE);
             assert!(p.pages.is_empty());
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_leaf_at_a_time_reads_the_entries_an_entry_at_a_time_does() {
+        use std::ops::Bound;
+        for seed in 0..6 {
+            let mut rng = Rng::new(seed);
+            let mut p = MemPages::new();
+            let (mut root, mut model) = (NO_PAGE, BTreeMap::new());
+            for _ in 0..[0, 3, 400, 4000, 4000, 4000][seed as usize] {
+                let (key, value) = (random_key(&mut rng, 5000), random_value(&mut rng));
+                root = put(&mut p, root, &key, &value).unwrap().0;
+                model.insert(key, value);
+            }
+            // One scan for every run: it has asked for a leaf ahead of
+            // where it was, and is then somewhere else.
+            let mut scan = Scan::new(root);
+            let mut values = Vec::new();
+            for _ in 0..80 {
+                let start = (!rng.chance(4)).then(|| random_key(&mut rng, 5000));
+                let end = (!rng.chance(3)).then(|| random_key(&mut rng, 5000));
+                match &start {
+                    Some(key) => scan.seek(&p, key).unwrap(),
+                    None => scan.first(&p).unwrap(),
+                }
+                let mut read = Vec::new();
+                while let Some(page) = scan.rest_of_leaf(&p, end.as_deref(), &mut values).unwrap() {
+                    read.extend(values.iter().map(|(from, to)| page[*from as usize..*to as usize].to_vec()));
+                }
+                let run = (start.clone().map_or(Bound::Unbounded, Bound::Included), end.clone().map_or(Bound::Unbounded, Bound::Excluded));
+                let expected: Vec<Vec<u8>> = if start.is_some() && end.is_some() && start >= end { Vec::new() } else { model.range(run).map(|(_, value)| value.clone()).collect() };
+                assert_eq!(read, expected, "from {start:?} to {end:?}");
+            }
+        }
+    }
+
+    // A tree is cut where its branches divide: into no more runs than
+    // asked for, each key of the tree in one run and no other, and into
+    // none where it is a leaf, or leaves under one branch unless a tree
+    // that small is asked to be cut.
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_tree_is_cut_into_runs_that_hold_each_of_its_entries_once() {
+        for (seed, entries) in [(0u64, 0), (1, 3), (2, 400), (3, 4_000), (4, 60_000)] {
+            let mut rng = Rng::new(seed);
+            let mut p = MemPages::new();
+            let (mut root, mut model) = (NO_PAGE, BTreeMap::new());
+            for _ in 0..entries {
+                let (key, value) = (random_key(&mut rng, 80_000), random_value(&mut rng));
+                root = put(&mut p, root, &key, &value).unwrap().0;
+                model.insert(key, value);
+            }
+            let leaves = |from: Option<&[u8]>, to: Option<&[u8]>| {
+                let (mut scan, mut values, mut read) = (Scan::new(root), Vec::new(), 0usize);
+                match from {
+                    Some(key) => scan.seek(&p, key).unwrap(),
+                    None => scan.first(&p).unwrap(),
+                }
+                while scan.rest_of_leaf(&p, to, &mut values).unwrap().is_some() {
+                    read += values.len();
+                }
+                read
+            };
+            let depth = {
+                let (mut at, mut depth) = (root, 0);
+                while at != NO_PAGE {
+                    let page = p.page(at).unwrap();
+                    let node = Node::new(&page, at).unwrap();
+                    depth += 1;
+                    at = if node.is_leaf() { NO_PAGE } else { node.child(0) };
+                }
+                depth
+            };
+            // Where the tree divides, two levels down: under its root,
+            // and under each branch that the root has for a child.
+            let divisions = match root {
+                NO_PAGE => 0,
+                _ => {
+                    let page = p.page(root).unwrap();
+                    let top = Node::new(&page, root).unwrap();
+                    let under = |i: usize| {
+                        let page = p.page(top.child(i)).unwrap();
+                        let child = Node::new(&page, top.child(i)).unwrap();
+                        if child.is_leaf() { 1 } else { child.len() }
+                    };
+                    if top.is_leaf() { 0 } else { (0..top.len()).map(under).sum::<usize>() - 1 }
+                }
+            };
+            for most in [1, 2, 5, 64, 1_000] {
+                for small in [false, true] {
+                    let cut = cuts(&p, root, most, small).unwrap();
+                    let wanted = most > 1 && (depth > 2 || (small && depth == 2));
+                    assert_eq!(!cut.is_empty(), wanted, "{entries} entries, a tree {depth} deep, {most} runs at most, small: {small}");
+                    assert!(cut.len() < most.max(1) && cut.windows(2).all(|pair| pair[0] < pair[1]), "{entries} entries, {most} runs: {} cuts", cut.len());
+                    // As many runs as were asked for, where the tree
+                    // divides so often, and else one for each division.
+                    if wanted {
+                        assert_eq!(cut.len(), divisions.min(most - 1), "{entries} entries, {most} runs at most");
+                    }
+                    let mut bounds: Vec<Option<&[u8]>> = vec![None];
+                    bounds.extend(cut.iter().map(|key| Some(&key[..])));
+                    bounds.push(None);
+                    let in_runs: Vec<usize> = bounds.windows(2).map(|run| leaves(run[0], run[1])).collect();
+                    assert_eq!(in_runs.iter().sum::<usize>(), model.len(), "{entries} entries, {most} runs: {in_runs:?}");
+                    assert!(cut.is_empty() || in_runs.iter().all(|run| *run > 0), "a run of nothing: {in_runs:?}");
+                }
+            }
         }
     }
 

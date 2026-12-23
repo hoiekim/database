@@ -70,6 +70,18 @@ enum class ErrorCode : std::uint8_t {
     /// said it must. Only in answer to a request this client does not
     /// send (protocol version 3).
     Unmet = 24,
+    /// A shard of a sharded database was sent a row whose shard key
+    /// another shard holds, and wrote nothing. Only in answer to a
+    /// statement sent to a shard by the shard's own name: this client
+    /// sends the statements of a sharded database to the database, which
+    /// finds their shard (protocol version 11).
+    WrongShard = 25,
+    /// An exclusive transaction of a sharded database was sent a statement
+    /// for a second shard: a transaction that is the only writer is on one
+    /// shard. The statement was not run. `Client::transaction`, refused so
+    /// in its run as the only writer, runs its work beside the other
+    /// writers again, where it may span shards (protocol version 11).
+    SeveralShards = 26,
 };
 
 /// The code a number on the wire stands for. One this version does not

@@ -144,6 +144,9 @@ function check(config: Config): void {
 /** What stands between a database's name and a role's in the greeting: `shop/reader`. */
 const ROLE_SEPARATOR = "/";
 
+/** What the server's name in its answer to the greeting ends in, on a connection to a sharded database. */
+const SHARDED = " (sharded)";
+
 /** What the greeting names: the database, and the role after it if the connection is a role's. */
 function greetingDatabase(config: Config): string {
   return config.role == null ? config.database : `${config.database}${ROLE_SEPARATOR}${config.role}`;
@@ -430,6 +433,8 @@ export class Conn {
    * database where it now is.
    */
   gone = false;
+  /** Whether the server's answer to the greeting said the database is a sharded one. */
+  sharded = false;
   lastUsed = Date.now();
 
   /**
@@ -490,7 +495,8 @@ export class Conn {
     try {
       const hello: ast.Request = { kind: "hello", version: PROTOCOL_VERSION, database: greetingDatabase(config), password: config.password, client: config.name };
       const [answer] = await conn.exchange(hello, 1, Date.now() + config.connectTimeout * 1000);
-      if (answer!.kind !== "hello") throw lost("unexpected answer to the greeting");
+      if (answer?.kind !== "hello") throw lost("unexpected answer to the greeting");
+      conn.sharded = answer.server.endsWith(SHARDED);
       return conn;
     } catch (e) {
       conn.close();
@@ -818,6 +824,8 @@ export class Pool {
   private conflicts = 0;
   /** How many transactions began while the pool found the database contended: every `PROBE_EVERY`th of them still begins optimistically. */
   private begunContended = 0;
+  /** Whether a server has said that the database is a sharded one (`shards.ts`). */
+  sharded = false;
 
   /** With a `connector`, the connections are the ones it opens and the address in `config` is not used. */
   constructor(
@@ -832,6 +840,11 @@ export class Pool {
     check(this.config);
     if (this.config.tls) this.context ??= tlsContext(this.config.tls);
     return Conn.open(this.config, this.context);
+  }
+
+  /** Connections to the database `database`, made as this pool's are: to the same server, as the same role, with the same settings. */
+  another(database: string): Pool {
+    return new Pool({ ...this.config, database }, this.connector);
   }
 
   /**
@@ -864,7 +877,9 @@ export class Pool {
         const conn = this.idle.pop();
         if (!conn) {
           const generation = this.generation;
-          return new Lease(this, await this.open(), generation);
+          const opened = await this.open();
+          if (opened.sharded) this.sharded = true;
+          return new Lease(this, opened, generation);
         }
         // The server closed it while it waited (a restart, say).
         if (conn.broken) {

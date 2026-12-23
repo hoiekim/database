@@ -111,6 +111,9 @@ pub fn parse_position(text: &str) -> Option<(u64, u64)> {
 pub struct Archive {
     vfs: Arc<dyn Vfs>,
     dir: PathBuf,
+    /// Whether the log files it is given are kept packed (`packed.rs`).
+    #[cfg(feature = "cluster")]
+    packs: bool,
 }
 
 impl std::fmt::Debug for Archive {
@@ -129,7 +132,7 @@ pub fn history_name(name: &str, uuid: &[u8; 16]) -> String {
 /// The name and uuid a history's directory is named by.
 pub fn parse_history(history: &str) -> Option<(&str, [u8; 16])> {
     let (name, hex) = history.rsplit_once('.')?;
-    if hex.len() != 32 || !hex.is_ascii() || crate::engine::check_database_name(name).is_err() {
+    if hex.len() != 32 || !hex.is_ascii() || crate::engine::check_stored_name(name).is_err() {
         return None;
     }
     let mut uuid = [0u8; 16];
@@ -139,7 +142,7 @@ pub fn parse_history(history: &str) -> Option<(&str, [u8; 16])> {
     Some((name, uuid))
 }
 
-fn base_file(generation: u64) -> String {
+pub(crate) fn base_file(generation: u64) -> String {
     format!("base-{generation:010}")
 }
 
@@ -152,6 +155,18 @@ fn log_file(generation: u64) -> String {
 pub struct Listing {
     pub bases: Vec<u64>,
     pub logs: Vec<u64>,
+    /// Its layers, each by the first and the last checkpoint it holds
+    /// the pages of, and how many pages (`layer.rs`).
+    #[cfg(feature = "cluster")]
+    pub layers: Vec<crate::layer::Named>,
+    /// The history it carries on, and the log file of that one it
+    /// begins at, if it was taken up from another's pages.
+    #[cfg(feature = "cluster")]
+    pub from: Option<(u64, String)>,
+    /// The histories that carry this one on and have yet to say they need
+    /// it no more: two, of a shard that was split (`layer.rs`).
+    #[cfg(feature = "cluster")]
+    pub carried: Vec<String>,
 }
 
 impl Listing {
@@ -159,7 +174,19 @@ impl Listing {
     /// base that is not there. `None` without a base, since log files
     /// apply to nothing then.
     pub fn next(&self) -> Option<u64> {
+        #[cfg(not(feature = "cluster"))]
         let mut next = *self.bases.last()?;
+        // A history that carries on another's pages begins with its
+        // first layer, which made them its own: at the log file that
+        // follows it. That is the file it took the pages up at, or a
+        // later one where commits of a copy of the other's log were
+        // applied to them first, and are in that layer.
+        #[cfg(feature = "cluster")]
+        let mut next = match (self.bases.last(), &self.from) {
+            (Some(base), _) => *base,
+            (None, Some((taken_at, _))) => self.layers.first().map_or(*taken_at, |(first, ..)| *first),
+            (None, None) => return None,
+        };
         while self.logs.binary_search(&next).is_ok() {
             next += 1;
         }
@@ -209,14 +236,33 @@ fn damaged(what: String) -> Error {
 
 impl Archive {
     pub fn new(vfs: Arc<dyn Vfs>, dir: &Path) -> Archive {
-        Archive { vfs, dir: dir.to_path_buf() }
+        Archive {
+            vfs,
+            dir: dir.to_path_buf(),
+            #[cfg(feature = "cluster")]
+            packs: false,
+        }
+    }
+
+    /// The same, keeping the log files it is given packed or not: for
+    /// a server that gives it its pages as well, whose archive a build
+    /// without `cluster` could not use anyway (`packed.rs`).
+    #[cfg(feature = "cluster")]
+    pub fn packing(mut self, packs: bool) -> Archive {
+        self.packs = packs;
+        self
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    fn history_dir(&self, history: &str) -> PathBuf {
+    #[cfg(feature = "cluster")]
+    pub(crate) fn vfs(&self) -> &dyn Vfs {
+        &*self.vfs
+    }
+
+    pub(crate) fn history_dir(&self, history: &str) -> PathBuf {
         self.dir.join(history)
     }
 
@@ -247,17 +293,28 @@ impl Archive {
                 listing.bases.push(generation);
             } else if let Some(generation) = file.strip_prefix("wal-").and_then(|g| g.parse().ok()) {
                 listing.logs.push(generation);
+            } else {
+                #[cfg(feature = "cluster")]
+                if let Some(layer) = crate::layer::parse_layer(&file) {
+                    listing.layers.push(layer);
+                } else if let Some(from) = crate::layer::parse_from(&file) {
+                    listing.from = Some(from);
+                } else if let Some(child) = file.strip_prefix(crate::layer::CARRIED).filter(|child| parse_history(child).is_some()) {
+                    listing.carried.push(child.to_string());
+                }
             }
         }
         listing.bases.sort_unstable();
         listing.logs.sort_unstable();
+        #[cfg(feature = "cluster")]
+        listing.layers.sort_unstable();
         Ok(listing)
     }
 
     /// Writes one file of a history, so that it is there whole or not at
     /// all: under another name, synced, then renamed, and the directory
     /// synced.
-    fn put(&self, history: &str, name: &str, write: &mut dyn FnMut(&dyn File) -> Result<()>) -> Result<()> {
+    pub(crate) fn put(&self, history: &str, name: &str, write: &mut dyn FnMut(&dyn File) -> Result<()>) -> Result<()> {
         let dir = self.history_dir(history);
         self.vfs.create_dir_all(&dir)?;
         let writing = dir.join(format!("{name}{WRITING}"));
@@ -317,6 +374,10 @@ impl Archive {
         })?;
         let sealed = closed.unwrap_or(last).max(NO_TIME);
         self.put(history, &log_file(generation), &mut |out| {
+            #[cfg(feature = "cluster")]
+            let packing = if self.packs { Some(crate::packed::Packing::new(out)?) } else { None };
+            #[cfg(feature = "cluster")]
+            let out = packing.as_ref().map_or(out, |packing| packing as &dyn File);
             let mut at = read.at;
             if at == 0 {
                 // It holds nothing of this data file's. The copy says as
@@ -327,9 +388,14 @@ impl Archive {
                 copy(local, out, at, &mut |_| {})?;
             }
             out.write_at(&wal::seal(generation, at, sealed), at)?;
+            #[cfg(feature = "cluster")]
+            if let Some(packing) = packing {
+                packing.finish()?;
+            }
             Ok(())
         })
     }
+
 
     /// Writes a base: `len` bytes that `read` gives, and the trailer.
     ///
@@ -380,6 +446,10 @@ impl Archive {
         let dir = self.history_dir(history);
         let bases: Vec<String> = listing.bases.iter().filter(|g| **g < generation).map(|g| base_file(*g)).collect();
         let logs: Vec<String> = listing.logs.iter().filter(|g| **g < generation).map(|g| log_file(*g)).collect();
+        // A layer from before the base holds pages the base has, or
+        // newer ones of them.
+        #[cfg(feature = "cluster")]
+        let logs: Vec<String> = logs.into_iter().chain(listing.layers.iter().filter(|(_, to, _)| *to <= generation).map(|named| crate::layer::layer_file(*named))).collect();
         for names in [&bases, &logs] {
             for name in names {
                 self.vfs.remove(&dir.join(name))?;
@@ -434,7 +504,7 @@ impl Archive {
         self.vfs.exists(&self.history_dir(history).join(base_file(generation)))
     }
 
-    fn open(&self, history: &str, name: &str) -> Result<Arc<dyn File>> {
+    pub(crate) fn open(&self, history: &str, name: &str) -> Result<Arc<dyn File>> {
         Ok(self.vfs.open(&self.history_dir(history).join(name), false)?)
     }
 
@@ -509,13 +579,24 @@ impl Archive {
 
     /// Reads an archived log file, calling `on_commit` with each commit.
     pub fn read_log(&self, history: &str, uuid: &[u8; 16], generation: u64, on_commit: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
+        self.read_log_from(history, uuid, generation, wal::FIRST_RECORD, on_commit)
+    }
+
+    /// `read_log`, from byte `from` of the file on: see
+    /// `wal::replay_file_from`.
+    pub fn read_log_from(&self, history: &str, uuid: &[u8; 16], generation: u64, from: u64, on_commit: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
         let file = self.open(history, &log_file(generation))?;
-        wal::replay_file(&*file, uuid, generation, on_commit)
+        // As the file it was copied from, where it is kept packed.
+        #[cfg(feature = "cluster")]
+        let file = crate::packed::unpacked(file)?;
+        wal::replay_file_from(&*file, uuid, generation, from, on_commit)
     }
 
     /// Copies the first `len` bytes of an archived log file to `out`.
     pub fn copy_log(&self, history: &str, generation: u64, len: u64, out: &dyn File) -> Result<()> {
         let file = self.open(history, &log_file(generation))?;
+        #[cfg(feature = "cluster")]
+        let file = crate::packed::unpacked(file)?;
         copy(&*file, out, len, &mut |_| {})
     }
 
@@ -638,6 +719,9 @@ pub struct Progress {
     pub chain: Chain,
     pub logs_written: u64,
     pub bases_written: u64,
+    /// The layers written: each a checkpoint's pages (`layer.rs`).
+    #[cfg(feature = "cluster")]
+    pub layers_written: u64,
     /// Log files a checkpoint has passed that wait in the data directory
     /// to be copied.
     pub kept: usize,
@@ -671,7 +755,21 @@ pub fn horizon(keep: std::time::Duration) -> i64 {
 
 impl Default for Progress {
     fn default() -> Self {
-        Progress { chain: Chain::Unknown, logs_written: 0, bases_written: 0, kept: 0, error: None, known: None, base: None, base_time: 0, removed: 0, unremoved: None, damaged: None }
+        Progress {
+            chain: Chain::Unknown,
+            logs_written: 0,
+            bases_written: 0,
+            #[cfg(feature = "cluster")]
+            layers_written: 0,
+            kept: 0,
+            error: None,
+            known: None,
+            base: None,
+            base_time: 0,
+            removed: 0,
+            unremoved: None,
+            damaged: None,
+        }
     }
 }
 

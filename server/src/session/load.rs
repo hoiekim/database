@@ -100,7 +100,12 @@ impl Session {
 
     async fn loaded(&mut self, db: As, mut insert: Insert, words: Option<fts::Ahead>, documents: Option<Documents>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let wait = self.state.config.lock_wait;
+        #[cfg(not(feature = "cluster"))]
         let turn = self.turn(wait).await?;
+        // On a shard, once no transaction across shards holds rows of
+        // it: what was cut ahead is not kept to be written twice.
+        #[cfg(feature = "cluster")]
+        let turn = Box::pin(self.turn_alone(&db, wait)).await?;
         let writing = db.clone();
         // The insert and what was made of it come back with the outcome,
         // to be let go of once the answer is sent (`Session::leftover`),

@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -30,7 +31,7 @@
 namespace hoie::database::codec {
 
 /// The version of the protocol this client speaks.
-inline constexpr std::uint32_t PROTOCOL_VERSION = 10;
+inline constexpr std::uint32_t PROTOCOL_VERSION = 11;
 /// The largest frame either side accepts.
 inline constexpr std::size_t MAX_FRAME = 256u * 1024u * 1024u;
 /// How deep expressions, queries, lists and list types may nest.
@@ -284,10 +285,46 @@ struct Attach {
 struct Detach {
     std::string name;
 };
+struct CreateSharded {
+    std::string name;
+    std::string password;
+    /// How many shards the database is split into.
+    std::uint32_t shards = 0;
+    bool if_not_exists = false;
+};
+/// Makes a database sharded where it is: `Shard` of docs/PROTOCOL.md's
+/// administrative requests.
+struct ShardDatabase {
+    std::string name;
+    /// How many shards the database has at least once it is answered.
+    std::uint32_t shards = 0;
+    /// Each table of a database that is not sharded, in the order given,
+    /// with the columns it is split by; none for a reference table. Empty
+    /// for a database that is sharded already.
+    std::vector<std::pair<std::string, std::vector<std::string>>> tables;
+};
 struct Admin {
     std::variant<CreateDatabase, DropDatabase, SetPassword, ListDatabases, Checkpoint, Check, Stats, Dump, RestoreBegin, RestoreChunk, RestoreEnd,
-                 CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach>
+                 CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach, CreateSharded, ShardDatabase>
         action;
+};
+/// What a sharded database is asked that another database is not. Of the
+/// kinds docs/PROTOCOL.md lists under "The request `Shard`", these are
+/// the ones the client sends: the others are for the transactions a
+/// client runs on the shards itself, and for the servers of a cluster.
+struct Shard {
+    /// Asks for the shard map, which is answered as text: see "The shard
+    /// map" in docs/PROTOCOL.md.
+    struct Map {};
+    /// Makes a table, and says how its rows are split between the shards.
+    struct CreateTable {
+        ast::TableSpec table;
+        /// How many of the first columns of the primary key are the shard
+        /// key; 0 for a reference table, copied whole into every shard.
+        std::uint32_t key = 0;
+        bool if_not_exists = false;
+    };
+    std::variant<CreateTable, Map> asked;
 };
 }  // namespace request
 
@@ -331,7 +368,7 @@ struct Explain {
 using Request = std::variant<request::Hello, request::Ping, request::Begin, request::Commit, request::Rollback, request::Savepoint, request::RollbackTo,
                              request::Release, request::Query, request::Insert, request::Update, request::Delete, request::Ddl, request::Describe,
                              request::Lock, request::Unlock, request::Now, request::Admin, request::Prepared, request::BeginWith, request::Batch,
-                             request::Explain>;
+                             request::Explain, request::Shard>;
 
 struct Boxed {
     Request request;

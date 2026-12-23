@@ -1,15 +1,16 @@
-// The requests of protocol versions 3 to 10 that the golden vectors do
+// The requests of protocol versions 3 to 11 that the golden vectors do
 // not hold, written with this client's builders and compared byte by
 // byte: with the example docs/PROTOCOL.md gives, where it gives one (a
 // prepared statement, a transaction's first statement, a batch, explain,
-// a grant), and otherwise with bytes written out from the layout its
-// tables give. And what the builders refuse before anything is sent.
+// a grant, a sharded database and its tables), and otherwise with bytes
+// written out from the layout its tables give. And what the builders
+// refuse before anything is sent.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { decodeResponse, encodeRequest } from "../src/codec.js";
-import { Batch, Client, DbError, Delete, ErrorCode, Moment, Prepared, Query, Rights, Timestamp, Update, col, config, param, toWire, type ast } from "../src/index.js";
+import { Batch, Client, ColumnDef, DbError, Delete, ErrorCode, Moment, Prepared, Query, Rights, TableDef, Timestamp, Type, Update, col, config, param, toWire, type ast } from "../src/index.js";
 import * as browser from "../src/socket-browser.js";
 import { hex, unhex } from "./describe.js";
 
@@ -127,6 +128,106 @@ test("the requests of the archive and of a move", () => {
   assert.equal(admin({ kind: "list_roles" }), bytes("e8 07 12 11"));
 });
 
+/** The tables of docs/PROTOCOL.md's examples of version 11: `orders`, whose primary key is two int columns, and `items`, whose is one. */
+const ORDERS = new TableDef("orders").column(new ColumnDef("customer", Type.Int)).column(new ColumnDef("n", Type.Int)).primaryKey(["customer", "n"]);
+const ITEMS = new TableDef("items").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]);
+const ORDERS_DEF = bytes(`
+06 6f 72 64 65 72 73
+02
+08 63 75 73 74 6f 6d 65 72
+02 00 00 00
+01 6e
+02 00 00 00
+02
+08 63 75 73 74 6f 6d 65 72
+01 6e
+00 00 00 00`);
+const ITEMS_DEF = bytes("05 69 74 65 6d 73 01 02 69 64 02 00 00 00 01 02 69 64 00 00 00 00");
+
+test("the requests of a sharded database", () => {
+  const created = (shards: number): string => encoded({ kind: "admin", admin: { kind: "create_sharded", name: "shop", password: "pw", shards, ifNotExists: true } });
+  assert.equal(created(64), bytes("e8 07 12 18 04 73 68 6f 70 02 70 77 40 01"));
+  const table = (def: TableDef, key: number, ifNotExists: boolean): string => encoded({ kind: "shard", shard: { kind: "create_table", def: def.spec, key, ifNotExists } });
+  assert.equal(table(ORDERS, 1, false), bytes(`e8 07 17 02 ${ORDERS_DEF} 01 00`));
+  assert.equal(table(ITEMS, 0, true), bytes(`e8 07 17 02 ${ITEMS_DEF} 00 01`));
+  const sharded = (shards: number, tables: [string, string[]][]): string => encoded({ kind: "admin", admin: { kind: "shard", name: "shop", shards, tables } });
+  assert.equal(sharded(4, [["accounts", ["id"]], ["items", []]]), bytes("e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"));
+  // A sharded database names no tables.
+  assert.equal(sharded(8, []), bytes("e8 07 12 19 04 73 68 6f 70 08 00"));
+  // A count of shards, or of a shard key's columns, is one the wire's 32 bits hold.
+  for (const n of [-1, 1.5, 2 ** 32, NaN]) {
+    assert.throws(() => created(n), RangeError, String(n));
+    assert.throws(() => table(ORDERS, n, false), RangeError, String(n));
+    assert.throws(() => sharded(n, []), RangeError, String(n));
+  }
+  assert.equal(created(2 ** 32 - 1), bytes("e8 07 12 18 04 73 68 6f 70 02 70 77 ff ff ff ff 0f 01"));
+  assert.equal(sharded(2 ** 32 - 1, []), bytes("e8 07 12 19 04 73 68 6f 70 ff ff ff ff 0f 00"));
+});
+
+test("a sharded database and its tables as the client asks for them, and the shard key it refuses", async () => {
+  const written: string[] = [];
+  const frame = (...payload: number[]): Uint8Array => {
+    const out = new Uint8Array(4 + payload.length);
+    new DataView(out.buffer).setUint32(0, payload.length, true);
+    out.set(payload, 4);
+    return out;
+  };
+  const transport = {
+    async call(request: Uint8Array): Promise<Uint8Array> {
+      written.push(hex(request.subarray(4)));
+      // The greeting answered Hello of version 11 from "", anything else Ok.
+      return written.length === 1 ? frame(2, 11, 0, 0, 0, 0) : frame(1);
+    },
+    close(): void {},
+  };
+  const db = Client.lazy(config("", 0, "shop", "pw"), () => transport);
+  await db.admin.createShardedDatabase("shop", "pw", 64);
+  await db.admin.createShardedDatabaseIfNotExists("shop", "pw", 64);
+  await db.createShardedTable(ORDERS, ["customer"]);
+  await db.createShardedTable(ORDERS.spec, ["customer", "n"]);
+  await db.createReferenceTable(ITEMS);
+  await db.admin.shardDatabase("shop", 4, [["accounts", ["id"]], ["items", []]]);
+  await db.admin.shardDatabase("shop", 4, new Map([["accounts", ["id"]], ["items", []]]));
+  await db.admin.shardDatabase("shop", 8);
+  // After the greeting, each with the minute the client gives a statement.
+  const minute = "e0 d4 03";
+  const shardedWhereItIs = "12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00";
+  assert.deepEqual(written.slice(1), [
+    bytes(`${minute} 12 18 04 73 68 6f 70 02 70 77 40 00`),
+    bytes(`${minute} 12 18 04 73 68 6f 70 02 70 77 40 01`),
+    bytes(`${minute} 17 02 ${ORDERS_DEF} 01 00`),
+    bytes(`${minute} 17 02 ${ORDERS_DEF} 02 00`),
+    bytes(`${minute} 17 02 ${ITEMS_DEF} 00 00`),
+    bytes(`${minute} ${shardedWhereItIs}`),
+    bytes(`${minute} ${shardedWhereItIs}`),
+    bytes(`${minute} 12 19 04 73 68 6f 70 08 00`),
+  ]);
+
+  // A shard key is the first columns of the primary key, one at least.
+  const refused: [string[], string][] = [
+    [[], "[]"],
+    [["n"], '["n"]'],
+    [["n", "customer"], '["n", "customer"]'],
+    [["customer", "m"], '["customer", "m"]'],
+    [["customer", "n", "item"], '["customer", "n", "item"]'],
+  ];
+  for (const [key, shown] of refused) {
+    await assert.rejects(db.createShardedTable(ORDERS, key), (e: unknown) => {
+      assert.ok(e instanceof DbError, String(e));
+      assert.equal(e.code, ErrorCode.InvalidRequest);
+      assert.equal(e.message, `the shard key of table "orders" is the first columns of its primary key ["customer", "n"]: not ${shown}`);
+      return true;
+    });
+  }
+  // A list of names: a string would be spread into its letters.
+  await assert.rejects(db.createShardedTable(new TableDef("t").column(new ColumnDef("c", Type.Int)).primaryKey(["c"]), "c" as never), TypeError);
+  await assert.rejects(db.admin.shardDatabase("shop", 4, "accounts" as never), TypeError);
+  await assert.rejects(db.admin.shardDatabase("shop", 4, [["accounts", "id"]] as never), TypeError);
+  // None of them was sent.
+  assert.equal(written.length, 9);
+  db.close();
+});
+
 test("what a builder refuses before anything is sent", () => {
   for (const n of [-1, 1.5, 2 ** 32, NaN]) assert.throws(() => param(n), RangeError, String(n));
   assert.deepEqual(param(2 ** 32 - 1).node, { kind: "param", n: 2 ** 32 - 1 });
@@ -189,8 +290,8 @@ test("over a Transport, a database in the process, each request brings its prepa
   const transport = {
     async call(request: Uint8Array): Promise<Uint8Array> {
       written.push(request.subarray(4));
-      // The greeting answered Hello of version 10 from "", the ping Ok, anything else an empty result.
-      return written.length === 1 ? frame(2, 10, 0, 0, 0, 0) : written.length === 2 ? frame(1) : frame(3, 0, 0, 0, 0, 0);
+      // The greeting answered Hello of version 11 from "", the ping Ok, anything else an empty result.
+      return written.length === 1 ? frame(2, 11, 0, 0, 0, 0) : written.length === 2 ? frame(1) : frame(3, 0, 0, 0, 0, 0);
     },
     close(): void {},
   };

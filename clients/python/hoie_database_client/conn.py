@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import re
 import socket
@@ -1050,6 +1051,11 @@ def _with_statements(request: ast.Request, change: Callable[[int, Optional[ast.R
     return request
 
 
+#: What the server's name in its answer to the greeting ends in, on a
+#: connection to a sharded database.
+_SHARDED = " (sharded)"
+
+
 def _greeting_database(config: Config) -> str:
     """What the greeting names: the database, and the role after it if
     the connection is a role's."""
@@ -1091,11 +1097,15 @@ class Conn:
         #: The database in this process keeps no prepared statement: each
         #: request brings its own whole, and none is held back.
         self.keeps = connector is None
+        #: Whether the server's answer to the greeting said the database
+        #: is a sharded one.
+        self.sharded = False
         try:
             hello = codec.request(codec.HELLO, codec.PROTOCOL_VERSION, _greeting_database(config), config.password, config.name)
             answer = self._exchange(hello, time.monotonic() + config.connect_timeout)
             if answer.kind != codec.R_HELLO:
                 raise _lost("unexpected answer to the greeting")
+            self.sharded = answer.value[1].endswith(_SHARDED)
         except BaseException:
             self.close()
             raise
@@ -1361,6 +1371,15 @@ class Pool:
         self._conflicts = 0
         #: Transactions begun while conflicts were the rule.
         self._begun_contended = 0
+        #: Whether a server has said that the database is a sharded one
+        #: (``shards.py``).
+        self.sharded = False
+
+    def another(self, database: str) -> "Pool":
+        """Connections to the database ``database``, made as this pool's
+        are: to the same server, as the same role, with the same
+        settings."""
+        return Pool(dataclasses.replace(self.config, database=database), self._connector)
 
     def note_first_run(self, conflicted: bool, stood_for: int) -> None:
         """Counts how a transaction's first run beside the other writers
@@ -1410,7 +1429,10 @@ class Pool:
                     # opens, before any context is made for it.
                     if self._connector is None and self.config.socket is None and self.config.tls is not None and self._context is None:
                         self._context = self.config.tls.context()
-                    return Lease(self, Conn(self.config, self._context, self._connector), generation)
+                    opened = Conn(self.config, self._context, self._connector)
+                    if opened.sharded:
+                        self.sharded = True
+                    return Lease(self, opened, generation)
                 if time.monotonic() - conn.last_used > _IDLE_CHECK_SECONDS:
                     try:
                         conn.call(codec.request(codec.PING))

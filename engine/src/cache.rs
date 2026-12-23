@@ -131,18 +131,35 @@ impl PageCache {
     }
 
     /// Drops every page of one store, when its database is closed or dropped.
+    /// Its pages go one by one, as `remove` takes one: the shard's other
+    /// pages stay where they are, and readers are kept out for as long
+    /// as it takes to look through the shard's slots, not to build its
+    /// map again.
     pub fn remove_store(&self, store: u32) {
         for shard in &self.shards {
+            if !shard.read().unwrap().slots.iter().any(|slot| slot.key.0 == store) {
+                continue;
+            }
             let mut shard = shard.write().unwrap();
-            let slots = std::mem::take(&mut shard.slots);
-            shard.map.clear();
-            shard.hand = 0;
-            for slot in slots {
-                if slot.key.0 != store {
-                    let i = shard.slots.len();
-                    shard.map.insert(slot.key, i);
-                    shard.slots.push(slot);
+            let shard = &mut *shard;
+            let mut i = 0;
+            while i < shard.slots.len() {
+                if shard.slots[i].key.0 != store {
+                    i += 1;
+                    continue;
                 }
+                let key = shard.slots[i].key;
+                shard.map.remove(&key);
+                shard.slots.swap_remove(i);
+                // The last slot is in this one's place now, and is
+                // looked at next.
+                if i < shard.slots.len() {
+                    let moved = shard.slots[i].key;
+                    shard.map.insert(moved, i);
+                }
+            }
+            if shard.hand >= shard.slots.len() {
+                shard.hand = 0;
             }
         }
     }
@@ -211,7 +228,20 @@ mod tests {
             assert_eq!(cache.get(2, id).unwrap()[0], id as u8);
         }
         cache.remove_store(2);
-        assert!(cache.get(2, 3).is_none());
-        assert_eq!(cache.get(1, 3).unwrap()[0], 3);
+        for id in 0..200 {
+            assert!(cache.get(2, id).is_none());
+            assert_eq!(cache.get(1, id).map(|page| page[0]), (id % 2 == 1).then_some(id as u8));
+        }
+        assert_eq!(cache.len(), 100);
+        // What is left is found where the map says, and goes as it would.
+        for id in (1..200).step_by(4) {
+            cache.remove(1, id);
+        }
+        for id in 0..200 {
+            assert_eq!(cache.get(1, id).map(|page| page[0]), (id % 4 == 3).then_some(id as u8));
+        }
+        cache.insert(3, 9, page(9));
+        cache.remove_store(1);
+        assert_eq!((cache.len(), cache.get(3, 9).map(|page| page[0])), (1, Some(9)));
     }
 }

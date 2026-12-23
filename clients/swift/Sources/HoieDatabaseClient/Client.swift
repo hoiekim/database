@@ -5,6 +5,12 @@ import Foundation
 /// The size of the pieces `Admin.restore` sends a dump in.
 let restoreChunkSize = 1 << 20
 
+/// How many times `Client.transaction` runs its work at most, when the
+/// transaction proves to span shards of a sharded database, where it
+/// cannot be the only writer and can only be run again after each
+/// conflict.
+let runsAcrossShards = 24
+
 private func unexpected(_ what: String) -> DbError {
     return DbError(.connection, "the server answered \(what) with something else")
 }
@@ -487,6 +493,7 @@ public final class Transaction: Db {
     private var lease: Lease?
     private let lock = NSLock()
     private var conflictSeen = false
+    private var severalShardsSeen = false
     /// How to begin it, while it has not begun on the server: its first
     /// statement takes the begin along.
     private var pending: (kind: TxnKind, lockWaitMs: UInt64)?
@@ -505,9 +512,21 @@ public final class Transaction: Db {
         return conflictSeen
     }
 
+    /// Whether the server has refused the transaction a statement for a
+    /// second shard of a sharded database, which one that is its shard's
+    /// only writer cannot have: an optimistic one can.
+    var spansShards: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return severalShardsSeen
+    }
+
     private func note(_ error: Error) {
         if let failure = error as? DbError, failure.code == .conflict {
             conflictSeen = true
+        }
+        if let failure = error as? DbError, failure.code == .severalShards {
+            severalShardsSeen = true
         }
     }
 
@@ -745,6 +764,28 @@ public final class Client: Db {
     }
 
     override func exchange(_ request: Request) throws -> Response {
+        return try send(request) { conn in try conn.call(request) }
+    }
+
+    /// Sends `request` with `call` on a connection of the pool. Of a
+    /// sharded database, a statement or a batch goes straight to the shard
+    /// that holds every row it names, if there is one.
+    private func send<T>(_ request: Request, _ call: (Conn) throws -> T) throws -> T {
+        if forAShard(request), let shards = try pool.shards(), let shard = shards.shardFor(request) {
+            do {
+                return try on(shards.pool(pool, shard), call)
+            } catch let failure as DbError where failure.code == .wrongShard {
+                // The map this client keeps is old: it is read again, and
+                // the statement, which the shard did not run, goes the long
+                // way this once.
+                try shards.readAgain(pool)
+            }
+        }
+        return try on(pool, call)
+    }
+
+    /// Runs `call` with a connection of `pool`, which goes back after.
+    private func on<T>(_ pool: Pool, _ call: (Conn) throws -> T) throws -> T {
         let lease = try pool.acquire()
         defer {
             lease.release()
@@ -752,12 +793,45 @@ public final class Client: Db {
         guard let conn = lease.conn else {
             throw lost("the connection is closed")
         }
-        return try conn.call(request)
+        return try call(conn)
+    }
+
+    /// Whether a request may go straight to a shard: a statement or a
+    /// batch, which on a client is outside a transaction.
+    private func forAShard(_ request: Request) -> Bool {
+        switch request {
+        case .query, .insert, .update, .delete, .prepared, .batch:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Whether the server answers.
     public func ping() throws {
         try expectOk(exchange(.ping))
+    }
+
+    /// In a sharded database: creates a table whose rows are split
+    /// between the shards by `key`, the first columns of its primary
+    /// key. Rows that agree on it are in one shard, and a statement that
+    /// names it runs on that shard alone. A `key` that is empty, or is
+    /// not the first columns of the primary key, is refused here with
+    /// `.invalidRequest`, and nothing is sent.
+    public func createShardedTable(_ table: TableDef, key: [String]) throws {
+        let primaryKey = table.spec.primaryKey
+        guard !key.isEmpty && primaryKey.starts(with: key) else {
+            throw DbError(.invalidRequest, "the shard key of table \(String(reflecting: table.spec.name)) is the first columns of its primary key \(String(reflecting: primaryKey)): not \(String(reflecting: key))")
+        }
+        try expectOk(exchange(.shard(.createTable(table.spec, key: UInt32(key.count), ifNotExists: false))))
+    }
+
+    /// In a sharded database: creates a reference table, copied whole
+    /// into every shard. For small tables read beside the others and
+    /// seldom written: every statement finds it on its own shard, and a
+    /// write to it is made on all of them at once.
+    public func createReferenceTable(_ table: TableDef) throws {
+        try expectOk(exchange(.shard(.createTable(table.spec, key: 0, ifNotExists: false))))
     }
 
     /// Closes idle connections. The client can still be used and will
@@ -842,16 +916,26 @@ public final class Client: Db {
     /// sees of the database is as of that statement. (For statements that
     /// need no answers from each other, `batch` sends the whole
     /// transaction as one.)
+    ///
+    /// On a sharded database a transaction whose statements come to two
+    /// shards cannot be the only writer of both, and is refused as one
+    /// with `.severalShards`. `work` is then run beside the other writers
+    /// again, after each conflict, until it commits or it has been run 24
+    /// times in all; after that the last conflict is thrown.
     public func transaction<T>(_ work: (Transaction) throws -> T) throws -> T {
         // Where conflicts are the rule, a run beside the others mostly
         // conflicts: a second such run is not made, and of the first runs
         // only enough to notice when that is over.
         let first = contention.firstRun()
+        // The runs made, and what the last of them that conflicted threw.
+        var runs = 0
+        var conflict: Error? = nil
         for run in 0..<config.optimisticRuns {
             let stop = run == 0 ? first == nil : contention.contended
             if stop {
                 break
             }
+            runs += 1
             let tx = try beginLater(.optimistic)
             let value: T
             do {
@@ -862,6 +946,7 @@ public final class Client: Db {
                 if !conflicted {
                     throw error
                 }
+                conflict = error
                 if run == 0 {
                     contention.noteFirstRun(conflicted: true, stoodFor: 1)
                 }
@@ -870,6 +955,7 @@ public final class Client: Db {
             do {
                 try tx.commit()
             } catch let failure as DbError where failure.code == .conflict {
+                conflict = failure
                 if run == 0 {
                     contention.noteFirstRun(conflicted: true, stoodFor: 1)
                 }
@@ -880,7 +966,57 @@ public final class Client: Db {
             }
             return value
         }
-        return try exclusive(work)
+        // As the database's only writer: what `exclusive` does, but for
+        // a transaction that proves to span shards.
+        let tx = try beginLater(.exclusive)
+        let value: T
+        do {
+            value = try work(tx)
+            try tx.commit()
+        } catch {
+            let spans = tx.spansShards
+            tx.abandon()
+            if !spans {
+                throw error
+            }
+            return try acrossShards(work, made: runs + 1, last: conflict ?? error)
+        }
+        return value
+    }
+
+    /// The rest of `transaction` for one that spans shards of a sharded
+    /// database, whose run as the only writer was refused for it: `work`
+    /// is run beside the other writers, again after each conflict, until
+    /// it commits or `runsAcrossShards` runs were made in all, `made` of
+    /// them before these. Then what the last conflict threw is thrown,
+    /// which is `last` if none of these runs conflicted.
+    private func acrossShards<T>(_ work: (Transaction) throws -> T, made: Int, last: Error) throws -> T {
+        var runs = made
+        var conflict = last
+        while runs < runsAcrossShards {
+            runs += 1
+            let tx = try beginLater(.optimistic)
+            let value: T
+            do {
+                value = try work(tx)
+            } catch {
+                let conflicted = tx.conflicted
+                tx.abandon()
+                if !conflicted {
+                    throw error
+                }
+                conflict = error
+                continue
+            }
+            do {
+                try tx.commit()
+            } catch let failure as DbError where failure.code == .conflict {
+                conflict = failure
+                continue
+            }
+            return value
+        }
+        throw conflict
     }
 
     /// Runs the statements of `batch` as one transaction, in one request:
@@ -908,14 +1044,8 @@ public final class Client: Db {
         if batch.items.isEmpty {
             return []
         }
-        let lease = try pool.acquire()
-        defer {
-            lease.release()
-        }
-        guard let conn = lease.conn else {
-            throw lost("the connection is closed")
-        }
-        let answers = try conn.callBatch(.batch(batch.items), statements: batch.items.count)
+        let request = Request.batch(batch.items)
+        let answers = try send(request) { conn in try conn.callBatch(request, statements: batch.items.count) }
         return try answers.map { try rowsOf($0) }
     }
 
@@ -1202,6 +1332,33 @@ public struct Admin {
     /// it restored on whichever server is given it.
     public func detach(_ name: String) throws {
         try expectOk(call(.detach(name)))
+    }
+
+    /// Asks a server of a cluster to make a sharded database: one
+    /// database to whoever connects to it by its name, split into
+    /// `shards` shards, a power of two from 1 to 1024, which the cluster
+    /// spreads over its servers. Its tables are made with
+    /// `Client.createShardedTable` and `Client.createReferenceTable`.
+    public func createShardedDatabase(_ name: String, password: String, shards: UInt32) throws {
+        try expectOk(call(.createSharded(name, password: password, shards: shards, ifNotExists: false)))
+    }
+
+    /// The same, unless a database of that name exists, which is left as
+    /// it is.
+    public func createShardedDatabaseIfNotExists(_ name: String, password: String, shards: UInt32) throws {
+        try expectOk(call(.createSharded(name, password: password, shards: shards, ifNotExists: true)))
+    }
+
+    /// Asks a server of a cluster to make database `name` sharded where it
+    /// is, of at least `shards` shards, with nothing copied and writes
+    /// refused only for moments. A database that is not sharded names
+    /// each of its tables in `tables` with the columns it is split by, the
+    /// first of its primary key, or none for a reference table; a table
+    /// that may not be what that makes it is refused by name, and nothing
+    /// is changed. Of a sharded database, `tables` is empty, and shards
+    /// are split until there are `shards`.
+    public func shardDatabase(_ name: String, shards: UInt32, tables: [(String, [String])]) throws {
+        try expectOk(call(.shard(name, shards: shards, tables: tables.map { ShardKeys(table: $0.0, columns: $0.1) })))
     }
 
     /// Hands a dump of the named databases, or of all of them when none is

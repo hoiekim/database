@@ -4,6 +4,7 @@ import type * as ast from "./ast.js";
 import { ColumnDef, Delete, IndexDef, Insert, Query, RIGHT_NAMES, type Rights, TableDef, TableDelete, TableQuery, TableUpdate, Update, rightsBits, type Arg } from "./builders.js";
 import { type Config, type Conn, type Connector, type Lease, Pool, configFromUrl } from "./conn.js";
 import { DbError, ErrorCode } from "./errors.js";
+import { Shards } from "./shards.js";
 import { type ReadValue, Timestamp, type Value, type WireValue, fromWire, toWire } from "./values.js";
 
 function unexpected(what: string): DbError {
@@ -108,6 +109,11 @@ function rows(response: ast.Response): Rows {
 
 function ok(response: ast.Response): void {
   if (response.kind !== "ok") throw unexpected("a command");
+}
+
+/** Names as a refusal lists them: `["customer", "n"]`. */
+function listed(names: readonly string[]): string {
+  return `[${names.map((name) => JSON.stringify(name)).join(", ")}]`;
 }
 
 function spec<S>(statement: { spec: S } | S): S {
@@ -436,6 +442,7 @@ export class Transaction extends Db {
   private lease: Lease | null;
   private queue: Promise<unknown> = Promise.resolve();
   private didConflict = false;
+  private didSpanShards = false;
   /**
    * How to begin it, while it has not begun on the server: its first
    * statement takes the begin along.
@@ -457,6 +464,15 @@ export class Transaction extends Db {
     return this.didConflict;
   }
 
+  /**
+   * Whether the server has refused the transaction a second shard of a
+   * sharded database, as the only writer of the first: nothing of it
+   * took effect, and it can be run beside the other writers.
+   */
+  get cameToSeveralShards(): boolean {
+    return this.didSpanShards;
+  }
+
   get ended(): boolean {
     return this.lease === null;
   }
@@ -470,6 +486,7 @@ export class Transaction extends Db {
 
   private note(e: unknown): never {
     if (e instanceof DbError && e.code === ErrorCode.Conflict) this.didConflict = true;
+    if (e instanceof DbError && e.code === ErrorCode.SeveralShards) this.didSpanShards = true;
     throw e;
   }
 
@@ -582,9 +599,21 @@ export class LockGuard {
   }
 }
 
+/**
+ * How many runs `Client.transaction` makes in all of a transaction that
+ * spans the shards of a sharded database, where it cannot be the only
+ * writer, before it gives the conflict of the last.
+ */
+const RUNS_ACROSS = 24;
+
+/** The requests that go straight to a shard of a sharded database, where they are for one. */
+const ROUTED: ReadonlySet<ast.Request["kind"]> = new Set(["query", "insert", "update", "delete", "prepared", "batch"]);
+
 /** A handle on the database. It keeps a small pool of connections and opens them as they are needed. */
 export class Client extends Db {
   private readonly pool: Pool;
+  /** What the client keeps of a sharded database, from when a server says the database is one. */
+  private readonly shards: Shards;
 
   private constructor(readonly config: Config, connector?: Connector) {
     super();
@@ -592,6 +621,7 @@ export class Client extends Db {
     if (runs != null && (!Number.isSafeInteger(runs) || runs < 0)) throw new RangeError(`optimisticRuns must be a whole number of runs, not ${String(runs)}`);
     // A configuration without the setting, as one made before it was: the default.
     this.pool = new Pool(runs == null ? { ...config, optimisticRuns: 2 } : config, connector);
+    this.shards = new Shards(this.pool);
   }
 
   /**
@@ -615,8 +645,35 @@ export class Client extends Db {
     return client;
   }
 
-  call(request: ast.Request): Promise<ast.Response> {
+  async call(request: ast.Request): Promise<ast.Response> {
+    if (this.pool.sharded) {
+      const answers = await this.onItsShard(request, 1);
+      if (answers !== null) return answers[0]!;
+    }
     return this.pool.with((conn) => conn.call(request));
+  }
+
+  /**
+   * Sends a statement or a batch of a sharded database straight to the
+   * shard that holds every row it names, or to any shard if it reads
+   * only reference tables, and gives the answers of its `statements`.
+   * Gives `null` where there is no such shard: the request then goes to
+   * the database itself.
+   */
+  private async onItsShard(request: ast.Request, statements: number): Promise<ast.Response[] | null> {
+    if (!ROUTED.has(request.kind)) return null;
+    const shard = await this.shards.shardFor(request);
+    if (shard === null) return null;
+    try {
+      return await this.shards.pool(shard).with((conn) => (request.kind === "batch" ? conn.callBatch(request, statements) : conn.call(request).then((answer) => [answer])));
+    } catch (e) {
+      if (!(e instanceof DbError && e.code === ErrorCode.WrongShard)) throw e;
+      // The map this client keeps is old: it is read again, and the
+      // request, which the shard did not run, goes the long way this
+      // once.
+      await this.shards.readAgain();
+      return null;
+    }
   }
 
   /** Whether the server answers. */
@@ -625,11 +682,39 @@ export class Client extends Db {
   }
 
   /**
+   * In a sharded database: creates a table whose rows are split between
+   * the shards by `keyColumns`, the first columns of its primary key.
+   * Rows that agree on them are in one shard, and a statement that names
+   * them runs on that shard alone. Columns that are not the first of the
+   * primary key, or none, are refused before anything is sent.
+   */
+  async createShardedTable(def: TableDef | ast.TableSpec, keyColumns: Iterable<string>): Promise<void> {
+    if (typeof keyColumns === "string") throw new TypeError("expected a list of column names");
+    const table = spec(def);
+    const key = Array.from(keyColumns);
+    if (key.length === 0 || key.some((column, at) => column !== table.primaryKey[at])) {
+      throw new DbError(ErrorCode.InvalidRequest, `the shard key of table ${JSON.stringify(table.name)} is the first columns of its primary key ${listed(table.primaryKey)}: not ${listed(key)}`);
+    }
+    ok(await this.call({ kind: "shard", shard: { kind: "create_table", def: table, key: key.length, ifNotExists: false } }));
+  }
+
+  /**
+   * In a sharded database: creates a reference table, copied whole into
+   * every shard. For small tables read beside the others and seldom
+   * written: every statement finds it on its own shard, and a write to
+   * it is made on all of them at once.
+   */
+  async createReferenceTable(def: TableDef | ast.TableSpec): Promise<void> {
+    ok(await this.call({ kind: "shard", shard: { kind: "create_table", def: spec(def), key: 0, ifNotExists: false } }));
+  }
+
+  /**
    * Closes the idle connections now, and the ones in use as they are
    * released. The client can still be used and will reconnect.
    */
   close(): void {
     this.pool.clear();
+    this.shards.clear();
   }
 
   // ---- transactions
@@ -660,6 +745,8 @@ export class Client extends Db {
    * Starts a transaction that is the database's only writer until it
    * ends. It waits for any other writer to finish, and every other
    * writer then waits for it: keep it short. Its commit cannot conflict.
+   * In a sharded database it is on one shard: a statement of it for a
+   * second is refused with `ErrorCode.SeveralShards`.
    */
   begin(): Promise<Transaction> {
     return this.beginWith("exclusive");
@@ -708,6 +795,12 @@ export class Client extends Db {
    * transaction in eight is then run beside the others at all, which is
    * enough to notice when the conflicts are over.
    *
+   * In a sharded database a transaction that comes to several shards
+   * cannot be the only writer. When that run is refused with
+   * `ErrorCode.SeveralShards`, `work` is run beside the others again for
+   * as long as it conflicts, up to 24 runs in all, and the conflict of
+   * the last is then thrown.
+   *
    * The transaction begins on the server with its first statement, not
    * when `work` is called: the two are sent as one request. What it sees
    * of the database is as of that statement. (For statements that need
@@ -719,8 +812,34 @@ export class Client extends Db {
     // conflicts: a second such run is not made, and of the first runs
     // only enough to notice when that is over.
     const first = this.pool.firstRun();
-    for (let run = 0; run < this.pool.config.optimisticRuns; run++) {
-      if (run === 0 ? first === null : this.pool.contended()) break;
+    // Once the run as the only writer was refused because the
+    // transaction spans shards, every run is beside the others.
+    let across = false;
+    let conflict: unknown;
+    for (let run = 0; !across || run < RUNS_ACROSS; run++) {
+      if (!across && (run >= this.pool.config.optimisticRuns || (run === 0 ? first === null : this.pool.contended()))) {
+        const tx = await this.beginLater("exclusive");
+        let value: T;
+        try {
+          value = await work(tx);
+        } catch (e) {
+          // By what the transaction was told, not by what `work`
+          // throws, which may be an error of its own making.
+          const several = tx.cameToSeveralShards;
+          await tx.abandon();
+          if (!several) throw e;
+          across = true;
+          continue;
+        }
+        try {
+          await tx.commit();
+        } catch (e) {
+          if (!(e instanceof DbError && e.code === ErrorCode.SeveralShards)) throw e;
+          across = true;
+          continue;
+        }
+        return value;
+      }
       const tx = await this.beginLater("optimistic");
       let value: T;
       try {
@@ -730,6 +849,7 @@ export class Client extends Db {
         await tx.abandon();
         if (!conflicted) throw e;
         if (run === 0) this.pool.noteFirstRun(true, 1);
+        conflict = e;
         continue;
       }
       try {
@@ -737,12 +857,13 @@ export class Client extends Db {
       } catch (e) {
         if (!(e instanceof DbError && e.code === ErrorCode.Conflict)) throw e;
         if (run === 0) this.pool.noteFirstRun(true, 1);
+        conflict = e;
         continue;
       }
       if (run === 0) this.pool.noteFirstRun(false, first ?? 1);
       return value;
     }
-    return this.exclusive(work);
+    throw conflict;
   }
 
   /**
@@ -763,7 +884,8 @@ export class Client extends Db {
     if (!(batch instanceof Batch)) throw new TypeError("expected a Batch");
     const statements = batch.items.length;
     if (statements === 0) return [];
-    const answers = await this.pool.with((conn) => conn.callBatch({ kind: "batch", items: [...batch.items] }, statements));
+    const request: ast.Request & { kind: "batch" } = { kind: "batch", items: [...batch.items] };
+    const answers = (this.pool.sharded ? await this.onItsShard(request, statements) : null) ?? (await this.pool.with((conn) => conn.callBatch(request, statements)));
     return answers.map(rows);
   }
 
@@ -1131,6 +1253,37 @@ export class Admin {
   }
 
   /**
+   * Asks a server of a cluster to make a sharded database: one database
+   * to whoever connects to it by its name, split into `shards` shards, a
+   * power of two from 1 to 1024, which the cluster spreads over its
+   * servers. Its tables are made with `Client.createShardedTable` and
+   * `Client.createReferenceTable`.
+   */
+  async createShardedDatabase(name: string, password: string, shards: number): Promise<void> {
+    ok(await this.call({ kind: "create_sharded", name, password, shards, ifNotExists: false }));
+  }
+
+  /** The same, unless a database of that name exists, which is left as it is. */
+  async createShardedDatabaseIfNotExists(name: string, password: string, shards: number): Promise<void> {
+    ok(await this.call({ kind: "create_sharded", name, password, shards, ifNotExists: true }));
+  }
+
+  /**
+   * Asks a server of a cluster to make database `name` sharded where it
+   * is, of at least `shards` shards, with nothing copied and writes
+   * refused only for moments (`docs/SCALING.md`, section 7). A database
+   * that is not sharded names each of its tables in `tables` with the
+   * columns it is split by, the first of its primary key, or none for a
+   * reference table: `[["accounts", ["id"]], ["items", []]]`, or a `Map`
+   * of the same. A table that may not be what that makes it is refused
+   * by name, and nothing is changed. Of a sharded database, `tables` is
+   * empty, and shards are split until there are `shards`.
+   */
+  async shardDatabase(name: string, shards: number, tables: Iterable<readonly [string, Iterable<string>]> = []): Promise<void> {
+    ok(await this.call({ kind: "shard", name, shards, tables: keys(tables) }));
+  }
+
+  /**
    * Hands a dump of the named databases, or of all of them when none is
    * named, to `write`, piece by piece. The dump is each database as of
    * one moment, taken without stopping writers. Returns the bytes written.
@@ -1201,6 +1354,26 @@ function names(databases: Iterable<string>): string[] {
   return Array.from(databases, (name) => {
     if (typeof name !== "string") throw new TypeError("a database's name is a string");
     return name;
+  });
+}
+
+/** The tables `Admin.shardDatabase` names, each with its columns. A string, of tables or of columns, would be taken letter by letter. */
+function keys(tables: Iterable<readonly [string, Iterable<string>]>): [string, string[]][] {
+  if (typeof tables === "string" || tables === null || typeof (tables as Iterable<unknown>)?.[Symbol.iterator] !== "function") {
+    throw new TypeError("expected a list of tables, each [name, columns]");
+  }
+  return Array.from(tables, ([table, columns]) => {
+    if (typeof table !== "string") throw new TypeError("a table's name is a string");
+    if (typeof columns === "string" || columns === null || typeof (columns as Iterable<unknown>)?.[Symbol.iterator] !== "function") {
+      throw new TypeError(`expected a list of column names for table ${JSON.stringify(table)}`);
+    }
+    return [
+      table,
+      Array.from(columns, (column) => {
+        if (typeof column !== "string") throw new TypeError("a column's name is a string");
+        return column;
+      }),
+    ];
   });
 }
 

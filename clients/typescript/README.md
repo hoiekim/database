@@ -85,12 +85,17 @@ full-table scans") to flag `.whole()`, `.planned()`, and unbounded
   `Update` or `Delete`, as the Rust client's `Statement` does. A
   builder's `.spec` alone does not say which of the four it is, and is
   refused.
-- **It greets the server with protocol version 10** (`PROTOCOL_VERSION`),
-  so it needs a server that speaks it: one released with summary indexes
-  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
+- **It greets the server with protocol version 11** (`PROTOCOL_VERSION`),
+  so it needs a server that speaks it: one released with sharded databases
+  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
   greeting with `ProtocolMismatch`, which `connect` rejects with; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
+- **A transaction of a sharded database goes through the server the
+  client is connected to,** which sends each of its statements on to its
+  shard: one round trip more inside the cluster. The Rust client begins
+  it on the shards themselves. A statement outside a transaction is sent
+  to its shard as the Rust client sends it (see "Administration").
 - `serial(work)` begins a serial transaction on a directory held in
   the application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).
@@ -380,6 +385,66 @@ at, and a move cut off may leave it on both, the source's then taking
 writes again and being the one to keep. In a cluster, `attach(name, force)` and
 `detach(name)` ask a server to take a database or to let it go.
 
+In a cluster too, `createShardedDatabase(name, password, shards)` makes
+a sharded database (`docs/CLIENT.md`, "A sharded database"), and
+`createShardedDatabaseIfNotExists` leaves one of that name as it is. A
+client of that database makes its tables with the two requests that say
+how a table is split, where `createTable` is refused:
+
+```ts
+const admin = await Client.connect("database://<admin password>@database:5454");
+await admin.admin.createShardedDatabase("shop", "secret", 16);   // 16 shards: a power of two, from 1 to 1024
+const db = await Client.connect("database://shop:secret@database:5454");
+await db.createShardedTable(orders, ["customer"]);               // split by the first column of its primary key, or the first several
+await db.createReferenceTable(items);                            // copied whole into every shard
+```
+
+A shard key that is not the first columns of the table's primary key
+rejects with `InvalidRequest` before anything is sent. The two are
+requests of a `Client`: the tables of a sharded database are changed
+outside a transaction. Every other request is the one any database is
+sent, and `docs/CLIENT.md` says what a sharded database answers
+differently. A transaction that is the only writer is on one shard:
+`db.exclusive(work)` and `db.begin()` reject a statement for a second
+shard with `SeveralShards`. `db.transaction(work)` may write on several
+shards: when its run as the only writer (see "Transactions") is refused
+so, it runs `work` beside the other writers again for as long as it
+conflicts, up to 24 runs in all, and then rejects with the last
+`Conflict`.
+
+A client whose server says in its greeting that the database is sharded
+reads the database's shard map and tables with its first statement, and
+from then on sends a statement outside a transaction (a query, insert,
+update or delete, a prepared one, or a batch) that is for one shard by
+its shard key straight to that shard: as the database `<name>--<n>`,
+with the same password or role, settings and TLS, on connections of its
+own. A query that names no way in (`planned()`) is for one shard too
+where its filter gives each column of the shard key one value (`eq` or
+`isNotDistinctFrom`) and holds nothing but comparisons of the table's
+own columns with values of their types, and `isNull`, joined by `and`. A
+statement that reads only reference tables goes to any shard, and
+everything else to the database itself, as does every statement of a
+transaction. A shard key counts only as values of its columns' own
+types: `1` for an int column, never `float(1)` or `"1"`. A shard that
+answers `WrongShard` (its shards were split since the map was read) has
+run nothing: the map is read again, and the statement goes to the
+database itself that once. A database that is not sharded is asked for
+nothing more.
+
+`shardDatabase(name, shards, tables)` makes a database sharded where it
+is, of at least `shards` shards, with nothing copied and writes refused
+only for moments (`docs/SCALING.md`, section 7). Of a database that is
+not sharded, `tables` names each of its tables with the columns it is
+split by, the first of its primary key, or none for a reference table;
+a table that may not be that is refused by name, and nothing is
+changed. Of a sharded database, `tables` is left out, and shards are
+split until there are `shards`:
+
+```ts
+await admin.admin.shardDatabase("shop", 4, [["accounts", ["id"]], ["items", []]]);   // accounts split by id, items a reference table
+await admin.admin.shardDatabase("shop", 8);                                         // sharded already: its shards split until there are 8
+```
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -455,16 +520,22 @@ npm test
   inserts, updates and deletes.
 - `test/requests.test.ts`: the requests the golden vectors do not hold
   (prepared statements, a transaction's first statement, batches,
-  explain, roles, the archive, a move), byte by byte: against the
+  explain, roles, the archive, a move, a sharded database and its
+  tables), byte by byte: against the
   example `docs/PROTOCOL.md` gives where it gives one, and otherwise
   against bytes written out from the layout its tables give; what the
   builders refuse, and what a browser refuses.
+- `test/shards.test.ts`: the hash of a shard key against the vectors of
+  `docs/PROTOCOL.md`, the shard map read from its text, where each
+  statement is sent by it, and a client over a transport that answers
+  as a sharded database and its shards.
 - `test/values.test.ts`: JavaScript values, URLs and rows, without a server.
 - `test/integration.test.ts`: every kind of request against a real
   server, in the clear, under TLS with the certificates of
   `protocol/fixtures/tls`, and through a Unix domain socket; roles made
   and connected as; a server with an archive, a database held and moved
-  between two servers, and a cluster of two. Skipped if
+  between two servers, a cluster of two, and a sharded database on a
+  cluster of one. Skipped if
   no server binary is found; `DATABASE_BIN` names one. With
   `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory held
   in the test's process by the package `@hoie/database`, built in `bindings/node`,

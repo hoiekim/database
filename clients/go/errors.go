@@ -73,13 +73,25 @@ const (
 	// CodeUnmet: a statement of a batch did not affect as many rows as
 	// Batch.Expect said it must. Nothing of the batch took effect.
 	CodeUnmet ErrorCode = 24
+	// CodeWrongShard: a shard of a sharded database was sent a row whose
+	// shard key another shard holds. Nothing was written. Only a
+	// connection to a shard itself is told this, never one to the sharded
+	// database, whose server finds the shard of each row.
+	CodeWrongShard ErrorCode = 25
+	// CodeSeveralShards: a transaction that is the only writer (Begin,
+	// Exclusive) was sent a statement for a second shard of a sharded
+	// database. The statement was not run: such a transaction is on one
+	// shard, and one that runs beside other writers (Transaction,
+	// BeginOptimistic) may come to several.
+	CodeSeveralShards ErrorCode = 26
 )
 
 var codeNames = []string{
 	"", "UniqueViolation", "ForeignKeyViolation", "NotNullViolation", "CheckViolation", "TypeMismatch",
 	"NotFound", "AlreadyExists", "InvalidRequest", "KeyTooLong", "LockTimeout", "Timeout",
 	"TransactionAborted", "AccessDenied", "ProtocolMismatch", "Connection", "Io", "Corrupt",
-	"Unavailable", "Internal", "Arithmetic", "OutOfRange", "Conflict", "NotPrepared", "Unmet",
+	"Unavailable", "Internal", "Arithmetic", "OutOfRange", "Conflict", "NotPrepared", "Unmet", "WrongShard",
+	"SeveralShards",
 }
 
 // ErrorCodes is every code this version knows, in the order of their numbers.

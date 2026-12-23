@@ -10,10 +10,13 @@ keywords = ["database", "protocol"]
 categories = ["database"]
 include = ["/src", "/LICENSE"]
 
+[features]
+# What a sharded database is asked, and what the servers of a cluster ask
+# one another: only a build with `cluster` reads or writes them.
+cluster = []
 # Conversions between this crate's JSON and `serde_json`'s `Value`, for
 # an application that keeps its JSON in `serde_json`. Off unless asked
 # for: the server and the bindings do not use them.
-[features]
 serde_json = ["dep:serde_json"]
 
 [dependencies]

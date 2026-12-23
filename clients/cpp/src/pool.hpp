@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "hoie/database/client.hpp"
@@ -20,6 +21,8 @@ namespace hoie::database::detail {
 /// A pooled connection that sat idle this long is pinged before it is
 /// trusted with a request: a server restart may have closed it.
 inline constexpr std::chrono::seconds IDLE_CHECK{20};
+
+class Shards;
 
 /// A connection out of the pool. Released, it goes back, unless it is
 /// broken or still holds a transaction or a lock, in which case it is
@@ -68,11 +71,24 @@ public:
 
     const Config& config() const noexcept { return config_; }
     Lease acquire();
-    /// Closes the idle connections. Ones in use close when released.
+    /// Closes the idle connections, and those of the shards. Ones in use
+    /// close when released.
     void clear();
+    /// The connections to another database, as this pool's are made: the
+    /// same address, password, role, options and TLS, or the same
+    /// connector.
+    std::shared_ptr<Pool> of(std::string database) const;
+    /// Whether a server has said that the database is a sharded one.
+    bool sharded() const noexcept { return sharded_.load(std::memory_order_relaxed); }
+    /// What the client keeps of the sharded database this pool is
+    /// connected to (shards.hpp), read from the server the first time it
+    /// is asked for: null if no server has said that the database is one.
+    std::shared_ptr<Shards> shards();
     /// For a test of the idle check: makes every idle connection look
     /// last used `ago` before now.
     void age_idle(std::chrono::seconds ago);
+    /// How many connections wait for a request: for the tests.
+    std::size_t idle_count();
 
     /// Notes how a transaction's first run beside other writers ended. A
     /// conflict counts for two commits, so that the count rises while
@@ -120,6 +136,11 @@ private:
     std::atomic<std::uint32_t> conflicts_{0};
     /// Counts the transactions begun while conflicts were the rule.
     std::atomic<std::uint32_t> begun_contended_{0};
+    /// Whether a server has said that the database is a sharded one.
+    std::atomic<bool> sharded_{false};
+    /// One reading of the shard map at a time, and what was read.
+    std::mutex reading_;
+    std::shared_ptr<Shards> shards_;
 };
 
 /// What the tests reach inside a client.

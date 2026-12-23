@@ -30,6 +30,52 @@ public final class Admin {
         Db.ok(call(Codec.CREATE_DATABASE, name, password, true));
     }
 
+    /**
+     * Asks a server of a cluster to make a sharded database: one database to
+     * whoever connects to it by its name, held as {@code shards} shards, a
+     * power of two from 1 to 1024, each a database of the cluster with this
+     * password. Its tables are made with {@link Client#createShardedTable}
+     * and {@link Client#createReferenceTable}. An error if a database of
+     * that name exists; a server that is not one of a cluster refuses with
+     * {@link ErrorCode#INVALID_REQUEST}.
+     */
+    public void createShardedDatabase(String name, String password, int shards) {
+        createSharded(name, password, shards, false);
+    }
+
+    /** Makes a sharded database unless a database of that name exists. Does not compare the shards. */
+    public void createShardedDatabaseIfNotExists(String name, String password, int shards) {
+        createSharded(name, password, shards, true);
+    }
+
+    private void createSharded(String name, String password, int shards, boolean ifNotExists) {
+        Db.ok(call(Codec.CREATE_SHARDED, Objects.requireNonNull(name, "name"), Objects.requireNonNull(password, "password"),
+                (long) shards, ifNotExists));
+    }
+
+    /**
+     * Asks a server of a cluster to make database {@code name} sharded where
+     * it is, of at least {@code shards} shards, with nothing copied and
+     * writes refused only for moments ({@code docs/SCALING.md}, section 7).
+     * A database that is not sharded names each of its tables in
+     * {@code tables} with the columns it is split by, the first of its
+     * primary key, or none for a reference table, sent in the list's order;
+     * a table that may not be what that makes it is refused by name, and
+     * nothing is changed. Of a sharded database, {@code tables} is empty,
+     * and shards are split until there are {@code shards}.
+     */
+    public void shardDatabase(String name, int shards, List<ShardKey> tables) {
+        Db.ok(call(Codec.SHARD_DATABASE, Objects.requireNonNull(name, "name"), (long) shards, List.copyOf(tables)));
+    }
+
+    /**
+     * Splits the shards of a sharded database until there are
+     * {@code shards}: {@link #shardDatabase(String, int, List)} with no tables.
+     */
+    public void shardDatabase(String name, int shards) {
+        shardDatabase(name, shards, List.of());
+    }
+
     /** Removes a database and its files. */
     public void dropDatabase(String name) {
         Db.ok(call(Codec.DROP_DATABASE, name, false));

@@ -1,6 +1,6 @@
-// The requests of protocol versions 3 to 9, byte by byte as
-// docs/PROTOCOL.md writes them, and what the builders refuse before
-// anything is sent.
+// The requests of protocol versions 3 to 9 and of version 11, byte by
+// byte as docs/PROTOCOL.md writes them, and what the builders refuse
+// before anything is sent.
 
 using System;
 using System.Collections.Generic;
@@ -68,6 +68,50 @@ public class StatementsTests
             Bytes(new Request.Admin(new AdminRequest.Grant("reader", "orders", Rights.Read | Rights.Insert))));
 
     [Fact]
+    public void AShardedDatabaseIsMadeAsTheProtocolWritesIt() =>
+        Assert.Equal(
+            Unspaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 01"),
+            Bytes(new Request.Admin(new AdminRequest.CreateSharded("shop", "pw", 64, true))));
+
+    [Fact]
+    public void ADatabaseIsMadeShardedWhereItIsAsTheProtocolWritesIt()
+    {
+        // Not sharded: its table accounts split by its column id, its table items a reference table.
+        Assert.Equal(
+            Unspaced("e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"),
+            Bytes(new Request.Admin(new AdminRequest.Shard("shop", 4, [("accounts", ["id"]), ("items", [])]))));
+        // Sharded already: no tables.
+        Assert.Equal(
+            Unspaced("e8 07 12 19 04 73 68 6f 70 08 00"),
+            Bytes(new Request.Admin(new AdminRequest.Shard("shop", 8, []))));
+    }
+
+    [Fact]
+    public void TheTablesOfAShardedDatabaseAreMadeAsTheProtocolWritesThem()
+    {
+        // Split by the first column of its primary key.
+        TableDef orders = new TableDef("orders").Column(new ColumnDef("customer", ColumnType.Int)).Column(new ColumnDef("n", ColumnType.Int)).PrimaryKey(["customer", "n"]);
+        Assert.Equal(
+            Unspaced("e8 07 17 02 06 6f 72 64 65 72 73 02 08 63 75 73 74 6f 6d 65 72 02 00 00 00 01 6e 02 00 00 00 02 08 63 75 73 74 6f 6d 65 72 01 6e 00 00 00 00 01 00"),
+            Bytes(new Request.Shard(new ShardRequest.CreateTable(orders.Spec, 1, false))));
+        // A reference table, made unless it exists.
+        TableDef items = new TableDef("items").Column(new ColumnDef("id", ColumnType.Int)).PrimaryKey(["id"]);
+        Assert.Equal(
+            Unspaced("e8 07 17 02 05 69 74 65 6d 73 01 02 69 64 02 00 00 00 01 02 69 64 00 00 00 00 00 01"),
+            Bytes(new Request.Shard(new ShardRequest.CreateTable(items.Spec, 0, true))));
+    }
+
+    // The errors of a sharded database are the last this client knows: the
+    // number after them reads as Internal, as any it does not know.
+    [Fact]
+    public void ACodePastTheLastThisClientKnowsReadsAsInternal()
+    {
+        Assert.Equal(ErrorCode.WrongShard, DbException.CodeFromWire(25));
+        Assert.Equal(ErrorCode.SeveralShards, DbException.CodeFromWire(26));
+        Assert.Equal(ErrorCode.Internal, DbException.CodeFromWire(27));
+    }
+
+    [Fact]
     public void TheAnswerToExplainIsReadWithTheWayIn()
     {
         string answer = Unspaced(ExplainAnswer);
@@ -100,6 +144,11 @@ public class StatementsTests
             new Request.Admin(new AdminRequest.Hold("a")),
             new Request.Admin(new AdminRequest.Attach("a", true)),
             new Request.Admin(new AdminRequest.Detach("a")),
+            new Request.Admin(new AdminRequest.CreateSharded("a", "pw", 1024, false)),
+            new Request.Admin(new AdminRequest.Shard("a", 1024, [("t", ["a", "b"]), ("u", [])])),
+            new Request.Admin(new AdminRequest.Shard("a", 2, [])),
+            new Request.Shard(new ShardRequest.CreateTable(new TableDef("t").Column(new ColumnDef("a", ColumnType.Int)).PrimaryKey(["a"]).Spec, 1, false)),
+            new Request.Shard(new ShardRequest.CreateTable(new TableDef("t").Column(new ColumnDef("a", ColumnType.Int)).PrimaryKey(["a"]).Spec, 0, true)),
         ];
         foreach (Request request in requests)
         {

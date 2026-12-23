@@ -164,7 +164,18 @@ pub struct Wal {
     pub sync: bool,
     /// Whether each record says when its commit was made.
     stamp: bool,
+    /// Where the log is kept beside this server's disk, if it is: asked
+    /// after each sync, with the file and how far its records go, and
+    /// answered once they are there too. A record counts as on disk
+    /// only then (`docs/SCALING.md`, section 4). An error is the log's:
+    /// it has then failed, as after a sync that did.
+    #[cfg(feature = "cluster")]
+    kept_elsewhere: std::sync::OnceLock<Kept>,
 }
+
+/// Has the log's records, up to a place in a file, kept elsewhere.
+#[cfg(feature = "cluster")]
+pub type Kept = Arc<dyn Fn(u64, u64) -> std::io::Result<()> + Send + Sync>;
 
 fn failed() -> Error {
     Error::Io(std::io::Error::other("an earlier write to the log failed"))
@@ -215,7 +226,22 @@ impl Wal {
             syncs: AtomicU64::new(0),
             sync,
             stamp: false,
+            #[cfg(feature = "cluster")]
+            kept_elsewhere: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Has every sync from now on followed by `keep`: see
+    /// `kept_elsewhere`. Once, for the log's life.
+    #[cfg(feature = "cluster")]
+    pub fn keep_elsewhere(&self, keep: Kept) {
+        let _ = self.kept_elsewhere.set(keep);
+    }
+
+    /// Whether a sync of the log waits for another server as well.
+    #[cfg(feature = "cluster")]
+    pub fn is_kept_elsewhere(&self) -> bool {
+        self.kept_elsewhere.get().is_some()
     }
 
     /// Has every record from now on say when its commit was made, none
@@ -387,11 +413,24 @@ impl Wal {
             synced.syncing = true;
             drop(synced);
             let syncing = Syncing(self, std::thread::panicking());
+            #[cfg(not(feature = "cluster"))]
             let (file, appended) = {
                 let tail = self.tail();
                 (tail.file.clone(), tail.appended)
             };
+            #[cfg(feature = "cluster")]
+            let (file, appended, at) = {
+                let tail = self.tail();
+                (tail.file.clone(), tail.appended, (tail.generation, tail.offset))
+            };
             let result = if self.sync { file.sync() } else { Ok(()) };
+            // On this disk, and then wherever else it is kept: only
+            // then is it what a commit waits for.
+            #[cfg(feature = "cluster")]
+            let result = match (result, self.kept_elsewhere.get()) {
+                (Ok(()), Some(keep)) => keep(at.0, at.1),
+                (result, _) => result,
+            };
             drop(syncing);
             if self.sync {
                 self.syncs.fetch_add(1, Ordering::Relaxed);
@@ -427,6 +466,12 @@ impl Wal {
         let mut tail = self.tail();
         let result = (|| {
             tail.file.sync()?;
+            // All of the file that ends here is kept wherever the log
+            // is, before the next is begun.
+            #[cfg(feature = "cluster")]
+            if let Some(keep) = self.kept_elsewhere.get() {
+                keep(tail.generation, tail.offset)?;
+            }
             let generation = tail.generation + 1;
             let (file, room) = Self::start_file(&*self.vfs, &self.dir, &self.name, &self.uuid, generation)?;
             Ok::<_, Error>((generation, file, room))
@@ -633,13 +678,25 @@ pub struct Commit<'a> {
 /// be there, so it is returned as the error it is, and the caller must
 /// not go on to delete the file.
 pub fn replay(vfs: &dyn Vfs, dir: &Path, name: &str, uuid: &[u8; 16], generation: u64, on_record: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
+    replay_from(vfs, dir, name, uuid, generation, HEADER_LEN, on_record)
+}
+
+/// `replay`, from byte `from` of the file on: see `replay_file_from`.
+pub fn replay_from(vfs: &dyn Vfs, dir: &Path, name: &str, uuid: &[u8; 16], generation: u64, from: u64, on_record: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
     let file = vfs.open(&wal_path(dir, name, generation), false)?;
-    replay_file(&*file, uuid, generation, on_record)
+    replay_file_from(&*file, uuid, generation, from, on_record)
 }
 
 /// `replay`, of a log file under whatever name it was opened by: a copy
 /// of one reads as the file it was copied from.
 pub fn replay_file(file: &dyn File, uuid: &[u8; 16], generation: u64, on_record: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
+    replay_file_from(file, uuid, generation, HEADER_LEN, on_record)
+}
+
+/// `replay_file`, from byte `from` on, where a record of the file ends
+/// (a commit's `end`): the records before it are not read, and where
+/// the file before ended (`after`) is not known, and said as 0.
+pub fn replay_file_from(file: &dyn File, uuid: &[u8; 16], generation: u64, from: u64, on_record: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
     let len = file.len()?;
     let nothing = |end| Replayed { end, at: 0, after: 0, sealed: 0 };
     let mut head = vec![0u8; HEADER_LEN as usize];
@@ -653,10 +710,10 @@ pub fn replay_file(file: &dyn File, uuid: &[u8; 16], generation: u64, on_record:
         let whole = head[..8] == MAGIC[..] && crc32fast::hash(&head[..32]).to_le_bytes() == head[32..];
         return Ok(nothing(if whole { End::Clean } else { End::Torn }));
     }
-    let mut offset = HEADER_LEN;
+    let mut offset = from.clamp(HEADER_LEN, len);
     let mut after = 0;
     // Where the records end, and the seal after them if there is one.
-    let (mut at, mut sealed) = (HEADER_LEN, 0);
+    let (mut at, mut sealed) = (offset, 0);
     loop {
         let ended = |end| Replayed { end, at, after, sealed };
         if offset == len {

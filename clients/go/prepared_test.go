@@ -1,9 +1,10 @@
 package database
 
 // Prepared statements, transactions that begin with their first
-// statement, batches, explain, roles and the archive's moments: the
-// bytes this client sends, set beside those of docs/PROTOCOL.md, and
-// what it does with the server's answers, against a server played here.
+// statement, batches, explain, roles, the archive's moments and sharded
+// databases: the bytes this client sends, set beside those of
+// docs/PROTOCOL.md, and what it does with the server's answers, against
+// a server played here.
 
 import (
 	"bytes"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,6 +147,36 @@ func TestTheAdminRequestsOfVersions6To9(t *testing.T) {
 	}
 }
 
+// The tables of docs/PROTOCOL.md's requests of version 11: orders, of
+// two int columns that are its primary key, and items, of one.
+const (
+	ordersTable = `06 6f 72 64 65 72 73 02
+		08 63 75 73 74 6f 6d 65 72 02 00 00 00
+		01 6e 02 00 00 00
+		02 08 63 75 73 74 6f 6d 65 72 01 6e
+		00 00 00 00`
+	itemsTable = "05 69 74 65 6d 73 01 02 69 64 02 00 00 00 01 02 69 64 00 00 00 00"
+)
+
+// docs/PROTOCOL.md's database shop made sharded where it is, of four
+// shards: accounts split by its column id, items a reference table.
+const shardedWhereItIs = "e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"
+
+func ordersAndItems() (TableDef, TableDef) {
+	orders := NewTable("orders").Column(NewColumn("customer", TypeInt)).Column(NewColumn("n", TypeInt)).PrimaryKey("customer", "n")
+	return orders, NewTable("items").Column(NewColumn("id", TypeInt)).PrimaryKey("id")
+}
+
+func TestTheRequestsOfVersion11AreTheDocumentsBytes(t *testing.T) {
+	orders, items := ordersAndItems()
+	sameBytes(t, "a sharded database", encoded(t, createShardedRequest("shop", "pw", 64, true)), spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 01"))
+	sameBytes(t, "a table split by the first column of its key", encoded(t, shardCreateTableRequest(orders.spec, 1, false)), spaced("e8 07 17 02 "+ordersTable+" 01 00"))
+	sameBytes(t, "a reference table", encoded(t, shardCreateTableRequest(items.spec, 0, true)), spaced("e8 07 17 02 "+itemsTable+" 00 01"))
+	sameBytes(t, "a database made sharded where it is", encoded(t, shardDatabaseRequest("shop", 4, []ShardKey{{"accounts", []string{"id"}}, {"items", nil}})), spaced(shardedWhereItIs))
+	sameBytes(t, "a sharded database, its shards split", encoded(t, shardDatabaseRequest("shop", 8, nil)), spaced("e8 07 12 19 04 73 68 6f 70 08 00"))
+	sameBytes(t, "the most shards a request counts", encoded(t, shardDatabaseRequest("shop", 1<<32-1, nil)), spaced("e8 07 12 19 04 73 68 6f 70 ff ff ff ff 0f 00"))
+}
+
 func TestRightsAreNamedAsTheServerNamesThem(t *testing.T) {
 	for name, want := range map[string]Rights{"read": RightsRead, "insert": RightsInsert, "update": RightsUpdate, "delete": RightsDelete, "schema": RightsSchema, "write": RightsWrite, "all": RightsAll} {
 		got, err := ParseRights(name)
@@ -171,32 +203,45 @@ func TestRightsAreNamedAsTheServerNamesThem(t *testing.T) {
 // ------------------------------------------------------------------ played
 
 // played is a server played by the test, over a Unix domain socket:
-// every request it is sent is kept, without its length and timeout, and
-// answered by answer, which is given that and how many requests came
-// before it. A greeting and a ping are answered by themselves, and not
-// kept. It is also a Transport, as the database held in a process is
-// (near): there each request is one Call, and calls counts them.
+// every request it is sent is kept, without its length and timeout, with
+// the database its connection greeted, and answered by answer, which is
+// given that and how many requests came before it. A greeting and a ping
+// are answered by themselves, and not kept: a greeting with name as the
+// server's name. It is also a Transport, as the database held in a
+// process is (near): there each request is one Call, and calls counts
+// them.
 type played struct {
 	mu     sync.Mutex
 	sent   [][]byte
+	on     []string
 	calls  int
+	name   string
 	answer func(req []byte, before int) [][]byte
+	// greetedNear is the database the Transport was last greeted with.
+	greetedNear string
 }
 
-// reply is the answer to one frame, without its length: each answer
-// after its own length.
-func (p *played) reply(payload []byte) []byte {
+// reply is the answer to one frame of a connection that greeted the
+// server with database, without its length: each answer after its own
+// length.
+func (p *played) reply(payload []byte, database *string) []byte {
 	_, n := binary.Uvarint(payload)
 	req := append([]byte(nil), payload[n:]...)
 	var answers [][]byte
 	switch req[0] {
 	case reqHello:
-		answers = [][]byte{{0x02, 0x0a, 0x00, 0x00, 0x00, 0x00}}
+		// The version, then the database's name after its length.
+		length, n := binary.Uvarint(req[5:])
+		p.mu.Lock()
+		*database = string(req[5+n : 5+n+int(length)])
+		p.mu.Unlock()
+		answers = [][]byte{append([]byte{0x02, 0x0b, 0x00, 0x00, 0x00, byte(len(p.name))}, p.name...)}
 	case reqPing:
 		answers = [][]byte{okAnswer}
 	default:
 		p.mu.Lock()
 		p.sent = append(p.sent, req)
+		p.on = append(p.on, *database)
 		before := len(p.sent) - 1
 		p.mu.Unlock()
 		answers = p.answer(req, before)
@@ -213,7 +258,7 @@ func (p *played) Call(_ context.Context, frame []byte) ([]byte, error) {
 	p.mu.Lock()
 	p.calls++
 	p.mu.Unlock()
-	return p.reply(frame[4:]), nil
+	return p.reply(frame[4:], &p.greetedNear), nil
 }
 
 func (p *played) Close() error { return nil }
@@ -251,6 +296,7 @@ func (p *played) client(t *testing.T) *Client {
 			}
 			go func() {
 				defer c.Close()
+				var greeted string
 				for {
 					var length [4]byte
 					if _, err := io.ReadFull(c, length[:]); err != nil {
@@ -260,7 +306,7 @@ func (p *played) client(t *testing.T) *Client {
 					if _, err := io.ReadFull(c, payload); err != nil {
 						return
 					}
-					if _, err := c.Write(p.reply(payload)); err != nil {
+					if _, err := c.Write(p.reply(payload, &greeted)); err != nil {
 						return
 					}
 				}
@@ -674,6 +720,117 @@ func TestACommitThatFailsWithoutAConflictIsNotRunAgain(t *testing.T) {
 	}
 }
 
+// acrossShards is a server of a sharded database, played to work that
+// writes on two shards. A transaction that is the only writer is refused
+// the second: at its second statement, or, where atCommit, at its
+// commit. One beside the other writers is answered commit at its commit.
+func acrossShards(atCommit bool, commit []byte) *played {
+	var exclusive atomic.Bool
+	return &played{answer: func(req []byte, _ int) [][]byte {
+		switch {
+		case req[0] == reqBeginWith:
+			exclusive.Store(req[1] == uint8(ast.TxnExclusive))
+		case req[0] == reqRollback:
+			return [][]byte{okAnswer}
+		case exclusive.Load() && (req[0] == reqCommit) == atCommit:
+			return [][]byte{errorAnswer(CodeSeveralShards)}
+		case req[0] == reqCommit:
+			return [][]byte{commit}
+		}
+		return [][]byte{noRows}
+	}}
+}
+
+// begun is the kinds of the transactions the played server was asked to
+// begin, in order: 01 for the only writer, 02 for one beside the others.
+func (p *played) begun() string {
+	var kinds []string
+	for _, req := range p.requests() {
+		if strings.HasPrefix(req, "14") {
+			kinds = append(kinds, req[2:4])
+		}
+	}
+	return strings.Join(kinds, " ")
+}
+
+// Work that Transaction ran as the only writer and that was refused a
+// second shard is run beside the other writers from then on, whatever
+// work made of the refusal: until it commits, or fails otherwise, or has
+// been run 24 times in all, and then the last conflict is returned.
+func TestWorkRefusedASecondShardAsTheOnlyWriterIsRunBesideTheOthersAgain(t *testing.T) {
+	ctx := context.Background()
+	runs := 0
+	work := func(tx *Transaction) error {
+		runs++
+		for key := range 2 {
+			if _, err := tx.Query(ctx, QueryTable("t").Key(key)); err != nil {
+				return errors.New("the work's own error")
+			}
+		}
+		return nil
+	}
+
+	// It conflicts every time: two runs beside the others, one as the
+	// only writer, and 21 more beside the others.
+	p := acrossShards(false, errorAnswer(CodeConflict))
+	db := p.client(t)
+	if err := db.Transaction(ctx, work); !isCode(err, CodeConflict) {
+		t.Fatalf("the transaction ended with %v", err)
+	}
+	if want := "02 02 01" + strings.Repeat(" 02", 21); runs != 24 || p.begun() != want {
+		t.Errorf("work ran %d times, in transactions of the kinds %s", runs, p.begun())
+	}
+	// Of those, the first run alone counts as a conflict.
+	if got := db.pool.conflicts.Load(); got != 2 {
+		t.Errorf("the conflicts count %d", got)
+	}
+
+	// Refused at once, it commits beside the others: the run that was
+	// refused is undone first, and counts for nothing.
+	runs = 0
+	p = acrossShards(false, okAnswer)
+	db = p.client(t)
+	db.config.OptimisticRuns = 0
+	if err := db.Transaction(ctx, work); err != nil {
+		t.Fatal(err)
+	}
+	sent := p.requests()
+	if runs != 2 || p.begun() != "01 02" || len(sent) != 6 || sent[2] != rollback || sent[5] != commit {
+		t.Errorf("work ran %d times, and %v was sent", runs, sent)
+	}
+	if got := db.pool.conflicts.Load(); got != 0 {
+		t.Errorf("the conflicts count %d", got)
+	}
+
+	// Refused at its commit, and failing beside the others for another
+	// reason than a conflict: that is the end of it.
+	runs = 0
+	p = acrossShards(true, errorAnswer(CodeUnavailable))
+	db = p.client(t)
+	db.config.OptimisticRuns = 0
+	if err := db.Transaction(ctx, work); !isCode(err, CodeUnavailable) {
+		t.Fatalf("the transaction ended with %v", err)
+	}
+	if runs != 2 || p.begun() != "01 02" {
+		t.Errorf("work ran %d times, in transactions of the kinds %s", runs, p.begun())
+	}
+
+	// Exclusive is refused, and runs its work once.
+	runs = 0
+	p = acrossShards(false, okAnswer)
+	if err := p.client(t).Exclusive(ctx, func(tx *Transaction) error {
+		runs++
+		for key := range 2 {
+			if _, err := tx.Query(ctx, QueryTable("t").Key(key)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); !isCode(err, CodeSeveralShards) || runs != 1 {
+		t.Errorf("exclusive ended with %v after %d runs", err, runs)
+	}
+}
+
 // How a client counts the conflicts of its transactions' first runs, as
 // the Rust client counts them.
 func TestAClientCountsConflictsAsTheRustClientDoes(t *testing.T) {
@@ -732,6 +889,66 @@ func TestAClientCountsConflictsAsTheRustClientDoes(t *testing.T) {
 	if got := p.conflicts.Load(); got != 0 {
 		t.Fatalf("it fell to %d", got)
 	}
+}
+
+// What each method sends: a sharded database, made unless it exists
+// where the method says so; a table with as many columns of shard key as
+// it was given, and a reference table with none, neither of them made
+// unless it exists; and a database made sharded where it is, with its
+// tables in the order given, or with none when it is sharded already.
+func TestAShardedDatabaseIsMadeAndItsTablesSayHowTheyAreSplit(t *testing.T) {
+	p := &played{answer: always(okAnswer)}
+	db := p.client(t)
+	ctx := context.Background()
+	orders, items := ordersAndItems()
+	for _, err := range []error{
+		db.Admin().CreateShardedDatabase(ctx, "shop", "pw", 64),
+		db.Admin().CreateShardedDatabaseIfNotExists(ctx, "shop", "pw", 64),
+		db.CreateShardedTable(ctx, orders, "customer"),
+		db.CreateShardedTable(ctx, orders, "customer", "n"),
+		db.CreateReferenceTable(ctx, items),
+		db.Admin().ShardDatabase(ctx, "shop", 4, ShardKey{"accounts", []string{"id"}}, ShardKey{Table: "items"}),
+		db.Admin().ShardDatabase(ctx, "shop", 8),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sharded := "12 18 04 73 68 6f 70 02 70 77 40"
+	// Without the time limit the examples give.
+	whereItIs := strings.TrimPrefix(shardedWhereItIs, "e8 07 ")
+	var want []string
+	for _, request := range []string{sharded + " 00", sharded + " 01", "17 02 " + ordersTable + " 01 00", "17 02 " + ordersTable + " 02 00", "17 02 " + itemsTable + " 00 00", whereItIs, "12 19 04 73 68 6f 70 08 00"} {
+		want = append(want, hex.EncodeToString(spaced(request)))
+	}
+	sameRequests(t, p, want...)
+}
+
+// A shard key is the first columns of the primary key, and at least one
+// of them: anything else is refused here, and nothing is sent.
+func TestAShardKeyThatIsNotTheFirstColumnsOfThePrimaryKeyIsRefused(t *testing.T) {
+	p := &played{answer: always(okAnswer)}
+	db := p.client(t)
+	ctx := context.Background()
+	orders, _ := ordersAndItems()
+	for _, c := range []struct {
+		key  []string
+		said string
+	}{
+		{nil, `[]`},
+		{[]string{"n"}, `["n"]`},
+		{[]string{"n", "customer"}, `["n", "customer"]`},
+		{[]string{"customer", "item"}, `["customer", "item"]`},
+		{[]string{"customer", "n", "item"}, `["customer", "n", "item"]`},
+	} {
+		err := db.CreateShardedTable(ctx, orders, c.key...)
+		var refused *DbError
+		want := `the shard key of table "orders" is the first columns of its primary key ["customer", "n"]: not ` + c.said
+		if !errors.As(err, &refused) || refused.Code != CodeInvalidRequest || refused.Message != want {
+			t.Errorf("%q was refused with %v, not %s", c.key, err, want)
+		}
+	}
+	sameRequests(t, p)
 }
 
 // A query that reads the whole table and takes a parameter reads back as

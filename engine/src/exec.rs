@@ -109,7 +109,7 @@ fn bound_prefix(ctx: &Ctx, scope: &Scope, exprs: &[Expr], parts: &KeyParts) -> R
 
 /// A range as the first key to read and the first key not to: `None` for
 /// the tree's own ends. An empty range is `Ok(None)`.
-fn range_bytes(ctx: &Ctx, scope: &Scope, range: &KeyRange, parts: &KeyParts) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>> {
+pub(crate) fn range_bytes(ctx: &Ctx, scope: &Scope, range: &KeyRange, parts: &KeyParts) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>> {
     // The bytes of a bound, or `None` if it holds a NULL that is to
     // match nothing, as a comparison with NULL does.
     let prefix = |exprs: &[Expr]| -> Result<Option<Vec<u8>>> {
@@ -212,6 +212,8 @@ pub fn entry_pk<'k>(key: &'k [u8], value: &[u8]) -> Result<&'k [u8]> {
 }
 
 pub fn fetch(ctx: &Ctx, table: &Table, pk: &[u8]) -> Result<Option<Row>> {
+    #[cfg(feature = "cluster")]
+    ctx.reads(|| crate::aside::Span::key(table.id, 0, pk))?;
     let found = btree::get(ctx.pages, table.root, pk)?;
     if found.is_some() {
         ctx.cost.row();
@@ -251,14 +253,82 @@ impl Spare {
     }
 }
 
+/// Fails where `range`, a run of keys of `table`'s primary key or of an
+/// index that begins with its shard key, gives each column of the shard
+/// key one value at both its ends, and that key is another shard's: a
+/// statement sent here by a map from before this shard was split, which
+/// would find none of the rows it is for and say so as if there were
+/// none. It is refused as an insert of another shard's row is
+/// (`Tx::own`), and its sender reads the map again.
+#[cfg(feature = "cluster")]
+pub(crate) fn own_range(ctx: &Ctx, scope: &Scope, table: &Table, range: &KeyRange) -> Result<()> {
+    let shard = &ctx.catalog.shard;
+    let Some(key) = shard.keys.get(&table.id).map(|key| *key as usize).filter(|key| *key > 0) else { return Ok(()) };
+    let (Bound::Included(lower) | Bound::Excluded(lower), Bound::Included(upper) | Bound::Excluded(upper)) = (&range.lower, &range.upper) else { return Ok(()) };
+    if lower.len() < key || upper.len() < key {
+        return Ok(());
+    }
+    let mut values = Vec::with_capacity(key);
+    for ((i, lower), upper) in table.pk.iter().zip(lower).zip(upper).take(key) {
+        let ty = &table.cols[*i].def.ty;
+        let (Some(lower), Some(upper)) = (database_protocol::shard::stored(ty, &eval(ctx, scope, lower)?), database_protocol::shard::stored(ty, &eval(ctx, scope, upper)?)) else { return Ok(()) };
+        if lower != upper {
+            return Ok(());
+        }
+        values.push(lower);
+    }
+    if database_protocol::shard::holds(shard.number, shard.bits, database_protocol::shard::hash(&values)) {
+        return Ok(());
+    }
+    Err(Error::db(ErrorCode::WrongShard, format!("rows of table {:?} with this shard key are not shard {}'s, by version {} of the map", table.name, shard.number, shard.map)))
+}
+
+/// Fails where a query that names no way in names one shard key by its
+/// filter (`shard::keyed_by_filter`), and that key is another shard's:
+/// as `own_range` does for one that names it by a run of keys.
+#[cfg(feature = "cluster")]
+fn own_filter(ctx: &Ctx, q: &Query, table: &Table) -> Result<()> {
+    if q.filter.is_none() || !q.access.is_unnamed() {
+        return Ok(());
+    }
+    let shard = &ctx.catalog.shard;
+    let Some(key) = shard.keys.get(&table.id).map(|key| *key as usize).filter(|key| *key > 0) else { return Ok(()) };
+    let columns: Vec<(String, Type)> = table.pk.iter().take(key).map(|i| (table.cols[*i].def.name.clone(), table.cols[*i].def.ty.clone())).collect();
+    let type_of = |name: &str| table.cols.iter().find(|column| column.def.name == name).map(|column| column.def.ty.clone());
+    let Some(values) = database_protocol::shard::keyed_by_filter(q, &columns, &type_of, ctx.params) else { return Ok(()) };
+    if database_protocol::shard::holds(shard.number, shard.bits, database_protocol::shard::hash(&values)) {
+        return Ok(());
+    }
+    Err(Error::db(ErrorCode::WrongShard, format!("rows of table {:?} with this shard key are not shard {}'s, by version {} of the map", table.name, shard.number, shard.map)))
+}
+
+/// Whether index `i` of `table` begins with the columns of its shard
+/// key, as an index a shard map routes by does (`Split::leading`).
+#[cfg(feature = "cluster")]
+fn leads(ctx: &Ctx, table: &Table, i: usize) -> bool {
+    let Some(key) = ctx.catalog.shard.keys.get(&table.id).map(|key| *key as usize).filter(|key| *key > 0) else { return false };
+    let keys = &table.indexes[i].def.keys;
+    keys.len() >= key && table.pk.iter().take(key).zip(keys).all(|(column, k)| !k.each && matches!(&k.expr, Expr::Column(None, name) if *name == table.cols[*column].def.name))
+}
+
 /// Reads the rows an access path names, in its order.
 fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
+    // What a part of an entry of the order reads is noted: the runs of
+    // primary keys it names, or the whole table for any other way in.
+    #[cfg(feature = "cluster")]
+    if !matches!(access, Access::Primary { .. }) {
+        ctx.reads(|| crate::aside::Span::table(table.id))?;
+    }
     match access {
         Access::Primary { ranges, reverse } => {
             let parts = pk_parts(table);
             let mut spare = Spare::default();
             for range in ranges {
+                #[cfg(feature = "cluster")]
+                own_range(ctx, outer, table, range)?;
                 let Some((start, end)) = range_bytes(ctx, outer, range, parts)? else { continue };
+                #[cfg(feature = "cluster")]
+                ctx.reads(|| crate::aside::Span { table: table.id, tree: 0, start: start.clone().unwrap_or_default(), end: end.clone() })?;
                 let done = walk_range(ctx, table.root, start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
                     ctx.cost.row();
                     let mut buf = spare.take();
@@ -285,7 +355,13 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
             // item: give each row once.
             let mut seen = table.indexes[i].def.keys.iter().any(|k| k.each).then(HashSet::new);
             let mut spare = Spare::default();
+            #[cfg(feature = "cluster")]
+            let leads = leads(ctx, table, i);
             for range in ranges {
+                #[cfg(feature = "cluster")]
+                if leads {
+                    own_range(ctx, outer, table, range)?;
+                }
                 let Some((start, end)) = range_bytes(ctx, outer, range, &parts)? else { continue };
                 let done = walk_range(ctx, table.index_roots[i], start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
                     ctx.cost.entry();
@@ -404,6 +480,8 @@ fn most_gathered(table: &Table) -> u64 {
 /// which it was. The rows come in primary key order, as the whole table
 /// gives them, except from a tree read in the query's own order.
 fn scan_chosen(ctx: &Ctx, table: &Table, choice: Option<Choice>, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
+    #[cfg(feature = "cluster")]
+    ctx.reads(|| crate::aside::Span::table(table.id))?;
     let index_name = |tree: Tree| match tree {
         Tree::Primary => None,
         Tree::Index(i) => Some(table.indexes[i].def.name.clone()),
@@ -635,6 +713,8 @@ fn table_of<'a>(ctx: &Ctx<'a>, name: &str) -> Result<&'a Table> {
 pub fn for_each_match(ctx: &Ctx, q: &Query, outer: &Scope, stopped: &Cell<bool>, f: &mut dyn FnMut(&Scope, &Hit) -> Result<bool>) -> Result<()> {
     let table = table_of(ctx, &q.table)?;
     let alias = q.alias.as_deref().unwrap_or(&table.name);
+    #[cfg(feature = "cluster")]
+    own_filter(ctx, q, table)?;
     let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, false));
     matches_through(ctx, q, table, alias, chosen, outer, stopped, f)
 }
@@ -739,7 +819,7 @@ fn finish_row(ctx: &Ctx, q: &Query, scope: &Scope, base: &Hit, stopped: &Cell<bo
 
 /// A row's values as bytes that are equal exactly when the rows are the
 /// same, for grouping and for DISTINCT.
-fn row_key(values: &[Value]) -> Vec<u8> {
+pub fn row_key(values: &[Value]) -> Vec<u8> {
     let mut out = Vec::new();
     for value in values {
         // Numbers of different kinds that are equal must agree.
@@ -758,7 +838,7 @@ fn sort_rows(rows: &mut [(Vec<Value>, Vec<Value>)], order: &[Order]) {
     rows.sort_by(|a, b| order_cmp(&a.0, &b.0, order));
 }
 
-fn order_cmp(a: &[Value], b: &[Value], order: &[Order]) -> Ordering {
+pub fn order_cmp(a: &[Value], b: &[Value], order: &[Order]) -> Ordering {
     for ((x, y), o) in a.iter().zip(b).zip(order) {
         let nulls_last = o.nulls_last.unwrap_or(!o.desc);
         let c = match (x.is_null(), y.is_null()) {
@@ -861,6 +941,8 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     // is in that order, and then needs no sort: it stops when it is
     // full (R-Q24).
     let page = !q.order_by.is_empty() && wanted.is_some() && !q.with_total && !q.distinct && q.joins.is_empty();
+    #[cfg(feature = "cluster")]
+    own_filter(ctx, q, table)?;
     let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, page));
     let in_order = matches!(chosen, Some(Some(Choice::Ordered { .. })));
 
@@ -951,7 +1033,7 @@ fn split<'q>(e: &'q Expr, outputs: &[&str], plain: &mut Vec<&'q Expr>, aggs: &mu
     }
 }
 
-enum Acc {
+pub(crate) enum Acc {
     Count(u64),
     Sum(Value),
     Best(Value),
@@ -960,10 +1042,10 @@ enum Acc {
     Bool(Option<bool>),
 }
 
-struct Group {
-    known: AggValues,
-    accs: Vec<Acc>,
-    seen: Vec<HashSet<Vec<u8>>>,
+pub(crate) struct Group {
+    pub(crate) known: AggValues,
+    pub(crate) accs: Vec<Acc>,
+    pub(crate) seen: Vec<HashSet<Vec<u8>>>,
 }
 
 fn add(a: &Value, b: &Value) -> Result<Value> {
@@ -973,7 +1055,10 @@ fn add(a: &Value, b: &Value) -> Result<Value> {
     eval::arith(ArithOp::Add, a, b)
 }
 
-fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
+/// The parts of a query that groups: the largest parts of what it
+/// selects, tests and sorts by that hold no aggregate, and its
+/// aggregates, each where it stands in the query.
+fn parts_of(q: &Query) -> Result<(Vec<&Expr>, Vec<&Expr>)> {
     if q.select.is_empty() {
         return Err(invalid("a query that groups must say what to select"));
     }
@@ -995,7 +1080,12 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
             return Err(invalid("a group key cannot hold an aggregate"));
         }
     }
-    let new_group = |known: AggValues| Group {
+    Ok((plain, agg_nodes))
+}
+
+/// A group of no rows yet.
+fn new_group(agg_nodes: &[&Expr], known: AggValues) -> Group {
+    Group {
         known,
         accs: agg_nodes
             .iter()
@@ -1009,12 +1099,26 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
             })
             .collect(),
         seen: agg_nodes.iter().map(|_| HashSet::new()).collect(),
-    };
+    }
+}
+
+/// Whether `value` takes the place of `best`, the least or the greatest
+/// so far.
+fn betters(func: AggFunc, value: &Value, best: &Value) -> Result<bool> {
+    if best.is_null() {
+        return Ok(true);
+    }
+    let o = eval::compare(value, best)?.unwrap_or(Ordering::Equal);
+    Ok(if func == AggFunc::Min { o == Ordering::Less } else { o == Ordering::Greater })
+}
+
+fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
+    let (plain, agg_nodes) = parts_of(q)?;
 
     let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     let stopped = Cell::new(false);
-    for_each_match(ctx, q, outer, &stopped, &mut |scope, _| {
+    let mut row = |scope: &Scope, _: &Hit| {
         let key = row_key(&q.group_by.iter().map(|e| eval(ctx, scope, e)).collect::<Result<Vec<_>>>()?);
         let g = match index.get(&key) {
             Some(g) => *g,
@@ -1023,7 +1127,7 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
                 for e in &plain {
                     known.insert(*e as *const Expr, eval(ctx, scope, e)?);
                 }
-                groups.push(new_group(known));
+                groups.push(new_group(&agg_nodes, known));
                 index.insert(key, groups.len() - 1);
                 groups.len() - 1
             }
@@ -1050,15 +1154,7 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
                 Acc::Count(count) => *count += 1,
                 Acc::Sum(sum) => *sum = add(sum, &value)?,
                 Acc::Best(best) => {
-                    let better = best.is_null() || {
-                        let o = eval::compare(&value, best)?.unwrap_or(Ordering::Equal);
-                        if *func == AggFunc::Min {
-                            o == Ordering::Less
-                        } else {
-                            o == Ordering::Greater
-                        }
-                    };
-                    if better {
+                    if betters(*func, &value, best)? {
                         *best = value;
                     }
                 }
@@ -1078,7 +1174,23 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
             }
         }
         Ok(true)
-    })?;
+    };
+    #[cfg(not(feature = "cluster"))]
+    for_each_match(ctx, q, outer, &stopped, &mut row)?;
+    // In a cluster's build the rows are read where they lie, if the
+    // query is one that can be (`fast.rs`): else as here, by the way in
+    // that was found for it.
+    #[cfg(feature = "cluster")]
+    {
+        let table = table_of(ctx, &q.table)?;
+        let alias = q.alias.as_deref().unwrap_or(&table.name);
+        own_filter(ctx, q, table)?;
+        let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, false));
+        match crate::fast::groups(ctx, q, table, alias, chosen.as_ref(), outer, &plain, &agg_nodes)? {
+            Some(found) => groups = found,
+            None => matches_through(ctx, q, table, alias, chosen, outer, &stopped, &mut row)?,
+        }
+    }
 
     // With no group keys there is always one group, even of no rows.
     if groups.is_empty() && q.group_by.is_empty() {
@@ -1086,9 +1198,14 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
         for e in &plain {
             known.insert(*e as *const Expr, eval(ctx, outer, e).unwrap_or(Value::Null));
         }
-        groups.push(new_group(known));
+        groups.push(new_group(&agg_nodes, known));
     }
+    groups_out(ctx, q, outer, &agg_nodes, groups)
+}
 
+/// The rows a grouping query gives for its groups, each with what its
+/// aggregates came to: tested, sorted and cut as the query says.
+fn groups_out(ctx: &Ctx, q: &Query, outer: &Scope, agg_nodes: &[&Expr], groups: Vec<Group>) -> Result<RowSet> {
     let columns: Vec<String> = q.select.iter().map(|s| s.name.clone()).collect();
     let mut out: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
     for mut group in groups {
@@ -1124,6 +1241,130 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     let rows: Vec<Vec<Value>> = out.into_iter().skip(q.offset as usize).take(q.limit.unwrap_or(u64::MAX) as usize).map(|(_, row)| row).collect();
     let affected = rows.len() as u64;
     Ok(RowSet { columns, rows, affected, total: q.with_total.then_some(total) })
+}
+
+/// A query that groups or aggregates, as each shard of a sharded
+/// database is asked it when it reads several: the shard's groups,
+/// each with its group keys, the parts of the query that hold no
+/// aggregate, how many rows the shard had of it, and what each
+/// aggregate came to there. An average is asked for as its sum and its
+/// count. `of_shards` makes the query's answer of what they give
+/// (`docs/SCALING.md`, section 6).
+#[cfg(feature = "cluster")]
+pub fn asked_of_each_shard(q: &Query) -> Result<Query> {
+    let (plain, agg_nodes) = parts_of(q)?;
+    let mut each = q.clone();
+    (each.having, each.offset, each.limit, each.with_total) = (None, 0, None, false);
+    each.order_by.clear();
+    let item = |name: String, expr: Expr| Select { name, expr };
+    each.select = q.group_by.iter().enumerate().map(|(n, e)| item(format!("key {n}"), e.clone())).collect();
+    each.select.extend(plain.iter().enumerate().map(|(n, e)| item(format!("part {n}"), (*e).clone())));
+    each.select.push(item("rows".to_string(), database_protocol::expr::count()));
+    for (n, node) in agg_nodes.iter().enumerate() {
+        let Expr::Agg { func, arg, filter, distinct } = node else { unreachable!() };
+        if *distinct {
+            // Each shard would count a value the others have too.
+            return Err(invalid("an aggregate over distinct values is not answered over several shards: give the shard key, or group by the values and count the groups"));
+        }
+        if *func == AggFunc::Avg {
+            for (part, func) in [("sum", AggFunc::Sum), ("count", AggFunc::Count)] {
+                each.select.push(item(format!("{part} {n}"), Expr::Agg { func, arg: arg.clone(), filter: filter.clone(), distinct: false }));
+            }
+        } else {
+            each.select.push(item(format!("agg {n}"), (*node).clone()));
+        }
+    }
+    Ok(each)
+}
+
+/// The answer to `q`, a query that groups or aggregates over several
+/// shards, from what each shard answered `asked_of_each_shard(q)`, in
+/// the order of the shards. Counts and sums are added, the least and
+/// the greatest taken, lists joined, and an average divided once the
+/// sums and counts of all are together; then the query's own `having`,
+/// order and cut are applied, as on one database.
+#[cfg(feature = "cluster")]
+pub fn of_shards(q: &Query, params: &[Value], now: i64, shards: Vec<RowSet>) -> Result<RowSet> {
+    struct Nothing;
+    impl btree::Pages for Nothing {
+        fn page(&self, _: crate::page::PageId) -> Result<crate::page::Page> {
+            Err(invalid("a query over several shards reads no table where their answers are put together"))
+        }
+    }
+    let (plain, agg_nodes) = parts_of(q)?;
+    let short = || Error::db(ErrorCode::Internal, "a shard answered fewer columns than it was asked for");
+    let counted = |value: Option<Value>| match value {
+        Some(Value::Int(n)) if n >= 0 => Ok(n as u64),
+        _ => Err(Error::db(ErrorCode::Internal, "a shard answered a count that is none")),
+    };
+    let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+    // Each group, and whether a shard that had rows of it has said
+    // what its parts without aggregates are.
+    let mut groups: Vec<(Group, bool)> = Vec::new();
+    for set in shards {
+        for row in set.rows {
+            let mut cells = row.into_iter();
+            let keys: Vec<Value> = cells.by_ref().take(q.group_by.len()).collect();
+            let parts: Vec<Value> = cells.by_ref().take(plain.len()).collect();
+            if keys.len() < q.group_by.len() || parts.len() < plain.len() {
+                return Err(short());
+            }
+            let rows = counted(cells.next())?;
+            let key = row_key(&keys);
+            let g = *index.entry(key).or_insert_with(|| {
+                groups.push((new_group(&agg_nodes, AggValues::new()), false));
+                groups.len() - 1
+            });
+            let (group, said) = &mut groups[g];
+            // From the first shard that had rows of the group: on one
+            // with none, they were worked out with no row to read.
+            if !*said && (rows > 0 || group.known.is_empty()) {
+                group.known = plain.iter().zip(parts).map(|(e, value)| (*e as *const Expr, value)).collect();
+                *said = rows > 0;
+            }
+            for (node, acc) in agg_nodes.iter().zip(&mut group.accs) {
+                let Expr::Agg { func, .. } = node else { unreachable!() };
+                let value = cells.next().ok_or_else(short)?;
+                match acc {
+                    Acc::Count(count) => *count += counted(Some(value))?,
+                    Acc::Sum(sum) => {
+                        if !value.is_null() {
+                            *sum = add(sum, &value)?;
+                        }
+                    }
+                    Acc::Best(best) => {
+                        if !value.is_null() && betters(*func, &value, best)? {
+                            *best = value;
+                        }
+                    }
+                    Acc::Avg(sum, count) => {
+                        if !value.is_null() {
+                            *sum = add(sum, &value)?;
+                        }
+                        *count += counted(cells.next())?;
+                    }
+                    Acc::Collect(items) => {
+                        if let Value::List(more) = value {
+                            items.extend(more);
+                        }
+                    }
+                    Acc::Bool(state) => {
+                        if let Value::Bool(b) = value {
+                            *state = Some(match (*state, func) {
+                                (None, _) => b,
+                                (Some(s), AggFunc::BoolAnd) => s && b,
+                                (Some(s), _) => s || b,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let groups = groups.into_iter().map(|(group, _)| group).collect();
+    let (catalog, cost) = (crate::catalog::Catalog::default(), eval::Cost::default());
+    let ctx = Ctx { pages: &Nothing, catalog: &catalog, now, deadline: None, tape: None, params, cost: &cost, plan: false, role: None, watch: None, held: None };
+    groups_out(&ctx, q, &Scope::default(), &agg_nodes, groups)
 }
 
 /// The first column of each row of a query inside an expression.

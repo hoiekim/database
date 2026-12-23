@@ -1203,6 +1203,7 @@ const (
 	reqBeginWith
 	reqBatch
 	reqExplain
+	reqShard
 )
 
 // The schema changes, in a DDL request.
@@ -1213,6 +1214,14 @@ const (
 	ddlDropColumn
 	ddlCreateIndex
 	ddlDropIndex
+)
+
+// What this client asks in a SHARD request: the shard map, and that a
+// sharded database make a table. The others are for a client that runs
+// transactions across shards itself, and for the servers of a cluster.
+const (
+	shardReadMap     uint8 = 1
+	shardCreateTable uint8 = 2
 )
 
 // The administration requests, in an ADMIN request.
@@ -1240,6 +1249,8 @@ const (
 	adminHold
 	adminAttach
 	adminDetach
+	adminCreateSharded
+	adminShard
 )
 
 // The response tags.
@@ -1265,6 +1276,11 @@ type request struct {
 	// a batch. Each goes whole, unless the writer is told to omit it
 	// because the connection keeps it.
 	prepared []uint64
+	// spec is what decides the shard of a sharded database a statement
+	// is for: the ast.QuerySpec, ast.InsertSpec, ast.UpdateSpec or
+	// ast.DeleteSpec of a statement, the preparedRun of a prepared
+	// statement, the []batchItem of a batch, and nil for anything else.
+	spec any
 }
 
 // putRequest writes a request held inside another.
@@ -1308,19 +1324,19 @@ func lockRequest(name string, waitMs uint64) request {
 }
 
 func queryRequest(q ast.QuerySpec) request {
-	return request{tag: reqQuery, fields: func(w *writer) { putQuery(w, q) }}
+	return request{tag: reqQuery, fields: func(w *writer) { putQuery(w, q) }, spec: q}
 }
 
 func insertRequest(i ast.InsertSpec) request {
-	return request{tag: reqInsert, fields: func(w *writer) { putInsert(w, i) }}
+	return request{tag: reqInsert, fields: func(w *writer) { putInsert(w, i) }, spec: i}
 }
 
 func updateRequest(u ast.UpdateSpec) request {
-	return request{tag: reqUpdate, fields: func(w *writer) { putUpdate(w, u) }}
+	return request{tag: reqUpdate, fields: func(w *writer) { putUpdate(w, u) }, spec: u}
 }
 
 func deleteRequest(d ast.DeleteSpec) request {
-	return request{tag: reqDelete, fields: func(w *writer) { putDelete(w, d) }}
+	return request{tag: reqDelete, fields: func(w *writer) { putDelete(w, d) }, spec: d}
 }
 
 func ddlRequest(sub uint8, fields func(w *writer)) request {
@@ -1374,6 +1390,23 @@ func dropIndexRequest(table, index string, ifExists bool) request {
 		w.text(index)
 		w.flag(ifExists)
 	})
+}
+
+// shardMapRequest asks a sharded database for its shard map.
+func shardMapRequest() request {
+	return request{tag: reqShard, fields: func(w *writer) { w.u8(shardReadMap) }}
+}
+
+// shardCreateTableRequest makes a table of a sharded database: key is
+// how many of the first columns of its primary key are its shard key, 0
+// for a reference table.
+func shardCreateTableRequest(t ast.TableSpec, key int, ifNotExists bool) request {
+	return request{tag: reqShard, fields: func(w *writer) {
+		w.u8(shardCreateTable)
+		putTable(w, t)
+		w.count(key)
+		w.flag(ifNotExists)
+	}}
 }
 
 func adminRequest(sub uint8, fields func(w *writer)) request {
@@ -1501,6 +1534,28 @@ func detachRequest(name string) request {
 	return adminRequest(adminDetach, func(w *writer) { w.text(name) })
 }
 
+func createShardedRequest(name, password string, shards uint32, ifNotExists bool) request {
+	return adminRequest(adminCreateSharded, func(w *writer) {
+		w.text(name)
+		w.text(password)
+		w.varint(uint64(shards))
+		w.flag(ifNotExists)
+	})
+}
+
+// shardDatabaseRequest makes a database sharded where it is: tables in
+// the order the caller gave them, each with the columns it is split by.
+func shardDatabaseRequest(name string, shards uint32, tables []ShardKey) request {
+	return adminRequest(adminShard, func(w *writer) {
+		w.text(name)
+		w.varint(uint64(shards))
+		putList(w, tables, func(w *writer, t ShardKey) {
+			w.text(t.Table)
+			w.texts(t.Columns)
+		})
+	})
+}
+
 // preparedRequest runs a prepared statement with values for its params.
 // The statement goes along, unless the connection keeps it.
 func preparedRequest(p *Prepared, params []any) request {
@@ -1520,7 +1575,13 @@ func preparedRequest(p *Prepared, params []any) request {
 			putRequest(w, p.statement)
 		}
 		putList(w, values, putValue)
-	}, prepared: []uint64{p.id}}
+	}, prepared: []uint64{p.id}, spec: preparedRun{p.statement, values}}
+}
+
+// preparedRun is a prepared statement and the values it is run with.
+type preparedRun struct {
+	statement request
+	params    []any
 }
 
 // beginWithRequest begins a transaction with its first statement.
@@ -1558,7 +1619,7 @@ func batchRequest(items []batchItem) request {
 				w.varint(*item.expect)
 			}
 		}
-	}, prepared: prepared}
+	}, prepared: prepared, spec: items}
 }
 
 func explainRequest(statement request) request {

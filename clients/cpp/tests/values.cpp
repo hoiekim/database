@@ -392,7 +392,8 @@ TEST(an_error_code_this_version_does_not_know_is_internal) {
     CHECK_EQ(error_code_from_wire(0), ErrorCode::Internal);
     CHECK_EQ(error_code_from_wire(22), ErrorCode::Conflict);
     CHECK_EQ(error_code_from_wire(24), ErrorCode::Unmet);
-    CHECK_EQ(error_code_from_wire(25), ErrorCode::Internal);
+    CHECK_EQ(error_code_from_wire(26), ErrorCode::SeveralShards);
+    CHECK_EQ(error_code_from_wire(27), ErrorCode::Internal);
     DbError e(ErrorCode::UniqueViolation, "duplicate key", std::string("users_email"), std::string("users"));
     CHECK_EQ(std::string(e.what()), std::string("duplicate key (users_email)"));
     CHECK(e.violates("users_email"));

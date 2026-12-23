@@ -52,6 +52,19 @@ const OP_ROLE: u8 = 10;
 /// keeps packed (`row.rs`): each of those is logged packed, as it is
 /// stored, after `PACKED`.
 const OP_INSERT_PACKED: u8 = 11;
+/// A shard's vote on an entry of its database's order: the entry's
+/// position, then the vote (`aside.rs`). Its writes are not made.
+#[cfg(feature = "cluster")]
+const OP_VOTE: u8 = 12;
+/// The outcome of an entry the shard voted on: its position, and
+/// whether it committed. If it did, the writes its vote holds are made.
+#[cfg(feature = "cluster")]
+const OP_OUTCOME: u8 = 13;
+/// A change to what a shard is (`aside::Shard`): 1, its number and its
+/// bits; 2, a table's id and how many columns its shard key has; 3, the
+/// version of the map it is at.
+#[cfg(feature = "cluster")]
+const OP_SHARD: u8 = 14;
 
 /// In an `OP_INSERT_PACKED`, in place of a value's own bytes: the value's
 /// tag, its length, and its bytes packed (`pack.rs`). No value's bytes
@@ -89,6 +102,15 @@ pub struct Tx {
     /// rights. `None` for the database's own password, for replaying the
     /// log and for loading a dump: nothing is refused then.
     role: Option<Arc<Role>>,
+    /// For a part of an entry of the order: what it has read and
+    /// written, which its vote sets aside.
+    #[cfg(feature = "cluster")]
+    watch: Option<Box<crate::aside::Watch>>,
+    /// Set while what another shard's log holds is replayed into this
+    /// one, the half of it a split leaves here (`replay_held`): a row
+    /// that is another shard's is passed over.
+    #[cfg(feature = "cluster")]
+    held_only: bool,
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -389,6 +411,9 @@ fn pk_of(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
 fn unique_holder(ctx: &Ctx, table: &Table, i: usize, entry: &Entry, own_pk: &[u8]) -> Result<Option<Vec<u8>>> {
     let Some(offset) = entry.unique else { return Ok(None) };
     let prefix = &entry.key[..offset];
+    // The key is this row's if nobody else holds it: a claim on it.
+    #[cfg(feature = "cluster")]
+    ctx.writes(|| crate::aside::Span::prefix(table.id, i as u32 + 1, prefix))?;
     let mut cursor = Cursor::new(ctx.pages, table.index_roots[i]);
     cursor.seek(prefix)?;
     while let (Some(key), Some(value)) = (cursor.key(), cursor.value()) {
@@ -408,11 +433,202 @@ fn unique_holder(ctx: &Ctx, table: &Table, i: usize, entry: &Entry, own_pk: &[u8
 
 impl Tx {
     pub fn new(writer: Writer, catalog: Catalog, now: i64) -> Tx {
-        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, keep: false, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None }
+        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, keep: false, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held_only: false }
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
-        Ctx { pages: &self.writer, catalog: &self.catalog, now: self.now, deadline: self.deadline, tape: Some(&self.tape), params: &self.params, cost: &self.cost, plan: self.plan, role: self.role.as_deref() }
+        Ctx {
+            pages: &self.writer,
+            catalog: &self.catalog,
+            now: self.now,
+            deadline: self.deadline,
+            tape: Some(&self.tape),
+            params: &self.params,
+            cost: &self.cost,
+            plan: self.plan,
+            role: self.role.as_deref(),
+            #[cfg(feature = "cluster")]
+            watch: self.watch.as_deref(),
+            #[cfg(feature = "cluster")]
+            held: self.held(),
+        }
+    }
+
+    /// What the entries of the order this shard has voted on have set
+    /// aside, if this transaction is held to it: one that writes for
+    /// itself, and is not a fork (which is run again at its commit, by a
+    /// transaction that is held to it) nor the log being replayed.
+    #[cfg(feature = "cluster")]
+    fn held(&self) -> Option<&crate::aside::Shard> {
+        (self.logging && !self.writer.is_fork() && !self.catalog.shard.votes.is_empty()).then_some(&*self.catalog.shard)
+    }
+
+    /// Told that a row's key, or an entry of an index, is about to be
+    /// written: see `Ctx::writes`.
+    #[cfg(feature = "cluster")]
+    fn sets(&self, table: u32, tree: u32, key: &[u8]) -> Result<()> {
+        if !self.logging || self.writer.is_fork() {
+            return Ok(());
+        }
+        self.ctx().writes(|| crate::aside::Span::key(table, tree, key))
+    }
+
+    /// Has the transaction note what it reads and writes from here on:
+    /// it runs a part of an entry of the order.
+    #[cfg(feature = "cluster")]
+    pub fn watch(&mut self) {
+        self.watch = Some(Box::default());
+    }
+
+    /// What the transaction has done since `watch`, as the vote of its
+    /// shard keeps it: its writes as the log would record them, what it
+    /// read, and the keys it wrote. The transaction is to be rolled
+    /// back: the writes are made when the entry commits.
+    #[cfg(feature = "cluster")]
+    pub fn watched(&mut self) -> crate::aside::Vote {
+        let watch = self.watch.take().unwrap_or_default();
+        crate::aside::Vote { word: Vec::new(), writes: std::mem::take(&mut self.log.buf), all: false, read: watch.read.into_inner().unwrap(), wrote: watch.wrote.into_inner().unwrap() }
+    }
+
+    /// Makes the database the shard of this number that holds the keys
+    /// whose hash ends in the low `bits` bits of it.
+    #[cfg(feature = "cluster")]
+    pub fn set_shard(&mut self, number: u32, bits: u8) {
+        self.log_op(OP_SHARD, |w| {
+            w.u8(1);
+            w.u32(number);
+            w.u8(bits);
+        });
+        let shard = Arc::make_mut(&mut self.catalog.shard);
+        (shard.number, shard.bits) = (number, bits);
+    }
+
+    /// Says how a table of a shard is split: by the first `key` columns
+    /// of its primary key, or not at all (0: a reference table).
+    #[cfg(feature = "cluster")]
+    pub fn set_shard_key(&mut self, name: &str, key: u32) -> Result<()> {
+        let table = self.table(name)?;
+        if key as usize > table.pk.len() {
+            return Err(invalid(format!("the shard key of table {name:?} is the first {key} columns of a primary key that has {}", table.pk.len())));
+        }
+        if let Some(column) = table.pk.iter().take(key as usize).map(|i| &table.cols[*i].def).find(|column| !database_protocol::shard::keys(&column.ty)) {
+            return Err(invalid(format!("column {:?} of table {name:?} is of type {}, which a shard key cannot be: a row's shard is worked out from its key by the client too, which needs one form for each value", column.name, column.ty.name())));
+        }
+        self.log_op(OP_SHARD, |w| {
+            w.u8(2);
+            w.u32(table.id);
+            w.varint(u64::from(key));
+        });
+        Arc::make_mut(&mut self.catalog.shard).keys.insert(table.id, key);
+        Ok(())
+    }
+
+    /// Fails if a table of the shard is something a table of a sharded
+    /// database may not be (`docs/SCALING.md`, section 1): asked after a
+    /// change to the tables.
+    #[cfg(feature = "cluster")]
+    pub fn check_shard_tables(&self) -> Result<()> {
+        let key_of = |table: &Table| self.catalog.shard.keys.get(&table.id).map(|key| table.pk.iter().take(*key as usize).map(|i| table.cols[*i].def.name.clone()).collect::<Vec<String>>());
+        for table in self.catalog.tables.values() {
+            let Some(key) = key_of(table) else { return Err(invalid(format!("table {:?} of a sharded database says neither its shard key nor that it is a reference table", table.name))) };
+            let refused = |why: String| Err(invalid(format!("table {:?} of a sharded database {why}", table.name)));
+            if table.volatile {
+                return refused("may not be volatile: what a transaction across shards writes is made from each shard's log".into());
+            }
+            let counted = table.cols.iter().filter(|column| !column.dropped && column.def.auto_increment).map(|column| &column.def.name);
+            if key.is_empty() {
+                if let Some(column) = counted.clone().next() {
+                    return refused(format!("is a reference table, and its column {column:?} is dealt by a counter: each shard would deal its own numbers, and the table has to be the same on every shard"));
+                }
+            }
+            if let Some(column) = counted.clone().find(|column| key.contains(column)) {
+                return refused(format!("has column {column:?} of its shard key dealt by a counter: a row's shard has to be known to whoever sends the row, so its key is given with it"));
+            }
+            for index in table.indexes.iter().filter(|index| index.def.unique) {
+                let columns = crate::catalog::plain_columns(&index.def).unwrap_or_default();
+                if !key.iter().all(|column| columns.contains(column)) {
+                    return refused(format!("has the unique index {:?} without its shard key: two rows that agree on it could be in two shards, and no shard would see both", index.def.name));
+                }
+            }
+            for fk in &table.foreign_keys {
+                let Some(parent) = self.catalog.tables.get(fk.ref_table.as_str()) else { continue };
+                let Some(theirs) = key_of(parent) else { continue };
+                // A reference table is on every shard. A table that is
+                // split has the row a child points at on the child's
+                // shard only if both are split by the same key, and the
+                // foreign key holds it.
+                let same = !key.is_empty() && theirs.len() == key.len() && theirs.iter().zip(&key).all(|(their, own)| fk.ref_columns.iter().position(|column| column == their).is_some_and(|at| fk.columns.get(at) == Some(own)));
+                if !theirs.is_empty() && !same {
+                    return refused(format!("has the foreign key {:?} to rows that may be in another shard: a table may point at a reference table, or at a table split by the same key with that key among the foreign key's columns", fk.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Says which version of its database's shard map the shard is at.
+    #[cfg(feature = "cluster")]
+    pub fn set_map(&mut self, version: u64) {
+        self.log_op(OP_SHARD, |w| {
+            w.u8(3);
+            w.varint(version);
+        });
+        Arc::make_mut(&mut self.catalog.shard).map = version;
+    }
+
+    /// Fails if a row of this table with these values is another
+    /// shard's: its shard key's hash does not end in this shard's bits.
+    #[cfg(feature = "cluster")]
+    fn own(&self, table: &Table, values: &[Value]) -> Result<()> {
+        let shard = &self.catalog.shard;
+        let Some(key) = shard.keys.get(&table.id).filter(|key| **key > 0 && self.logging) else { return Ok(()) };
+        let key: Vec<Value> = table.pk.iter().take(*key as usize).map(|i| values[*i].clone()).collect();
+        if !database_protocol::shard::holds(shard.number, shard.bits, database_protocol::shard::hash(&key)) {
+            return Err(Error::db(ErrorCode::WrongShard, format!("a row of table {:?} with this shard key is not shard {}'s, by version {} of the map", table.name, shard.number, shard.map)));
+        }
+        Ok(())
+    }
+
+    /// Records the shard's vote on the entry at `position` of its
+    /// database's order, which sets aside what the vote names. Every
+    /// entry up to `settled` has its outcome on every shard it touched:
+    /// what this one kept of theirs is let go of.
+    #[cfg(feature = "cluster")]
+    pub fn vote(&mut self, position: u64, settled: u64, vote: crate::aside::Vote) -> Result<()> {
+        if position <= self.catalog.shard.ran {
+            return Err(invalid(format!("the entry at {position} of the order was run already: the last was at {}", self.catalog.shard.ran)));
+        }
+        self.log_op(OP_VOTE, |w| {
+            w.varint(position);
+            w.varint(settled);
+            vote.put(w);
+        });
+        Arc::make_mut(&mut self.catalog.shard).voted(position, settled, vote);
+        Ok(())
+    }
+
+    /// Records the outcome of the entry at `position`, which the shard
+    /// voted on, and returns the vote. If the entry committed, the
+    /// writes the vote holds are made: on rows nobody has written since
+    /// it was cast, since they were set aside.
+    #[cfg(feature = "cluster")]
+    pub fn outcome(&mut self, position: u64, commit: bool) -> Result<Arc<crate::aside::Vote>> {
+        let shard = Arc::make_mut(&mut self.catalog.shard);
+        let Some(vote) = shard.votes.remove(&position) else {
+            return Err(invalid(format!("this shard has no vote on the entry at {position} of the order waiting for its outcome")));
+        };
+        shard.decided.insert(position, commit);
+        self.log_op(OP_OUTCOME, |w| {
+            w.varint(position);
+            w.bool(commit);
+        });
+        if commit {
+            let logging = std::mem::replace(&mut self.logging, false);
+            let made = self.replay(&vote.writes);
+            self.logging = logging;
+            made?;
+        }
+        Ok(vote)
     }
 
     fn table(&self, name: &str) -> Result<Arc<Table>> {
@@ -535,6 +751,11 @@ impl Tx {
     /// of the row's texts before the transaction began, if anything was.
     fn apply_insert_row(&mut self, name: &str, values: &[Value], pk: Vec<u8>, stored: &Row, ahead: Option<fts::RowAhead>, ready: &[Option<&row::Ready>]) -> Result<Vec<u8>> {
         let table = self.table(name)?;
+        #[cfg(feature = "cluster")]
+        {
+            self.own(&table, values)?;
+            self.sets(table.id, 0, &pk)?;
+        }
         let (entries, words, parts) = {
             let ctx = self.ctx();
             let entries: Vec<Vec<Entry>> = (0..table.indexes.len()).map(|i| index_entries(&ctx, &table, i, stored, &pk)).collect::<Result<_>>()?;
@@ -652,6 +873,8 @@ impl Tx {
         new: &Row,
     ) -> Result<()> {
         let table = self.table(name)?;
+        #[cfg(feature = "cluster")]
+        self.sets(table.id, 0, pk)?;
         // Only the indexes that read a changed column can change.
         let touched: Vec<usize> = (0..table.indexes.len()).filter(|i| table.indexes[*i].reads.iter().any(|c| changes.iter().any(|(ch, _)| ch == c))).collect();
         let (before, after, reworded, recounted) = {
@@ -764,6 +987,8 @@ impl Tx {
     /// large values.
     pub fn apply_delete(&mut self, name: &str, pk: &[u8]) -> Result<()> {
         let table = self.table(name)?;
+        #[cfg(feature = "cluster")]
+        self.sets(table.id, 0, pk)?;
         let old = fetch(&self.ctx(), &table, pk)?.ok_or_else(|| Error::corrupt(format!("a row of table {name:?} vanished before its delete")))?;
         let (entries, parts) = {
             let ctx = self.ctx();
@@ -893,6 +1118,8 @@ impl Tx {
                 Some(None) => fetch(&ctx, &parent, &encode_prefix(key.clone(), pk_parts(&parent))?)?.is_some(),
                 Some(Some(i)) => {
                     let prefix = encode_prefix(key.clone(), &index_parts(&parent, i))?;
+                    #[cfg(feature = "cluster")]
+                    ctx.reads(|| crate::aside::Span::table(parent.id))?;
                     let mut cursor = Cursor::new(ctx.pages, parent.index_roots[i]);
                     cursor.seek(&prefix)?;
                     cursor.key().is_some_and(|k| k.starts_with(&prefix))
@@ -1084,6 +1311,8 @@ impl Tx {
     /// there is one, by reading the whole table otherwise.
     fn children_pointing_at(&self, child: &Table, fk: &ForeignKey, keys: &[Vec<Value>]) -> Result<Vec<Vec<u8>>> {
         let ctx = self.ctx();
+        #[cfg(feature = "cluster")]
+        ctx.reads(|| crate::aside::Span::table(child.id))?;
         let mut found = Vec::new();
         let index = (0..child.indexes.len()).find(|i| {
             let def = &child.indexes[*i].def;
@@ -1227,7 +1456,24 @@ impl Tx {
                 }
                 values[i] = if col.def.auto_increment {
                     let own = self.created.contains(&table.id);
-                    Value::Int(self.tape.serial(table.serials[i], |floor| self.writer.next_serial(table.id, i, floor, own)))
+                    #[cfg(feature = "cluster")]
+                    let shard = self.catalog.shard.clone();
+                    Value::Int(self.tape.serial(table.serials[i], |floor| {
+                        #[cfg(not(feature = "cluster"))]
+                        let number = self.writer.next_serial(table.id, i, floor, own);
+                        // A shard deals the numbers of its own stride:
+                        // the counter is asked again from the next of
+                        // them for as long as it gives another.
+                        #[cfg(feature = "cluster")]
+                        let number = {
+                            let mut number = self.writer.next_serial(table.id, i, shard.dealt_from(floor), own);
+                            while shard.dealt_from(number) != number {
+                                number = self.writer.next_serial(table.id, i, shard.dealt_from(number), own);
+                            }
+                            number
+                        };
+                        number
+                    }))
                 } else if let Some(default) = &col.def.default {
                     Self::fit_column(&table, i, eval(&self.ctx(), &Scope::default(), default)?)?
                 } else {
@@ -1663,6 +1909,10 @@ impl Tx {
         self.destroy_tree(table.blobs)?;
         self.destroy_indexes(&table)?;
         self.catalog.tables.remove(name);
+        #[cfg(feature = "cluster")]
+        if self.catalog.shard.keys.contains_key(&table.id) {
+            Arc::make_mut(&mut self.catalog.shard).keys.remove(&table.id);
+        }
         // The rights held on the table go with it: a table made later
         // under the same name is another table, which nobody was granted.
         // Replaying the log does the same from the same record.
@@ -1893,6 +2143,96 @@ impl Tx {
     /// Applies one transaction's log record. The record was written by
     /// this code from changes that had passed every check, so nothing is
     /// checked again.
+    /// `replay`, of what another shard's log holds, keeping only what is
+    /// this shard's: the rows whose shard key it holds, and everything
+    /// that is not a row. For the halves of a shard that is split
+    /// (`docs/SCALING.md`, section 7), each of which is given what the
+    /// shard committed after the checkpoint it was made from.
+    #[cfg(feature = "cluster")]
+    pub fn replay_held(&mut self, record: &[u8]) -> Result<()> {
+        self.held_only = true;
+        let replayed = self.replay(record);
+        self.held_only = false;
+        replayed
+    }
+
+    /// Whether this shard holds a row of table `name` with these values:
+    /// one of a reference table it does.
+    #[cfg(feature = "cluster")]
+    fn holds_row(&self, name: &str, values: &[Value]) -> Result<bool> {
+        let table = self.table(name)?;
+        let shard = &self.catalog.shard;
+        let Some(key) = shard.keys.get(&table.id).filter(|key| **key > 0) else { return Ok(true) };
+        let key: Vec<Value> = table.pk.iter().take(*key as usize).map(|i| values[*i].clone()).collect();
+        Ok(database_protocol::shard::holds(shard.number, shard.bits, database_protocol::shard::hash(&key)))
+    }
+
+    /// `holds_row`, of the row with primary key `pk` here: false where
+    /// there is none, as there is none of another shard's once it has
+    /// been removed (`remove_foreign`).
+    #[cfg(feature = "cluster")]
+    fn holds_pk(&self, name: &str, pk: &[u8]) -> Result<bool> {
+        let table = self.table(name)?;
+        let Some(row) = fetch(&self.ctx(), &table, pk)? else { return Ok(false) };
+        let values = {
+            let ctx = self.ctx();
+            let frame = Frame { alias: name, table: &table, row: Some(&row) };
+            (0..table.cols.len()).map(|i| if table.pk.contains(&i) { frame_value(&ctx, &frame, i) } else { Ok(Value::Null) }).collect::<Result<Vec<_>>>()?
+        };
+        self.holds_row(name, &values)
+    }
+
+    /// Removes up to `most` rows that are not this shard's, of the tables
+    /// split by a key, from where `from` says the last call stopped in
+    /// each: what a half of a split shard holds of the other's. Returns
+    /// how many it removed; none once there are none.
+    #[cfg(feature = "cluster")]
+    pub fn remove_foreign(&mut self, most: usize, from: &mut std::collections::HashMap<u32, Vec<u8>>) -> Result<usize> {
+        let ids: Vec<u32> = self.catalog.shard.keys.iter().filter(|(_, key)| **key > 0).map(|(id, _)| *id).collect();
+        let mut removed = 0;
+        for id in ids {
+            let Some(name) = self.catalog.table_by_id(id).map(|table| table.name.clone()) else { continue };
+            let mut foreign = Vec::new();
+            {
+                let table = self.table(&name)?;
+                let ctx = self.ctx();
+                let mut cursor = Cursor::new(ctx.pages, table.root);
+                match from.get(&id) {
+                    Some(after) => cursor.seek(after)?,
+                    None => cursor.first()?,
+                }
+                // The last row looked at, which a later call goes on after.
+                let mut seen = None;
+                while let (Some(pk), Some(value)) = (cursor.key(), cursor.value()) {
+                    if removed + foreign.len() >= most {
+                        break;
+                    }
+                    if from.get(&id).is_none_or(|after| pk != after.as_slice()) {
+                        let row = Row::parse(value.to_vec())?;
+                        let frame = Frame { alias: &name, table: &table, row: Some(&row) };
+                        let values = (0..table.cols.len()).map(|i| if table.pk.contains(&i) { frame_value(&ctx, &frame, i) } else { Ok(Value::Null) }).collect::<Result<Vec<_>>>()?;
+                        if !self.holds_row(&name, &values)? {
+                            foreign.push(pk.to_vec());
+                        }
+                    }
+                    seen = Some(pk.to_vec());
+                    cursor.next()?;
+                }
+                if let Some(seen) = seen {
+                    from.insert(id, seen);
+                }
+            }
+            for pk in &foreign {
+                self.apply_delete(&name, pk)?;
+            }
+            removed += foreign.len();
+            if removed >= most {
+                break;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn replay(&mut self, record: &[u8]) -> Result<()> {
         let bad = |e: DbError| Error::corrupt(format!("a log record is damaged: {}", e.message));
         let mut r = Reader::new(record);
@@ -1909,6 +2249,10 @@ impl Tx {
                             _ => codec::get_value(&mut r).map_err(bad)?,
                         });
                     }
+                    #[cfg(feature = "cluster")]
+                    if self.held_only && !self.holds_row(&name, &values)? {
+                        continue;
+                    }
                     self.apply_insert(&name, &values)?;
                 }
                 OP_UPDATE => {
@@ -1919,11 +2263,19 @@ impl Tx {
                     for _ in 0..n {
                         changes.push((r.varint().map_err(bad)? as usize, codec::get_value(&mut r).map_err(bad)?));
                     }
+                    #[cfg(feature = "cluster")]
+                    if self.held_only && !self.holds_pk(&name, &pk)? {
+                        continue;
+                    }
                     self.apply_update(&name, &pk, &changes)?;
                 }
                 OP_DELETE => {
                     let name = table_name(self, r.u32().map_err(bad)?)?;
                     let pk = r.bytes().map_err(bad)?.to_vec();
+                    #[cfg(feature = "cluster")]
+                    if self.held_only && !self.holds_pk(&name, &pk)? {
+                        continue;
+                    }
                     self.apply_delete(&name, &pk)?;
                 }
                 OP_CREATE_TABLE => self.create_table(&codec::get_table(&mut r).map_err(bad)?, false)?,
@@ -1952,6 +2304,41 @@ impl Tx {
                     let logging = std::mem::replace(&mut self.logging, false);
                     self.set_role_entry(&name, role);
                     self.logging = logging;
+                }
+                #[cfg(feature = "cluster")]
+                OP_VOTE => {
+                    let position = r.varint().map_err(bad)?;
+                    let settled = r.varint().map_err(bad)?;
+                    let vote = crate::aside::Vote::get(&mut r).map_err(bad)?;
+                    Arc::make_mut(&mut self.catalog.shard).voted(position, settled, vote);
+                }
+                #[cfg(feature = "cluster")]
+                OP_SHARD => {
+                    let shard = Arc::make_mut(&mut self.catalog.shard);
+                    match r.u8().map_err(bad)? {
+                        // A half of a split is the shard it is, whatever
+                        // the shard it was split from said it was.
+                        1 if self.held_only => (_, _) = (r.u32().map_err(bad)?, r.u8().map_err(bad)?),
+                        1 => (shard.number, shard.bits) = (r.u32().map_err(bad)?, r.u8().map_err(bad)?),
+                        2 => {
+                            let table = r.u32().map_err(bad)?;
+                            shard.keys.insert(table, r.varint().map_err(bad)? as u32);
+                        }
+                        3 if self.held_only => _ = r.varint().map_err(bad)?,
+                        3 => shard.map = r.varint().map_err(bad)?,
+                        other => return Err(Error::corrupt(format!("a log record holds an unknown change {other} to a shard"))),
+                    }
+                }
+                #[cfg(feature = "cluster")]
+                OP_OUTCOME => {
+                    let position = r.varint().map_err(bad)?;
+                    let commit = r.bool().map_err(bad)?;
+                    let shard = Arc::make_mut(&mut self.catalog.shard);
+                    let vote = shard.votes.remove(&position).ok_or_else(|| Error::corrupt(format!("the log records the outcome of the entry at {position} of the order, which the shard had no vote on")))?;
+                    shard.decided.insert(position, commit);
+                    if commit {
+                        self.replay(&vote.writes)?;
+                    }
                 }
                 other => return Err(Error::corrupt(format!("a log record holds an unknown operation {other}"))),
             }
