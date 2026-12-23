@@ -307,6 +307,10 @@ pub(crate) struct Session {
     /// server has none of and answers for (`session/across.rs`).
     #[cfg(feature = "cluster")]
     sharded: bool,
+    /// Whether the connection is to a shard that a merge made one with
+    /// its sibling (`answer_gone`).
+    #[cfg(feature = "cluster")]
+    gone: bool,
     /// The transaction of a connection to a sharded database, if it has
     /// begun one here.
     #[cfg(feature = "cluster")]
@@ -556,11 +560,17 @@ pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<Sta
         #[cfg(feature = "cluster")]
         sharded: false,
         #[cfg(feature = "cluster")]
+        gone: false,
+        #[cfg(feature = "cluster")]
         spanning: None,
     };
 
-    // Whether the greeting is for a sharded database, in a cluster.
-    let mut admitted: DbResult<bool> = Ok(false);
+    // What the greeting is for, in a cluster: a sharded database, or a
+    // shard that a merge made one with its sibling.
+    #[cfg(feature = "cluster")]
+    let mut admitted = Ok(crate::cluster::Admitted::Here);
+    #[cfg(not(feature = "cluster"))]
+    let mut admitted: DbResult<()> = Ok(());
     // The greeting, within ten seconds.
     let hello = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut reader, GREETING_FRAME)).await;
     let greeted = match hello {
@@ -577,9 +587,15 @@ pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<Sta
                     // waits: a connection's task keeps room for none of it.
                     admitted = Box::pin(crate::cluster::admit(&session.state, &database, &password)).await;
                 }
-                match std::mem::replace(&mut admitted, Ok(false)) {
+                #[cfg(feature = "cluster")]
+                let admitted = std::mem::replace(&mut admitted, Ok(crate::cluster::Admitted::Here));
+                #[cfg(not(feature = "cluster"))]
+                let admitted = std::mem::replace(&mut admitted, Ok(()));
+                match admitted {
                     #[cfg(feature = "cluster")]
-                    Ok(true) => session.greet_sharded(version, &database),
+                    Ok(crate::cluster::Admitted::Sharded) => session.greet_sharded(version, &database),
+                    #[cfg(feature = "cluster")]
+                    Ok(crate::cluster::Admitted::Gone) => session.greet_gone(version, &database),
                     Ok(_) => session.greet(version, database, &password),
                     Err(e) => Err(e),
                 }
@@ -1306,6 +1322,8 @@ impl Session {
             #[cfg(feature = "cluster")]
             sharded: false,
             #[cfg(feature = "cluster")]
+            gone: false,
+            #[cfg(feature = "cluster")]
             spanning: None,
             local: true,
             rests_on: None,
@@ -1437,6 +1455,38 @@ impl Session {
         Ok(())
     }
 
+    /// Greets a connection to a shard that a merge made one with its
+    /// sibling, whose password `cluster::admit` has checked against the
+    /// record of its database.
+    #[cfg(feature = "cluster")]
+    fn greet_gone(&mut self, version: u32, database: &str) -> DbResult<()> {
+        spoken(version)?;
+        self.name = database.split_once(ROLE_SEPARATOR).map_or(database, |(name, _)| name).to_string();
+        self.gone = true;
+        Ok(())
+    }
+
+    /// Answers a request on a connection to a shard that a merge made
+    /// one with its sibling (`cluster::Admitted::Gone`). Each statement,
+    /// and each part of an entry of its database's order, is refused as
+    /// a shard refuses rows that are not its own: its client, or the
+    /// server that brought the entry, reads the map again. What begins,
+    /// ends or marks a transaction is answered, so that a client's
+    /// transaction comes to its first statement and is refused there.
+    #[cfg(feature = "cluster")]
+    fn answer_gone(&self, request: Request) -> DbResult<Vec<Response>> {
+        let gone = || DbError::new(ErrorCode::WrongShard, format!("{:?} is no shard of its database's map: it was merged into another", self.name));
+        match request {
+            Request::Ping | Request::Begin { .. } | Request::Commit | Request::Rollback | Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) => Ok(vec![Response::Ok]),
+            Request::Now => Ok(vec![Response::Time(now_micros())]),
+            Request::Shard(Shard::Begin { at }) => Ok(vec![Response::Time(at.unwrap_or_else(now_micros))]),
+            Request::Shard(Shard::Decide { .. }) => Ok(vec![Response::Ok]),
+            Request::Shard(Shard::Run { .. }) => Ok(vec![Response::Chunk(crate::order::Word::No { step: 0, error: gone() }.encode())]),
+            Request::Shard(Shard::As { request, .. }) => self.answer_gone(*request),
+            _ => Err(gone()),
+        }
+    }
+
     /// The connection's database, as the connection may use it: every
     /// transaction begun through what this returns runs as the
     /// connection's role, if it has one.
@@ -1457,6 +1507,8 @@ impl Session {
         let answer = match *request {
             #[cfg(feature = "cluster")]
             _ if self.sharded => Box::pin(self.across(request, deadline)).await,
+            #[cfg(feature = "cluster")]
+            _ if self.gone => self.answer_gone(*request),
             Request::Admin(Admin::Dump { databases }) => return self.dump(databases, writer).await,
             _ => self.answer(request, deadline).await,
         };

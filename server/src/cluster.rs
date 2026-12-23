@@ -396,11 +396,18 @@ impl Catalog {
     /// A server that does not look at what it answers says nothing of
     /// it (`rate` is `None`), and is neither given databases for having
     /// little to do nor counted in what the others answer on average.
-    pub fn register(&self, node: &str, held: usize, rate: Option<u64>) -> io::Result<()> {
-        let text = match rate {
+    ///
+    /// `shards` is what it says of each shard of a sharded database it
+    /// has: its name, how many bytes it holds and how many transactions
+    /// a second it commits (`Said`).
+    pub fn register(&self, node: &str, held: usize, rate: Option<u64>, shards: &[Said]) -> io::Result<()> {
+        let mut text = match rate {
             Some(rate) => format!("{node}\n{held}\n{rate}\n"),
             None => format!("{node}\n{held}\n"),
         };
+        for said in shards {
+            text.push_str(&format!("shard {} {} {}\n", said.name, said.bytes, said.commits));
+        }
         match &self.shelf {
             // Whole or not at all: a router that reads it while it is
             // written again must not find a server missing. A name that
@@ -437,23 +444,23 @@ impl Catalog {
         Ok(self.said()?.into_iter().filter_map(|(node, _, rate)| Some((node, rate?))).collect())
     }
 
+    /// What each server that takes databases says of the shards it has,
+    /// with the server's address.
+    pub fn shards(&self) -> io::Result<Vec<(String, Said)>> {
+        Ok(self.texts()?.iter().filter_map(|text| {
+            let node = text.lines().next().filter(|node| !node.is_empty())?.to_string();
+            Some(text.lines().filter_map(|line| {
+                let mut words = line.strip_prefix("shard ")?.split(' ');
+                Some(Said { name: words.next()?.to_string(), bytes: words.next()?.parse().ok()?, commits: words.next()?.parse().ok()? })
+            }).map(|said| (node.clone(), said)).collect::<Vec<_>>())
+        }).flatten().collect())
+    }
+
     /// What each server that takes databases said of itself: its
     /// address, how many it has and how many requests a second it
     /// answers, where it says. In the order of their addresses.
     fn said(&self) -> io::Result<Vec<(String, usize, Option<u64>)>> {
-        let texts: Vec<String> = match &self.shelf {
-            Shelf::Dir(dir) => std::fs::read_dir(dir.join("nodes"))?.flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).filter_map(|entry| std::fs::read_to_string(entry.path()).ok()).collect(),
-            #[cfg(feature = "objects")]
-            Shelf::Objects(objects, prefix) => {
-                let mut texts = Vec::new();
-                for file in objects.list(&format!("{prefix}nodes/"))?.0 {
-                    if let Some(text) = objects.get(&format!("{prefix}nodes/{file}"), None)? {
-                        texts.push(String::from_utf8_lossy(&text).into_owned());
-                    }
-                }
-                texts
-            }
-        };
+        let texts = self.texts()?;
         let mut said: Vec<(String, usize, Option<u64>)> = texts
             .iter()
             .filter_map(|text| {
@@ -466,10 +473,36 @@ impl Catalog {
         Ok(said)
     }
 
+    /// The file each server that takes databases keeps of itself.
+    fn texts(&self) -> io::Result<Vec<String>> {
+        Ok(match &self.shelf {
+            Shelf::Dir(dir) => std::fs::read_dir(dir.join("nodes"))?.flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).filter_map(|entry| std::fs::read_to_string(entry.path()).ok()).collect(),
+            #[cfg(feature = "objects")]
+            Shelf::Objects(objects, prefix) => {
+                let mut texts = Vec::new();
+                for file in objects.list(&format!("{prefix}nodes/"))?.0 {
+                    if let Some(text) = objects.get(&format!("{prefix}nodes/{file}"), None)? {
+                        texts.push(String::from_utf8_lossy(&text).into_owned());
+                    }
+                }
+                texts
+            }
+        })
+    }
+
     /// The servers that take databases, in the order of their addresses.
     pub fn nodes(&self) -> io::Result<Vec<String>> {
         Ok(self.loads()?.into_iter().map(|(node, _)| node).collect())
     }
+}
+
+/// What a server says of a shard it has: its name, how many bytes it
+/// holds and how many transactions a second it commits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Said {
+    pub name: String,
+    pub bytes: u64,
+    pub commits: u64,
 }
 
 /// This server's part in a cluster.
@@ -514,6 +547,11 @@ pub(crate) struct Cluster {
     balance: Duration,
     /// How many requests a second this server answers, as it last said.
     rate: AtomicU64,
+    /// What it last said of each shard it has.
+    shards_said: Mutex<Vec<Said>>,
+    /// When a shard is split, and two are merged (`ClusterConfig`).
+    split_bytes: u64,
+    split_commits: u64,
     /// The task that looks.
     balancing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The task that finishes what is left in the orders this server
@@ -639,6 +677,9 @@ impl Cluster {
             saying: Mutex::new(None),
             balance: config.balance,
             rate: AtomicU64::new(0),
+            shards_said: Mutex::default(),
+            split_bytes: config.split_bytes,
+            split_commits: config.split_commits,
             balancing: Mutex::new(None),
             sweeping: Mutex::new(None),
             peers: Default::default(),
@@ -675,6 +716,13 @@ impl Cluster {
     pub(crate) fn depose(&self, name: &str) {
         self.deposed.lock().unwrap().insert(name.to_string());
         self.gone(name);
+    }
+
+    /// Says that `name`, taken up here, was not given by another server
+    /// (`came`): a shard this server made by a split or a merge, which
+    /// it may give away at once.
+    pub(crate) fn made_here(&self, name: &str) {
+        self.came.lock().unwrap().remove(name);
     }
 
     /// `depose` given up.
@@ -792,9 +840,24 @@ impl Drop for Arriving {
 /// not woken by whoever does not hold its password: the database's own,
 /// or a role's, which the record holds as the database does.
 ///
-/// Returns whether the greeting is for a sharded database, which the
-/// password opens: no server has one, and any answers for it.
-pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) -> DbResult<bool> {
+/// What a greeting is for, once its password is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admitted {
+    /// A database as on any server: here, or none of the cluster's.
+    Here,
+    /// A sharded database, which the password opens: no server has
+    /// one, and any answers for it.
+    Sharded,
+    /// A shard of a sharded database that its map no longer has: one a
+    /// merge made one with its sibling. Any server answers it, and
+    /// refuses every statement as a shard refuses a row that is not its
+    /// own (`ErrorCode::WrongShard`), so that a client whose map is from
+    /// before the merge reads the map again.
+    Gone,
+}
+
+/// Returns what the greeting is for (`Admitted`).
+pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) -> DbResult<Admitted> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
     let (name, role) = match database.split_once(database_protocol::message::ROLE_SEPARATOR) {
         Some((name, role)) => (name, Some(role)),
@@ -811,7 +874,7 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     // One that is being taken up is not here yet: its greeting waits,
     // below, for whoever is taking it up.
     if name.is_empty() || database_engine::engine::check_stored_name(name).is_err() || (state.engine.database(name).is_ok() && !cluster.is_arriving(name)) {
-        return Ok(false);
+        return Ok(Admitted::Here);
     }
     let (work, known) = (state.clone(), name.to_string());
     let record = blocking(move || {
@@ -829,9 +892,32 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
         }
     })
     .await??;
-    let Some(record) = record else { return Ok(false) };
+    // A shard that a merge made one with its sibling: the database's
+    // record says the password, and the map that it is no shard of it.
+    let record = match record {
+        Some(record) => record,
+        None => match gone_shard(state, name).await? {
+            Some(record) => {
+                check_password(state, &record, role, password)?;
+                return Ok(Admitted::Gone);
+            }
+            None => return Ok(Admitted::Here),
+        },
+    };
     // Before a turn is taken, a record written or anything read from
     // the archive: the password, against what the record holds of it.
+    check_password(state, &record, role, password)?;
+    // A sharded database has no files to take up.
+    if record.sharded() {
+        return Ok(Admitted::Sharded);
+    }
+    attach(state, name, true, false).await?;
+    Ok(Admitted::Here)
+}
+
+/// Fails unless `password` is the administrator's, or that of the
+/// database whose record is `record` (of its role `role`, if one).
+fn check_password(state: &Arc<State>, record: &Record, role: Option<&str>, password: &str) -> DbResult<()> {
     let admin = crate::access::same(&crate::access::sha256(password.as_bytes()), &crate::access::sha256(state.config.admin_password.as_bytes()));
     let proved = match role {
         None => crate::access::matches(Some(&record.note), password),
@@ -840,13 +926,28 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     if !admin && !proved {
         return Err(denied());
     }
-    // A sharded database has no files to take up.
-    if record.sharded() {
-        return Ok(true);
-    }
-    attach(state, name, true, false).await?;
-    Ok(false)
+    Ok(())
 }
+
+/// The record of the sharded database whose shard `name` would be, if
+/// its map has no such shard: `name` is then a shard a merge made one
+/// with its sibling, or a number no shard ever had.
+pub(crate) async fn gone_shard(state: &Arc<State>, name: &str) -> DbResult<Option<Record>> {
+    let Some(database) = database_engine::engine::sharded_of(name) else { return Ok(None) };
+    let Some(number) = name.rsplit_once(database_engine::engine::SHARD_SEPARATOR).and_then(|(_, number)| number.parse::<u32>().ok()) else { return Ok(None) };
+    if database_engine::engine::shard_name(database, number) != name {
+        return Ok(None);
+    }
+    let (work, database) = (state.clone(), database.to_string());
+    blocking(move || {
+        let cluster = work.cluster.as_ref().expect("a server of a cluster");
+        let record = crate::split::finish_split(cluster, &database)?;
+        Ok(record.filter(|record| record.sharded() && !crate::split::exists(&record.shards, number)))
+    })
+    .await?
+}
+
+
 
 /// Brings the roles in the record of the sharded database `name` up to
 /// a change every shard has made: a connection's password is checked
@@ -1130,11 +1231,17 @@ pub(crate) type Gave = HashMap<String, (u64, u64, std::time::Instant)>;
 /// just taken a database up, from a store above all, has answered little
 /// of it yet. Without this, it says so, is given more, and then has more
 /// than the other had.
-pub(crate) fn with_given(rates: &mut [(String, u64)], gave: &Gave) {
+///
+/// But not as busier than `own`, what this server answers now: it gave
+/// no further than the average, and a server counted busier than the
+/// giver would keep it from giving to any other. What a database was
+/// asked when it was given can be more than it is asked since, when it
+/// was split meanwhile, and its halves are asked as one was before.
+pub(crate) fn with_given(rates: &mut [(String, u64)], gave: &Gave, own: u64) {
     for (node, rate) in rates.iter_mut() {
         if let Some((before, given, at)) = gave.get(node) {
             if at.elapsed() < WAIT_MOST {
-                *rate = (*rate).max(before + given);
+                *rate = (*rate).max((before + given).min(own));
             }
         }
     }
@@ -1153,7 +1260,7 @@ fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given:
         return None;
     }
     *given = None;
-    with_given(&mut rates, gave);
+    with_given(&mut rates, gave, rate);
     // This server as it is now, whatever it last said.
     rates.iter_mut().find(|(node, _)| node == me)?.1 = rate;
     for _ in 0..3 {
@@ -1196,6 +1303,7 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
         // more than it should have.
         let mut given: Option<Given> = None;
         let mut gave: Gave = HashMap::new();
+        let mut growing = Growing::default();
         loop {
             tokio::time::sleep(every).await;
             let Some(state) = state.upgrade() else { return };
@@ -1214,6 +1322,11 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
             if let Some(rate) = to_say(rate, cluster.rate.load(Ordering::Relaxed)) {
                 cluster.rate.store(rate, Ordering::Relaxed);
                 cluster.changed.notify_one();
+            }
+            // What each shard here holds and commits, said where that
+            // changed; and a shard split, or two merged, for it.
+            if cluster.split_bytes > 0 || cluster.split_commits > 0 {
+                grow(&state, &mut growing, took).await;
             }
             let rate = cluster.rate.load(Ordering::Relaxed);
             if rate < WORTH_BALANCING {
@@ -1259,6 +1372,186 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+/// How many looks in a row a shard is past what splits it before it
+/// is split: one look can be a burst.
+const HOT_LOOKS: u32 = 2;
+/// How many looks in a row two shards are under what merges them
+/// before they are merged: a minute, at five seconds a look. With the
+/// quarter of `split_bytes` and `split_commits` that merges them, the
+/// margin that keeps shards from being split and merged back and forth.
+const QUIET_LOOKS: u32 = 12;
+
+/// What a server keeps between its looks of what its shards hold and
+/// commit.
+#[derive(Default)]
+pub(crate) struct Growing {
+    /// How many transactions each shard had committed at the last look.
+    commits: HashMap<String, u64>,
+    /// For each shard, how many looks in a row it was past what splits
+    /// it, and under what merges it.
+    hot: HashMap<String, u32>,
+    quiet: HashMap<String, u32>,
+}
+
+/// Whether a shard that holds `bytes` and commits `commits` a second is
+/// past what splits it.
+fn past(bytes: u64, commits: u64, split_bytes: u64, split_commits: u64) -> bool {
+    (split_bytes > 0 && bytes >= split_bytes) || (split_commits > 0 && commits >= split_commits)
+}
+
+/// Whether it is under what merges it: a quarter of both, of those
+/// that are set.
+fn under(bytes: u64, commits: u64, split_bytes: u64, split_commits: u64) -> bool {
+    (split_bytes > 0 || split_commits > 0) && (split_bytes == 0 || bytes <= split_bytes / 4) && (split_commits == 0 || commits <= split_commits / 4)
+}
+
+/// Which shard of a sharded database whose shards hold `bits` is split,
+/// where the shards numbered `hot` are past what splits them: the next
+/// in the order its shards are split in, the one of fewest bits and of
+/// these the lowest number, where a shard of those fewest bits is hot.
+///
+/// Shards are split in that order alone, as `database shard` splits
+/// them, so that every number below the count is a shard: the maps
+/// every client reads have no other shape. A key's hash spreads rows
+/// over the shards in proportion to the keys each holds, so the shards
+/// of fewest bits, which hold the most, are the first to be hot.
+pub(crate) fn to_split(bits: &[u8], hot: &[u32]) -> Option<(u32, u8)> {
+    let fewest = *bits.iter().min()?;
+    if bits.len() >= MOST_SHARDS as usize || fewest >= 31 || !hot.iter().any(|n| bits.get(*n as usize) == Some(&fewest)) {
+        return None;
+    }
+    let next = bits.iter().position(|b| *b == fewest)? as u32;
+    Some((next, fewest))
+}
+
+/// Which two shards of a sharded database whose shards hold `bits` are
+/// merged, if they are quiet: the last, and the one it was split from,
+/// whose number differs from it in its highest bit. Returns the last,
+/// its sibling and their bits. The reverse of `to_split`, so that the
+/// map keeps its shape.
+pub(crate) fn to_merge(bits: &[u8]) -> Option<(u32, u32, u8)> {
+    let last = bits.len().checked_sub(1)? as u32;
+    let b = bits[last as usize];
+    if last == 0 || b == 0 || last >> (b - 1) != 1 {
+        return None;
+    }
+    let sibling = last - (1 << (b - 1));
+    (bits[sibling as usize] == b).then_some((last, sibling, b))
+}
+
+/// What a server's look does of the shards it has (`balancing`): says
+/// what each holds and commits where that has changed by an eighth,
+/// splits a shard past what splits one (`to_split`), and merges two
+/// that are quiet (`to_merge`), giving the last of them to the server
+/// that has the other where that is not this one.
+async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
+    let cluster = state.cluster.as_ref().expect("a server in a cluster");
+    let (split_bytes, split_commits) = (cluster.split_bytes, cluster.split_commits);
+    let shards: Vec<(String, Arc<database_engine::db::Database>)> = state
+        .engine
+        .names()
+        .into_iter()
+        .filter(|name| database_engine::engine::sharded_of(name).is_some_and(|database| *name != database_engine::engine::order_name(database)))
+        .filter(|name| !cluster.deposed.lock().unwrap().contains(name) && !cluster.is_arriving(name))
+        .filter_map(|name| Some((name.clone(), state.engine.database(&name).ok()?)))
+        .collect();
+    let mut figures = Vec::new();
+    let mut commits = HashMap::new();
+    for (name, db) in &shards {
+        let now = db.commits();
+        let rate = growing.commits.get(name).map_or(0, |before| now.saturating_sub(*before) * 1000 / took);
+        commits.insert(name.clone(), now);
+        figures.push(Said { name: name.clone(), bytes: db.size(), commits: rate });
+    }
+    growing.commits = commits;
+    growing.hot.retain(|name, _| figures.iter().any(|said| said.name == *name));
+    growing.quiet.retain(|name, _| figures.iter().any(|said| said.name == *name));
+    for said in &figures {
+        let (hot, quiet) = (past(said.bytes, said.commits, split_bytes, split_commits), under(said.bytes, said.commits, split_bytes, split_commits));
+        *growing.hot.entry(said.name.clone()).or_default() = if hot { growing.hot.get(&said.name).copied().unwrap_or(0) + 1 } else { 0 };
+        *growing.quiet.entry(said.name.clone()).or_default() = if quiet { growing.quiet.get(&said.name).copied().unwrap_or(0) + 1 } else { 0 };
+    }
+    // Said, rounded so that what barely moves is not written again.
+    let rounded: Vec<Said> = figures.iter().map(|said| Said { name: said.name.clone(), bytes: if said.bytes < 1 << 20 { 0 } else { said.bytes }, commits: if said.commits < WORTH_SAYING { 0 } else { said.commits } }).collect();
+    {
+        let mut kept = cluster.shards_said.lock().unwrap();
+        let moved = |a: u64, b: u64| a.abs_diff(b) * 8 >= a.max(b) && a != b;
+        let changed = kept.len() != rounded.len() || kept.iter().zip(&rounded).any(|(was, now)| was.name != now.name || moved(was.bytes, now.bytes) || moved(was.commits, now.commits));
+        if changed {
+            *kept = rounded;
+            cluster.changed.notify_one();
+        }
+    }
+    // The sharded databases this server has a shard of that is hot, or
+    // has been quiet for long enough: only those are looked at further.
+    let mut databases: Vec<&str> = figures
+        .iter()
+        .filter(|said| growing.hot.get(&said.name).is_some_and(|looks| *looks >= HOT_LOOKS) || growing.quiet.get(&said.name).is_some_and(|looks| *looks >= QUIET_LOOKS))
+        .filter_map(|said| database_engine::engine::sharded_of(&said.name))
+        .collect();
+    databases.sort_unstable();
+    databases.dedup();
+    let number_of = |name: &str| name.rsplit_once(database_engine::engine::SHARD_SEPARATOR).and_then(|(_, number)| number.parse::<u32>().ok());
+    for database in databases.into_iter().map(str::to_string).collect::<Vec<_>>() {
+        let (catalog, asked) = (cluster.catalog.clone(), database.clone());
+        let Ok(Ok(Some(record))) = blocking(move || catalog.read(&asked)).await else { continue };
+        if !record.sharded() {
+            continue;
+        }
+        let here: Vec<(u32, &Said)> = figures.iter().filter(|said| database_engine::engine::sharded_of(&said.name) == Some(database.as_str())).filter_map(|said| Some((number_of(&said.name)?, said))).collect();
+        let hot: Vec<u32> = here.iter().filter(|(_, said)| growing.hot.get(&said.name).is_some_and(|looks| *looks >= HOT_LOOKS)).map(|(n, _)| *n).collect();
+        let forget = |growing: &mut Growing| {
+            for (_, said) in &here {
+                growing.hot.remove(&said.name);
+                growing.quiet.remove(&said.name);
+            }
+        };
+        if let Some((next, bits)) = to_split(&record.shards, &hot) {
+            let name = database_engine::engine::shard_name(&database, next);
+            let split = if here.iter().any(|(n, _)| *n == next) {
+                crate::split::split(state, &database, next, bits).await
+            } else {
+                // Its server splits it: the next is not hot itself there.
+                cluster.peers.forget(&name);
+                cluster.peers.ask_once(state, &name, &database_protocol::message::Request::Shard(database_protocol::message::Shard::Split { number: next, bits }), 1).await.map(drop)
+            };
+            match split {
+                Ok(()) => eprintln!("database: cluster: {name:?} is split, for what a shard of {database:?} holds or commits"),
+                Err(e) => eprintln!("database: cluster: {name:?} could not be split: {}", e.message),
+            }
+            forget(growing);
+            continue;
+        }
+        let Some((last, sibling, bits)) = to_merge(&record.shards) else { continue };
+        let Some((_, last_said)) = here.iter().find(|(n, _)| *n == last) else { continue };
+        if !growing.quiet.get(&last_said.name).is_some_and(|looks| *looks >= QUIET_LOOKS) {
+            continue;
+        }
+        let sibling_name = database_engine::engine::shard_name(&database, sibling);
+        if here.iter().any(|(n, said)| *n == sibling && growing.quiet.get(&said.name).is_some_and(|looks| *looks > 0)) {
+            match crate::split::merge(state, &database, last, bits).await {
+                Ok(true) => eprintln!("database: cluster: {:?} is merged into {sibling_name:?}, both holding and committing little", last_said.name),
+                Ok(false) => {}
+                Err(e) => eprintln!("database: cluster: {:?} could not be merged into {sibling_name:?}: {}", last_said.name, e.message),
+            }
+            forget(growing);
+            continue;
+        }
+        // The sibling on another server, quiet by what that one says:
+        // the last is given to it, which merges them at its own looks.
+        let (catalog, asked) = (cluster.catalog.clone(), sibling_name.clone());
+        let Ok(Ok((Some(at), said))) = blocking(move || Ok::<_, io::Error>((catalog.read(&asked)?.filter(|record| record.loaded && !record.node.is_empty()), catalog.shards()?))).await else { continue };
+        let quiet = said.iter().any(|(node, said)| *node == at.node && said.name == sibling_name && under(said.bytes, said.commits, split_bytes, split_commits));
+        if quiet && at.node != cluster.node {
+            match give(state, &last_said.name, &at.node).await {
+                Ok(()) => eprintln!("database: cluster: {:?} is given to {}, to be merged into {sibling_name:?} there", last_said.name, at.node),
+                Err(e) => eprintln!("database: cluster: {:?} could not be given to {} to be merged: {}", last_said.name, at.node, e.message),
+            }
+            forget(growing);
+        }
+    }
 }
 
 /// Gives the named database to the server `to`: it is let go as
@@ -1805,7 +2098,7 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
         }
     }
     let rate = || Some(cluster.rate.load(Ordering::Relaxed)).filter(|_| !cluster.balance.is_zero());
-    cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len(), rate()).map_err(io_error)?;
+    cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len(), rate(), &[]).map_err(io_error)?;
     // From here on, how many it has is said again whenever that changes,
     // and how much it answers: by one task, so that what is written
     // last is what is true last.
@@ -1823,7 +2116,8 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
             }
             let rate = Some(cluster.rate.load(Ordering::Relaxed)).filter(|_| !cluster.balance.is_zero());
             let (catalog, node, has) = (cluster.catalog.clone(), cluster.node.clone(), cluster.uses.lock().unwrap().len());
-            let _ = blocking(move || catalog.register(&node, has, rate)).await;
+            let shards = cluster.shards_said.lock().unwrap().clone();
+            let _ = blocking(move || catalog.register(&node, has, rate, &shards)).await;
         }
     });
     *cluster.saying.lock().unwrap() = Some(saying);
@@ -2398,18 +2692,24 @@ mod tests {
         let gave: Gave = HashMap::from([("y".to_string(), (0, 400, std::time::Instant::now()))]);
         let mut rates = of(&[("x", 400), ("y", 100)]);
         assert!(to_give("x", &rates, &mine).is_some(), "as it says, it would be given another");
-        with_given(&mut rates, &gave);
+        with_given(&mut rates, &gave, 400);
         assert_eq!(rates, of(&[("x", 400), ("y", 400)]));
         assert_eq!(to_give("x", &rates, &mine), None);
         // What it says once it says more is what it is.
         let mut rates = of(&[("x", 400), ("y", 500)]);
-        with_given(&mut rates, &gave);
+        with_given(&mut rates, &gave, 400);
         assert_eq!(rates, of(&[("x", 400), ("y", 500)]));
         // A minute on, what it says is all there is.
         let long = std::time::Instant::now().checked_sub(WAIT_MOST + Duration::from_millis(10)).unwrap();
         let mut rates = of(&[("x", 400), ("y", 100)]);
-        with_given(&mut rates, &HashMap::from([("y".to_string(), (0, 400, long))]));
+        with_given(&mut rates, &HashMap::from([("y".to_string(), (0, 400, long))]), 400);
         assert_eq!(rates, of(&[("x", 400), ("y", 100)]));
+        // Given what was asked more before it was split, it is counted
+        // no busier than the giver, which goes on giving to another.
+        let mut rates = of(&[("x", 600), ("y", 200), ("z", 0)]);
+        with_given(&mut rates, &HashMap::from([("y".to_string(), (0, 1_500, std::time::Instant::now()))]), 600);
+        assert_eq!(rates, of(&[("x", 600), ("y", 600), ("z", 0)]));
+        assert_eq!(to_give("x", &rates, &of(&[("a", 150), ("b", 150), ("c", 150), ("d", 150)])).map(|(to, _)| to), Some("z".to_string()));
     }
 
     // R-O27: a server that does not take a connection, as one that was
@@ -2433,9 +2733,9 @@ mod tests {
         let catalog = Catalog::open(dir.join("cluster")).unwrap();
         let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (dead, alive) = (free(), listening.local_addr().unwrap().to_string());
-        catalog.register("me:1", 4, Some(1_000)).unwrap();
-        catalog.register(&dead, 0, Some(0)).unwrap();
-        catalog.register(&alive, 0, Some(10)).unwrap();
+        catalog.register("me:1", 4, Some(1_000), &[]).unwrap();
+        catalog.register(&dead, 0, Some(0), &[]).unwrap();
+        catalog.register(&alive, 0, Some(10), &[]).unwrap();
         let mine = [("a".to_string(), 300), ("b".to_string(), 300)];
         let mut given = None;
         let (to, names, said) = choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()).unwrap();
@@ -2446,7 +2746,7 @@ mod tests {
         given = Some(Given { to: alive.clone(), said: 10, at: std::time::Instant::now() });
         assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()), None);
         assert!(given.is_some());
-        catalog.register(&alive, 1, Some(20)).unwrap();
+        catalog.register(&alive, 1, Some(20), &[]).unwrap();
         assert!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()).is_some());
         assert!(given.is_none());
         // None that answers: nothing given.
@@ -2472,19 +2772,102 @@ mod tests {
     }
 
     #[test]
+    fn the_shard_split_is_the_next_in_order_and_only_for_a_hot_one_of_fewest_bits() {
+        // One shard, hot: it is split.
+        assert_eq!(to_split(&[0], &[0]), Some((0, 0)));
+        assert_eq!(to_split(&[0], &[]), None);
+        // Of two, the hot one is 1: 0 is split first, which holds as many.
+        assert_eq!(to_split(&[1, 1], &[1]), Some((0, 1)));
+        // 0 split: 1 holds twice the keys of each of the others, and is next.
+        assert_eq!(to_split(&[2, 1, 2], &[0]), None);
+        assert_eq!(to_split(&[2, 1, 2], &[1]), Some((1, 1)));
+        // A hot shard of more bits than the fewest splits nothing: a key's
+        // load that no split spreads stops the splits there.
+        assert_eq!(to_split(&[2, 1, 2], &[2]), None);
+        // No more than the most a database has.
+        assert_eq!(to_split(&vec![10; MOST_SHARDS as usize], &[0]), None);
+    }
+
+    #[test]
+    fn the_shards_merged_are_the_last_and_the_one_it_was_split_from() {
+        assert_eq!(to_merge(&[0]), None);
+        assert_eq!(to_merge(&[1, 1]), Some((1, 0, 1)));
+        assert_eq!(to_merge(&[2, 1, 2]), Some((2, 0, 2)));
+        assert_eq!(to_merge(&[2, 2, 2, 2]), Some((3, 1, 2)));
+        assert_eq!(to_merge(&[3, 2, 2, 2, 3]), Some((4, 0, 3)));
+    }
+
+    #[test]
+    fn splits_and_merges_by_themselves_leave_every_number_below_the_count_a_shard() {
+        // Whatever is hot, every map they make is one a client reads: each
+        // number below the count a shard, each key in one shard. And every
+        // merge undoes the split before it.
+        let mut bits = vec![0u8];
+        let mut seen = vec![bits.clone()];
+        for round in 0u32..200 {
+            if round % 3 == 2 {
+                let (last, sibling, b) = to_merge(&bits).unwrap();
+                bits.truncate(last as usize);
+                bits[sibling as usize] = b - 1;
+                seen.pop();
+                assert_eq!(seen.last(), Some(&bits));
+            } else {
+                let hot: Vec<u32> = (0..bits.len() as u32).filter(|n| (n * 7 + round) % 3 == 0).chain([bits.iter().position(|b| *b == *bits.iter().min().unwrap()).unwrap() as u32]).collect();
+                let (next, b) = to_split(&bits, &hot).unwrap();
+                bits[next as usize] = b + 1;
+                bits.push(b + 1);
+                assert_eq!(bits.len() as u32 - 1, next + (1 << b));
+                seen.push(bits.clone());
+            }
+            for n in 0..bits.len() as u32 {
+                assert!(crate::split::exists(&bits, n), "{n} of {bits:?}");
+            }
+            for hash in 0..4096u32 {
+                assert_eq!((0..bits.len() as u32).filter(|n| database_protocol::shard::holds(*n, bits[*n as usize], hash)).count(), 1, "{hash} in {bits:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shard_is_split_past_either_figure_and_merged_under_a_quarter_of_both() {
+        let (bytes, commits) = (1 << 30, 2_000);
+        assert!(past(bytes, 0, bytes, commits) && past(0, commits, bytes, commits) && !past(bytes - 1, commits - 1, bytes, commits));
+        assert!(!past(u64::MAX, 0, 0, commits) && !past(0, u64::MAX, bytes, 0));
+        assert!(under(bytes / 4, commits / 4, bytes, commits) && !under(bytes / 4 + 1, 0, bytes, commits) && !under(0, commits / 4 + 1, bytes, commits));
+        // Merged, two such make one at half of what splits it: it must
+        // double before it is split again.
+        assert!(!past(2 * (bytes / 4), 2 * (commits / 4), bytes, commits));
+        assert!(under(u64::MAX, 0, 0, commits) && !under(0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_server_says_what_its_shards_hold_and_commit() {
+        let (catalog, _dir) = catalog();
+        let said = [Said { name: "shop--0".into(), bytes: 5 << 20, commits: 300 }, Said { name: "shop--1".into(), bytes: 0, commits: 0 }];
+        catalog.register("a:1", 2, Some(400), &said).unwrap();
+        catalog.register("b:1", 0, None, &[Said { name: "shop--2".into(), bytes: 7, commits: 9 }]).unwrap();
+        let mut shards = catalog.shards().unwrap();
+        shards.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        assert_eq!(shards, vec![("a:1".into(), said[0].clone()), ("a:1".into(), said[1].clone()), ("b:1".into(), Said { name: "shop--2".into(), bytes: 7, commits: 9 })]);
+        // What a server says of itself is read as it was.
+        assert_eq!(catalog.rates().unwrap(), vec![("a:1".to_string(), 400)]);
+        assert_eq!(catalog.loads().unwrap(), vec![("a:1".to_string(), 2), ("b:1".to_string(), 0)]);
+    }
+
+    #[test]
     fn servers_are_listed_by_the_address_they_gave() {
         let (catalog, dir) = catalog();
-        catalog.register("database-1.nodes:5454", 0, Some(0)).unwrap();
-        catalog.register("[::1]:5454", 3, Some(1_250)).unwrap();
+        catalog.register("database-1.nodes:5454", 0, Some(0), &[]).unwrap();
+        catalog.register("[::1]:5454", 3, Some(1_250), &[]).unwrap();
         assert_eq!(catalog.nodes().unwrap(), ["[::1]:5454", "database-1.nodes:5454"]);
         assert_eq!(catalog.loads().unwrap(), [("[::1]:5454".to_string(), 3), ("database-1.nodes:5454".to_string(), 0)]);
         assert_eq!(catalog.rates().unwrap(), [("[::1]:5454".to_string(), 1_250), ("database-1.nodes:5454".to_string(), 0)]);
-        catalog.register("[::1]:5454", 4, Some(70)).unwrap();
+        catalog.register("[::1]:5454", 4, Some(70), &[]).unwrap();
         assert_eq!(catalog.loads().unwrap()[0].1, 4);
         assert_eq!(catalog.rates().unwrap()[0].1, 70);
         // One that says nothing of what it answers is listed, and not
         // among those that say.
-        catalog.register("[::1]:5454", 4, None).unwrap();
+        catalog.register("[::1]:5454", 4, None, &[]).unwrap();
         assert_eq!(catalog.loads().unwrap()[0], ("[::1]:5454".to_string(), 4));
         assert_eq!(catalog.rates().unwrap(), [("database-1.nodes:5454".to_string(), 0)]);
         catalog.unregister("[::1]:5454");

@@ -345,8 +345,14 @@ impl Peers {
         let node = tokio::task::spawn_blocking(move || crate::route::placed(&catalog, &wanted, &[], &work.cluster.as_ref().unwrap().peers.recent))
             .await
             .map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?
-            .map_err(|e| DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}")))?
-            .ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("no server of the cluster can take {name:?} now")))?;
+            .map_err(|e| DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}")))?;
+        // A shard that a merge made one with its sibling is answered by
+        // any server, this one among them (`cluster::Admitted::Gone`).
+        let node = match node {
+            Some(node) => node,
+            None if crate::cluster::gone_shard(state, name).await?.is_some() => cluster.node.clone(),
+            None => return Err(DbError::new(ErrorCode::Unavailable, format!("no server of the cluster can take {name:?} now"))),
+        };
         let (host, port) = node.rsplit_once(':').and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?))).ok_or_else(|| DbError::new(ErrorCode::Internal, format!("a server of the cluster gave {node:?} as its address")))?;
         let mut config = Config::new(host, port, name, &state.config.admin_password);
         config.name = format!("server {}", cluster.node);

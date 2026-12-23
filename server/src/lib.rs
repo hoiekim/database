@@ -260,6 +260,16 @@ pub struct ClusterConfig {
     /// and what it says it answers is nothing.
     #[cfg(feature = "cluster")]
     pub balance: Duration,
+    /// A shard of a sharded database that holds this many bytes or more
+    /// is split, at this server's looks (`balance`); and two that each
+    /// hold a quarter of it or less, and commit a quarter of
+    /// `split_commits` or less, are merged. Zero: never by its size.
+    #[cfg(feature = "cluster")]
+    pub split_bytes: u64,
+    /// A shard that commits this many transactions a second or more is
+    /// split, as for `split_bytes`. Zero: never by its commits.
+    #[cfg(feature = "cluster")]
+    pub split_commits: u64,
 }
 
 impl ClusterConfig {
@@ -279,6 +289,10 @@ impl ClusterConfig {
             copies: 3,
             #[cfg(feature = "cluster")]
             balance: Duration::from_secs(5),
+            #[cfg(feature = "cluster")]
+            split_bytes: 1 << 30,
+            #[cfg(feature = "cluster")]
+            split_commits: 2_000,
         }
     }
 }

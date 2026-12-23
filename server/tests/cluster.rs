@@ -48,6 +48,9 @@ struct Shared {
     /// How often these servers look whether another has far less to
     /// do, and give it databases: never, unless a test is of that.
     balance: Duration,
+    /// What splits a shard by itself, and so merges two: nothing, unless
+    /// a test is of that (`ClusterConfig::split_bytes`, `split_commits`).
+    split: (u64, u64),
     #[cfg(feature = "objects")]
     store: common::store::Store,
 }
@@ -67,6 +70,7 @@ impl Shared {
             lock_wait: None,
             settle_after: Duration::from_secs(10),
             balance: Duration::ZERO,
+            split: (0, 0),
             #[cfg(feature = "objects")]
             store: common::store::Store::new(),
         }
@@ -120,13 +124,13 @@ impl Shared {
     }
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
-        let (archive, cluster, warm, objects, lock_wait, settle_after, balance) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after, self.balance);
+        let (archive, cluster, warm, objects, lock_wait, settle_after, balance, (split_bytes, split_commits)) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after, self.balance, self.split);
         TestServer::start_with(dir, move |config| {
             config.lock_wait = lock_wait.unwrap_or(config.lock_wait);
             config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { idle, warm, settle_after, balance, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
+            config.cluster = Some(ClusterConfig { idle, warm, settle_after, balance, split_bytes, split_commits, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
         .await
     }
@@ -2019,6 +2023,280 @@ async fn a_client_whose_map_is_from_before_a_split_reaches_the_rows_it_names() -
     assert_eq!(column::<i64>(&fresh.query(Query::table("accounts").key([named[1]])).await?, "balance"), [6]);
     assert!(fresh.query(Query::table("accounts").key([named[2]])).await?.is_empty());
     assert_eq!(again(true, || ids_of(&fresh, "accounts")).await?.len(), 62);
+    Ok(())
+}
+
+/// Writes rows to the table `notes` of `shop` all the while, from
+/// `writers` clients, each its own run of ids: each answered one is
+/// noted with when it was answered.
+fn noting(shop: &Client, writers: usize, from: i64, stop: &Arc<AtomicBool>, answered: &Arc<Mutex<Vec<(i64, std::time::Instant)>>>, pause: Duration) -> Vec<tokio::task::JoinHandle<()>> {
+    (0..writers as i64)
+        .map(|writer| {
+            let (shop, stop, answered) = (shop.clone(), stop.clone(), answered.clone());
+            tokio::spawn(async move {
+                let mut id = from + writer * 10_000_000;
+                while !stop.load(Ordering::Relaxed) {
+                    id += 1;
+                    match shop.insert(Insert::into("notes").set("id", id).set("body", "x")).await {
+                        Ok(_) => answered.lock().unwrap().push((id, std::time::Instant::now())),
+                        // Not answered: it may be there or not.
+                        Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+                    }
+                    if !pause.is_zero() {
+                        tokio::time::sleep(pause).await;
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+fn notes() -> TableDef {
+    TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"])
+}
+
+/// Checks that every row that was answered is in `notes`.
+async fn every_answered_row(shop: &Client, answered: &Arc<Mutex<Vec<(i64, std::time::Instant)>>>) -> DbResult<usize> {
+    let there: BTreeSet<i64> = column::<i64>(&again(true, || shop.query(Query::table("notes").whole().select("id", col("id")))).await?, "id").into_iter().collect();
+    let answered: Vec<i64> = answered.lock().unwrap().iter().map(|(id, _)| *id).collect();
+    let lost: Vec<&i64> = answered.iter().filter(|id| !there.contains(id)).collect();
+    assert!(lost.is_empty(), "{} of the {} rows answered are not there: {:?}", lost.len(), answered.len(), &lost[..lost.len().min(10)]);
+    Ok(answered.len())
+}
+
+// R-O30. A sharded database made with one shard, under a load that
+// grows, is split by its server: its shards' commits are what split
+// them, with nobody asking. Servers added afterwards are each given
+// shards, and answer a share of the writes, with every answered row kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_the_servers_added() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_millis(250);
+    // A shard that commits 150 transactions a second is split.
+    shared.split = (0, 150);
+    let mut servers = vec![shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 1).await?;
+    let shop = Client::connect_url(&format!("{}?pool=24", url(&router, "shop"))).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    let shards = || catalog.read("shop").unwrap().map_or(0, |record| record.shards.len());
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered: Arc<Mutex<Vec<(i64, std::time::Instant)>>> = Arc::default();
+    // A writer at about 50 commits a second splits nothing.
+    let mut writing = noting(&shop, 1, 0, &stop, &answered, Duration::from_millis(20));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(shards(), 1, "split under a load below what splits a shard");
+    // Then more writers, one at a time, each with no pause, until the
+    // database has four shards or more.
+    for more in 1..=8 {
+        writing.extend(noting(&shop, 1, i64::from(more) * 100_000_000, &stop, &answered, Duration::ZERO));
+        let began = std::time::Instant::now();
+        while shards() < 4 && began.elapsed() < Duration::from_secs(15) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if shards() >= 4 {
+            break;
+        }
+    }
+    let split = shards();
+    assert!(split >= 4, "the database has {split} shards under the load of nine writers");
+    // Every number below the count is a shard.
+    let record = catalog.read("shop").unwrap().unwrap();
+    assert!((0..record.shards.len() as u32).all(|n| u64::from(n) < 1u64 << record.shards[n as usize]), "{:?}", record.shards);
+    // Three servers added: each is given shards, and answers a share.
+    for _ in 0..3 {
+        servers.push(shared.node(Duration::ZERO).await);
+    }
+    let node_of = |name: &str| catalog.read(name).unwrap().filter(|record| record.loaded).map(|record| record.node).unwrap_or_default();
+    let began = std::time::Instant::now();
+    let shared_out = loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let bits = catalog.read("shop").unwrap().unwrap().shards;
+        let places: Vec<String> = (0..bits.len() as u32).map(|n| node_of(&format!("shop--{n}"))).collect();
+        if servers.iter().all(|server| places.contains(&at(server))) {
+            break places;
+        }
+        if began.elapsed() > Duration::from_secs(60) {
+            let records: Vec<String> = (0..bits.len() as u32).map(|n| catalog.read(&format!("shop--{n}")).unwrap().map_or("none".into(), |record| format!("{n}: {} loaded {} last {}", record.node, record.loaded, record.last))).collect();
+            panic!("a minute after three servers were added, the shards are at {records:?}, and the servers say they answer {:?}", catalog.rates().unwrap());
+        }
+    };
+    // And the writes of the last second are spread over them: each
+    // server answers some of them.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let since = std::time::Instant::now() - Duration::from_secs(1);
+    let lately: Vec<i64> = answered.lock().unwrap().iter().filter(|(_, at)| *at > since).map(|(id, _)| *id).collect();
+    let map = catalog.read("shop").unwrap().unwrap().shards;
+    let mut by_server: Vec<usize> = vec![0; servers.len()];
+    for id in &lately {
+        let shard = database_protocol_shard_of(&map, *id);
+        let node = node_of(&format!("shop--{shard}"));
+        if let Some(n) = servers.iter().position(|server| at(server) == node) {
+            by_server[n] += 1;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    assert!(by_server.iter().all(|rows| *rows > 0), "the rows answered in the last second, by server: {by_server:?}, with the shards at {shared_out:?}");
+    let rows = every_answered_row(&shop, &answered).await?;
+    assert!(rows > 1_000, "{rows} rows were answered");
+    drop(servers);
+    Ok(())
+}
+
+/// The shard of a sharded database whose shards hold `bits` that holds
+/// the row of id `id`.
+fn database_protocol_shard_of(bits: &[u8], id: i64) -> u32 {
+    // The low 31 bits of its key's hash: as many as a shard holds.
+    let hash = hoie_database::shard_of(&[Value::Int(id)], 1 << 31);
+    (0..bits.len() as u32).find(|n| hash & ((1u32 << bits[*n as usize]) - 1) == *n & ((1u32 << bits[*n as usize]) - 1)).unwrap()
+}
+
+// R-O30. Two shards that hold and commit little are merged into one by
+// themselves, the one on another server given to the server of the
+// other first, while rows are written to both: every answered row is
+// there, a client whose map is from before the merge carries on, and
+// the shard that is gone answers that it is no shard of the map.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_row() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_millis(250);
+    // Merged under 16 MB and 2,500 commits a second each.
+    shared.split = (64 << 20, 10_000);
+    let servers = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    // Each shard on a server of its own: the last is given to the other
+    // shard's server to be merged there.
+    let direct = |server: &TestServer| {
+        let url = format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}", server.port);
+        async move { Client::connect_url(&url).await }
+    };
+    for (n, server) in servers.iter().enumerate() {
+        let name = format!("shop--{n}");
+        let holder = catalog.read(&name).unwrap().filter(|record| record.loaded).map(|record| record.node);
+        if holder.as_deref() != Some(at(server).as_str()) {
+            if let Some(holder) = servers.iter().find(|other| Some(at(other)) == holder) {
+                direct(holder).await?.admin().detach(&name).await?;
+            }
+            direct(server).await?.admin().attach(&name, false).await?;
+        }
+        assert_eq!(catalog.read(&name).unwrap().unwrap().node, at(server));
+    }
+    // Rows in both, by a client that knows the map of two shards, and
+    // more written all the while.
+    shop.insert((1..=400i64).fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]))).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered: Arc<Mutex<Vec<(i64, std::time::Instant)>>> = Arc::new(Mutex::new((1..=400).map(|id| (id, std::time::Instant::now())).collect()));
+    let writing = noting(&shop, 2, 1_000, &stop, &answered, Duration::from_millis(5));
+    let began = std::time::Instant::now();
+    while catalog.read("shop").unwrap().unwrap().shards.len() > 1 {
+        assert!(began.elapsed() < Duration::from_secs(60), "the two shards are not merged after a minute: {:?}", catalog.read("shop").unwrap().unwrap().shards);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let merged = catalog.read("shop").unwrap().unwrap();
+    assert_eq!(merged.shards, [0]);
+    assert!(catalog.read("shop--1").unwrap().is_none(), "the shard merged in has a live record");
+    // Writes go on after it, by the client whose map had two shards.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = answered.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(answered.lock().unwrap().len() > after, "no write was answered in the second after the merge");
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    let rows = every_answered_row(&shop, &answered).await?;
+    assert!(rows > 600, "{rows} rows were answered");
+    // A connection to the shard that is gone is refused each statement as
+    // a row that is not its own is, which has a client read its map again.
+    let gone = Client::connect_url(&url(&router, "shop--1")).await?;
+    let refused = gone.query(Query::table("notes").whole()).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::WrongShard, "{refused:?}");
+    // And with the wrong password, it is refused as any database is.
+    let wrong = Client::connect_url(&format!("database://shop--1:wrong@{}", router.addr())).await;
+    assert_eq!(wrong.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
+    // Merged, it is under what splits one, and stays one shard.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(catalog.read("shop").unwrap().unwrap().shards, [0]);
+    drop(servers);
+    Ok(())
+}
+
+/// Two shards of `megabytes` between them, on one server, merged by
+/// themselves while one client writes to them all the while. Returns
+/// how long the merge took, from the first look it could have been
+/// made at to the map's change, and the longest that writes waited,
+/// having checked that every answered row is there.
+async fn merged_by_themselves(megabytes: i64) -> DbResult<(Duration, Duration)> {
+    use std::time::Instant;
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_millis(250);
+    // Under a quarter of both, whatever the size: merged once quiet.
+    shared.split = (u64::MAX / 2, 1_000_000);
+    let _node = shared.node(Duration::ZERO).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    let body = "x".repeat(1000);
+    let mut id = 0i64;
+    while id < megabytes * 1000 {
+        let mut insert = Insert::into("notes").columns(["id", "body"]);
+        for _ in 0..500.min(megabytes * 1000 - id) {
+            id += 1;
+            insert = insert.values([Value::Int(id), Value::Text(body.clone())]);
+        }
+        shop.insert(insert).await?;
+    }
+    let loaded = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered: Arc<Mutex<Vec<(i64, Instant)>>> = Arc::default();
+    let writing = noting(&shop, 1, 100_000_000, &stop, &answered, Duration::ZERO);
+    while catalog.read("shop").unwrap().unwrap().shards.len() > 1 {
+        assert!(loaded.elapsed() < Duration::from_secs(600), "not merged after ten minutes");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let took = loaded.elapsed();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    every_answered_row(&shop, &answered).await?;
+    let there = again(true, || ids_of(&shop, "notes")).await?;
+    assert_eq!((1..=megabytes * 1000).filter(|id| !there.contains(id)).count(), 0, "rows loaded before are missing");
+    let times: Vec<Instant> = answered.lock().unwrap().iter().map(|(_, at)| *at).collect();
+    Ok((took, times.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or_default()))
+}
+
+/// Not a test: how long writes wait while two shards are merged, by the
+/// size of the two. `docs/PERFORMANCE.md`, "Shards split and merged by
+/// themselves", has a run of it.
+///
+/// ```sh
+/// cargo test --release -p hoie-database --features cluster --test cluster what_a_merge_costs -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand"]
+async fn what_a_merge_costs() -> DbResult<()> {
+    let sizes: Vec<i64> = std::env::var("CLUSTER_SIZES_MB").ok().map(|list| list.split(',').filter_map(|n| n.parse().ok()).collect()).unwrap_or_else(|| vec![10, 1000]);
+    for megabytes in sizes {
+        let mut runs = Vec::new();
+        for _ in 0..5 {
+            runs.push(merged_by_themselves(megabytes).await?);
+        }
+        let mut waits: Vec<Duration> = runs.iter().map(|(_, waited)| *waited).collect();
+        waits.sort();
+        println!("{megabytes} MB in two shards: merged {:?} after the rows were loaded (twelve looks of a quarter second); writes waited at most {waits:?}", runs.iter().map(|(took, _)| *took).collect::<Vec<_>>());
+    }
     Ok(())
 }
 
