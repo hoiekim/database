@@ -79,9 +79,10 @@ rest; `ast.hpp` holds what the builders build, as plain data.
   cannot lose half of itself to the language's own logic.
 - **Builders do not change:** each method returns a new builder, so a
   query kept in a variable can be narrowed twice.
-- **It greets the server with protocol version 11** (`codec::PROTOCOL_VERSION`),
-  so it needs a server that speaks it: one released with sharded databases
-  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
+- **It greets the server with protocol version 12** (`codec::PROTOCOL_VERSION`),
+  so it needs a server that speaks it: one that begins a
+  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
+  version 12) or later. An older server refuses the
   greeting with `ProtocolMismatch`, which the connection throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.

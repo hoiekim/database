@@ -85,9 +85,10 @@ full-table scans") to flag `.whole()`, `.planned()`, and unbounded
   `Update` or `Delete`, as the Rust client's `Statement` does. A
   builder's `.spec` alone does not say which of the four it is, and is
   refused.
-- **It greets the server with protocol version 11** (`PROTOCOL_VERSION`),
-  so it needs a server that speaks it: one released with sharded databases
-  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
+- **It greets the server with protocol version 12** (`PROTOCOL_VERSION`),
+  so it needs a server that speaks it: one that begins a
+  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
+  version 12) or later. An older server refuses the
   greeting with `ProtocolMismatch`, which `connect` rejects with; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.

@@ -89,7 +89,7 @@ final class Codec {
     private Codec() {}
 
     /** The version of the protocol this client speaks. */
-    static final int PROTOCOL_VERSION = 11;
+    static final int PROTOCOL_VERSION = 12;
     /** The largest frame either side accepts. */
     static final int MAX_FRAME = 256 * 1024 * 1024;
     /**

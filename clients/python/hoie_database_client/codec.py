@@ -952,7 +952,7 @@ def get_error(r: Reader) -> DbError:
 # --------------------------------------------------------------- messages
 
 #: The version of the protocol this client speaks.
-PROTOCOL_VERSION = 11
+PROTOCOL_VERSION = 12
 #: The largest frame either side accepts.
 MAX_FRAME = 256 * 1024 * 1024
 

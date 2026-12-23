@@ -103,9 +103,10 @@ scans") to flag `.Whole()`, `.Planned()`, and unbounded
   namespace of its own needs nothing, but code inside a namespace that
   begins `Hoie.Database` reads `Client` as the namespace; there,
   `using DbClient = Hoie.Database.Client.Client;` names the type.
-- **It greets the server with protocol version 11** (`Protocol.Version`),
-  so it needs a server that speaks it: one released with sharded databases
-  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
+- **It greets the server with protocol version 12** (`Protocol.Version`),
+  so it needs a server that speaks it: one that begins a
+  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
+  version 12) or later. An older server refuses the
   greeting with `ProtocolMismatch`, which `ConnectAsync` throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.

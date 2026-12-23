@@ -10,7 +10,7 @@
 import Foundation
 
 /// The version of the protocol this client speaks.
-public let protocolVersion: UInt32 = 11
+public let protocolVersion: UInt32 = 12
 /// The largest frame either side accepts.
 public let maxFrame: Int = 256 * 1024 * 1024
 /// How deep expressions, queries, lists and list types may nest.

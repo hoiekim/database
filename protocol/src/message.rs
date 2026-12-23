@@ -24,8 +24,8 @@ use crate::value::Value;
 /// `ROLES_VERSION`; version 7: see `CHOSEN_WAY_VERSION`; version 8: `Admin::Base`,
 /// `Admin::Archive`, `Admin::Recover`; version 9: `Admin::Hold`,
 /// `Admin::Attach`, `Admin::Detach`; version 10: see `SUMMARY_VERSION`;
-/// version 11: see `SHARDED_VERSION`).
-pub const PROTOCOL_VERSION: u32 = 11;
+/// version 11: see `SHARDED_VERSION`; version 12: `Shard::BeginWith`).
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// From this version an index may be a summary index
 /// (`IndexKind::Summary`, kind 2 in `codec::put_index`). A server
@@ -208,6 +208,12 @@ pub enum Shard {
     /// time, where the transaction has begun on another shard already:
     /// its clock then reads the same on every shard.
     Begin { at: Option<i64> },
+    /// To a shard: `Begin`, and the transaction's first statement there
+    /// in the same round trip. Answered with the time, then with the
+    /// statement's answer; or with one error, after which the
+    /// connection holds a transaction all the same, which can only be
+    /// ended. From version 12.
+    BeginWith { at: Option<i64>, statement: Box<Request> },
     /// To a shard, in a transaction begun by `Begin`: end it here
     /// without committing it, keeping its requests to be run again as
     /// the shard's part of a transaction across shards, and answer the
@@ -662,6 +668,17 @@ fn put_request(w: &mut Writer, request: &Request) {
                     w.varint(u64::from(*number));
                     w.u8(*bits);
                 }
+                Shard::BeginWith { at, statement } => {
+                    w.u8(13);
+                    match at {
+                        Some(at) => {
+                            w.u8(1);
+                            w.zigzag(*at);
+                        }
+                        None => w.u8(0),
+                    }
+                    put_request(w, statement);
+                }
             }
         }
     }
@@ -761,6 +778,7 @@ fn get_request(r: &mut Reader, depth: u32) -> DbResult<Request> {
             },
             10 => Shard::Make { tables: get_keys(r)? },
             11 => Shard::Split { number: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a shard numbered past what a u32 counts"))?, bits: r.u8()? },
+            13 => Shard::BeginWith { at: if r.bool()? { Some(r.zigzag()?) } else { None }, statement: Box::new(get_request(r, depth + 1)?) },
             other => return Err(DbError::invalid(format!("no request of a sharded database is numbered {other}"))),
         }),
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown request")),
@@ -1354,6 +1372,8 @@ mod tests {
                 Request::Shard(Shard::As { role: String::new(), request: Box::new(Request::Batch(vec![BatchItem { statement: Request::Insert(Insert::into("t").set("a", 1)), expect: Some(1) }])) }),
                 Request::Shard(Shard::Begin { at: None }),
                 Request::Shard(Shard::Begin { at: Some(-5) }),
+                Request::Shard(Shard::BeginWith { at: None, statement: Box::new(Request::Insert(Insert::into("t").set("a", 1))) }),
+                Request::Shard(Shard::BeginWith { at: Some(1_700_000_000_000_000), statement: Box::new(Request::Prepared { id: 7, statement: None, params: vec![Value::Int(1)] }) }),
                 Request::Shard(Shard::Seal),
                 Request::Shard(Shard::Commit { parts: vec![(0, vec![1; 16]), (63, vec![2; 16])] }),
                 Request::Shard(Shard::Commit { parts: Vec::new() }),
@@ -1409,6 +1429,21 @@ mod tests {
         assert_eq!(encode_request(&split, 1000), [0xe8, 0x07, 0x17, 0x0b, 0x03, 0x02]);
         // A shard numbered past what a u32 holds is refused, not cut.
         assert!(decode_request(&[0xe8, 0x07, 0x17, 0x0b, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x02]).is_err());
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_shard_is_begun_with_a_statement_in_the_bytes_the_specification_gives() {
+        // docs/PROTOCOL.md, "Requests of version 12, byte by byte".
+        let statement = Box::new(Request::Prepared { id: 7, statement: None, params: vec![Value::Int(1)] });
+        let first = Request::Shard(Shard::BeginWith { at: None, statement: statement.clone() });
+        assert_eq!(encode_request(&first, 1000), [0xe8, 0x07, 0x17, 0x0d, 0x00, 0x13, 0x07, 0x00, 0x01, 0x03, 0x02]);
+        let later = Request::Shard(Shard::BeginWith { at: Some(1_700_000_000_000_000), statement });
+        let bytes = [0xe8, 0x07, 0x17, 0x0d, 0x01, 0x80, 0x80, 0xf2, 0x81, 0x83, 0x89, 0x85, 0x06, 0x13, 0x07, 0x00, 0x01, 0x03, 0x02];
+        assert_eq!(encode_request(&later, 1000), bytes);
+        assert_eq!(decode_request(&bytes).unwrap(), (later, 1000));
+        // Without its statement it is cut short.
+        assert!(decode_request(&bytes[..13]).is_err());
     }
 
     #[cfg(feature = "cluster")]

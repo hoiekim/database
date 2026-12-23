@@ -315,6 +315,39 @@ impl Session {
                 }
                 Ok(vec![Response::Time(fork.txn.now())])
             }
+            Shard::BeginWith { at, statement } => {
+                if self.txn.is_some() {
+                    return Err(already_open());
+                }
+                let started = Instant::now();
+                // As `Request::BeginWith`: whatever this answers, the
+                // connection holds a transaction from here on, dead if
+                // anything was refused, and its client takes it so. Only
+                // a statement the connection does not keep is said before
+                // anything begins.
+                let statement = match self.resolve(statement) {
+                    Err(e) if e.code == ErrorCode::NotPrepared => return Err(e),
+                    Ok(statement) if !is_statement(&statement.request) => Err(not_a_statement()),
+                    other => other,
+                };
+                let statement = match statement {
+                    Ok(statement) => statement,
+                    Err(e) => {
+                        self.txn = Some(Txn::Dead(e.clone()));
+                        return Err(e);
+                    }
+                };
+                let time = match Box::pin(self.shard(Shard::Begin { at }, deadline)).await {
+                    Ok(mut time) => time.pop().expect("a begin answers the time"),
+                    Err(e) => {
+                        self.txn = Some(Txn::Dead(e.clone()));
+                        return Err(e);
+                    }
+                };
+                let mut answer = self.timed(started, statement, deadline).await?;
+                answer.insert(0, time);
+                Ok(answer)
+            }
             Shard::Seal => {
                 let fork = match self.txn.take() {
                     Some(Txn::Fork(fork)) => fork,

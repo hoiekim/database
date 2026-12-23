@@ -3112,6 +3112,60 @@ async fn a_sealed_transaction_is_committed_only_by_who_sealed_it_on_the_shard_it
     Ok(())
 }
 
+// R-O22. A shard's begin goes with the transaction's first statement
+// there, in one round trip: answered with the time, then with the
+// statement's answer. A shard reached later begins at that time. One
+// whose statement failed, or was refused, holds a transaction all the
+// same, which can only be ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_begins_a_transaction_with_its_first_statement() -> DbResult<()> {
+    use database_protocol::message::{Request, Response, Shard};
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let emptied = |id: i64| Box::new(Request::Update(Update::table("accounts").key([id]).set("balance", 0)));
+    let shard = async |n: u32| Client::connect_url(&url(&router, &format!("shop--{n}"))).await?.keep().await;
+
+    let (mut first, mut second) = (shard(0).await?, shard(1).await?);
+    let answer = first.ask(Request::Shard(Shard::BeginWith { at: None, statement: emptied(here) }), 2).await?;
+    let [Response::Time(time), Response::Rows { set, .. }] = &answer[..] else { panic!("the time, then the statement's answer: {answer:?}") };
+    assert_eq!(set.affected, 1);
+    let answer = second.ask(Request::Shard(Shard::BeginWith { at: Some(*time), statement: emptied(there) }), 2).await?;
+    assert!(matches!(answer[0], Response::Time(at) if at == *time), "{answer:?}");
+    let mut parts = Vec::new();
+    for (n, mut conn) in [(0, first), (1, second)] {
+        let Some(Response::Chunk(ticket)) = conn.ask(Request::Shard(Shard::Seal), 1).await?.pop() else { panic!("a ticket") };
+        conn.settled();
+        parts.push((n, ticket));
+    }
+    shop.answers(Request::Shard(Shard::Commit { parts }), 1).await?;
+    let balances = column::<i64>(&shop.query(Query::table("accounts").planned()).await?, "balance");
+    assert_eq!(balances, [0, 0]);
+
+    // A statement that fails leaves a transaction that is only ended.
+    let mut conn = shard(0).await?;
+    let duplicate = Box::new(Request::Insert(Insert::into("accounts").set("id", here).set("balance", 1)));
+    conn.ask(Request::Shard(Shard::BeginWith { at: None, statement: duplicate }), 2).await.unwrap_err();
+    assert_eq!(conn.ask(Request::Shard(Shard::Seal), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    // One refused before it ran does the same.
+    let mut conn = shard(0).await?;
+    let refused = conn.ask(Request::Shard(Shard::BeginWith { at: None, statement: Box::new(Request::Commit) }), 2).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(conn.ask(Request::Shard(Shard::Begin { at: None }), 1).await.is_err());
+    conn.ask(Request::Rollback, 1).await?;
+    conn.ask(Request::Shard(Shard::Begin { at: None }), 1).await?;
+    conn.ask(Request::Rollback, 1).await?;
+    conn.settled();
+    Ok(())
+}
+
 // R-X1, R-O22. A transaction across shards one of whose statements
 // failed can only be rolled back, as on one database: whether the
 // statement failed on a shard, or was refused before any shard was

@@ -12,7 +12,7 @@ import { DbError, ErrorCode, errorCodeFromWire } from "./errors.js";
 import { MAX_SCALE, type WireValue } from "./values.js";
 
 /** The version of the protocol this client speaks. */
-export const PROTOCOL_VERSION = 11;
+export const PROTOCOL_VERSION = 12;
 /** The largest frame either side accepts. */
 export const MAX_FRAME = 256 * 1024 * 1024;
 /** How deep expressions, queries, lists and list types may nest. */

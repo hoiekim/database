@@ -18,7 +18,7 @@ namespace Hoie.Database.Client;
 public static class Protocol
 {
     /// <summary>The version of the protocol this client speaks.</summary>
-    public const uint Version = 11;
+    public const uint Version = 12;
 
     /// <summary>The largest frame either side accepts.</summary>
     public const int MaxFrame = 256 * 1024 * 1024;
