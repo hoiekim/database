@@ -292,7 +292,7 @@ impl ClusterConfig {
             #[cfg(feature = "cluster")]
             split_bytes: 1 << 30,
             #[cfg(feature = "cluster")]
-            split_commits: 2_000,
+            split_commits: 5_000,
         }
     }
 }

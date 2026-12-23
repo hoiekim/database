@@ -519,7 +519,7 @@ errors the name of what was broken and its table.
 | 22 | Conflict | An optimistic transaction was told something that a commit made beside it has since changed. Nothing of it took effect |
 | 23 | NotPrepared | From version 3. A `Prepared` without its statement named a number the connection does not keep. Nothing was run: send it again with the statement (see "Prepared statements") |
 | 24 | Unmet | From version 3. A statement of a batch did not affect the number of rows its `expect` gave. Nothing of the batch took effect (see "Batches") |
-| 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds, or a statement that reads, changes or removes rows by a shard key another shard holds (its primary-key ranges, or those of an index that begins with the shard key, each fixing the key to one value, or a filter that gives it one value, as under "A sharded database"): the sender's shard map is older than the shard's, as after a split. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
+| 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds, or a statement that reads, changes or removes rows by a shard key another shard holds (its primary-key ranges, or those of an index that begins with the shard key, each fixing the key to one value, or a filter that gives it one value, as under "A sharded database"): the sender's shard map is older than the shard's, as after a split. Also every statement on a connection to a shard that a merge removed from the map, which any server of the cluster answers with the database's password. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
 | 26 | SeveralShards | From version 11. An exclusive transaction of a sharded database (kind 1) was sent a statement for a second shard. The statement was not run, and the transaction can only be ended: every later statement is `TransactionAborted`, `Commit` undoes it and answers the same, and nothing of it takes effect. Run it again as an optimistic one, which may span shards (see "A sharded database") |
 
 A client reads a code it does not know as `Internal` (19), which is
@@ -1399,6 +1399,14 @@ one shard to cost what it costs on any database reads the map once
 - sends a batch whose statements are all for one shard to that shard;
 - on `WrongShard`, reads the map again and sends the statement to the
   database itself, which runs it by the map as it is now.
+
+The map changes as the cluster splits shards and merges them by
+itself. A merge removes the last shard: a connection to its name is
+still answered, by any server, with the same password, and refuses each
+statement with `WrongShard`, so a client that keeps the rule above
+goes on with no rule of its own for it. Begin, commit, rollback and
+savepoints are answered there, so that a transaction is refused at its
+first statement.
 
 A value given for a column of the shard key counts only if it is of the
 column's own type: `Int(1)` for an int column, never `Float(1.0)` or

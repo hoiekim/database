@@ -314,6 +314,8 @@ database detach <name>               let a database go from this server
 | `DATABASE_PAGES_MB` | `0` | how much of its databases' pages a server keeps on its own volume, of those the archive holds too: past that, the pages not read lately are let go, and read from the archive when next asked for (see "A database larger than its server"); `0`: all of them |
 | `DATABASE_BALANCE_SECONDS` | `5` | how often a server counts the requests it answers, says so in the catalog, and gives some of its databases to the server that answers the fewest where it answers far more than the others ("Servers spread what they are asked by themselves"); `0`: never, and nothing is given to it for answering few |
 | `DATABASE_COPIES` | `3` | on how many servers the log of each part of a sharded database is kept, where the cluster has three or more when the database is made: the server that has the part and two others ("Its log on three servers"). `1`: on its own only, as any database's. It is read by the server that makes the database, and holds for that database from then on |
+| `DATABASE_SPLIT_MB` | `1024` | a shard of a sharded database that holds this much is split by itself ("Shards split and merged by themselves"); two that each hold a quarter of it, and commit a quarter of `DATABASE_SPLIT_COMMITS`, are merged. `0`: no shard is split for its size |
+| `DATABASE_SPLIT_COMMITS` | `5000` | a shard that commits this many transactions a second is split by itself, as for `DATABASE_SPLIT_MB`. `0`: no shard is split for its commits; both `0`, none is split or merged by itself |
 
 A server built without the feature and given `DATABASE_CLUSTER` does
 not start, and says how it is built with.
@@ -572,8 +574,43 @@ connects to them itself, by the names above, through the same router.
   not promised to agree on a transaction that was across them at that
   moment: restoring a sharded database as a whole is not built.
 
-What is not built yet: shards that move by themselves as servers come
-and go, or split as they grow.
+**Shards split and merged by themselves.** At each look
+(`DATABASE_BALANCE_SECONDS`) a server says in the catalog how many
+bytes each shard it has holds and how many transactions a second it
+commits. Where a shard has been past `DATABASE_SPLIT_MB` or
+`DATABASE_SPLIT_COMMITS` at two looks in a row, a shard of its database
+is split: the next in the order `database shard` splits them in, which
+under a load the key's hash spreads is the busiest, and only if the
+hot shard is one of the fewest bits (a shard hot for a few keys is not
+split for them, since a split would not spread them). The servers
+added to the cluster are then given shards by placement as any shard
+is. Two shards are merged into one, the last of the database and the
+one it was split from, once both hold a quarter of `DATABASE_SPLIT_MB`
+or less and commit a quarter of `DATABASE_SPLIT_COMMITS` or less, the
+last for twelve looks in a row; where they are on two servers, the last
+is given to the other's first. `database where` shows the count of
+shards and the map's version as they change, and each server's log
+says each split and merge:
+
+```text
+database: cluster: "shop--1" is split, as "shop--1" holds 41 MB and commits 6120 a second
+database: cluster: "shop--3" is merged into "shop--1", both holding and committing little
+```
+
+- **Writes wait** for a split, or a merge, as long as for a split asked
+  by `database shard` (`PERFORMANCE.md`, "Shards split and merged by
+  themselves"). A merge copies the rows of the last shard, which is
+  merged only small; a split copies none.
+- **A client keeps working**: one whose map is from before a merge and
+  asks for the shard that is gone is answered `WrongShard` by whichever
+  server it reaches, reads the map again, and goes on. A transaction it
+  had begun there is answered `Conflict`, and run again.
+- **Not while the tables change**: a change to the tables during a merge
+  stops it, and it is made at a later look; and not while a transaction
+  across shards that touched either shard is in the order.
+
+What is not built yet: shards that move by a follower that takes over,
+rather than through the archive.
 
 ### Its log on three servers
 

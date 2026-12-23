@@ -1517,11 +1517,16 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
                 cluster.peers.forget(&name);
                 cluster.peers.ask_once(state, &name, &database_protocol::message::Request::Shard(database_protocol::message::Shard::Split { number: next, bits }), 1).await.map(drop)
             };
+            let why = here.iter().filter(|(n, _)| hot.contains(n) && record.shards.get(*n as usize) == Some(&bits)).map(|(_, said)| format!("{:?} holds {} MB and commits {} a second", said.name, said.bytes >> 20, said.commits)).next().unwrap_or_default();
             match split {
-                Ok(()) => eprintln!("database: cluster: {name:?} is split, for what a shard of {database:?} holds or commits"),
+                Ok(()) => eprintln!("database: cluster: {name:?} is split, as {why}"),
                 Err(e) => eprintln!("database: cluster: {name:?} could not be split: {}", e.message),
             }
-            forget(growing);
+            // Its halves are counted afresh; the other shards as they
+            // were, so that the next in order, hot too, is split at the
+            // next look.
+            growing.hot.remove(&name);
+            growing.quiet.remove(&name);
             continue;
         }
         let Some((last, sibling, bits)) = to_merge(&record.shards) else { continue };

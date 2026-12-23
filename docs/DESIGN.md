@@ -2067,7 +2067,11 @@ asked before and what it gave it together, at the least
 (`with_given`): what a server says it answers is over the moments
 before it says it, and one that has just taken a database up, from a
 store above all, has answered little of it yet, and would be given
-more than its share. Nor does the server it gave to give it away for a minute
+more than its share. But never as busier than the giver is now: it
+gave no further than the average, and what a shard was asked when it
+was given can be more than it is asked since, once it was split there
+and its halves are counted apart; a server counted busier than its
+giver would keep the giver from giving to any other. Nor does the server it gave to give it away for a minute
 (`Cluster::came`, `staying`): what the two say they answer lags, and
 the one given a database may read as the busier for a moment. Giving is letting go (`let_go_to`): the database's pages go to
 the archive first, while it answers; then it is held, what was written
@@ -2345,6 +2349,82 @@ An order left by a making that was given up is dropped before the next
 (`leftover` at a start, and `make_here`). `split::shard` then asks
 `Shard::Split` of the shard of fewest bits, one at a time, until the
 database has as many as were asked.
+
+**A merge** (`split::merge`) is a split undone: the last shard of a
+database, of *b* bits, and its sibling, the one whose number differs
+from it in its highest bit, become the sibling with *b* − 1 bits. Both
+are on the server that runs it, in their turns, on a blocking thread.
+
+1. Both checkpoint and keep the archive. The merged shard is taken up
+   from the sibling's layers under a number no shard has while the last
+   is the last, and told it is the sibling with one bit fewer; the last
+   is taken up beside it from its own layers, under another such
+   number, and its rows of the tables split by a key are written into
+   the merged shard, 2,000 to a transaction (`Tx::take_rows`), the
+   counters of those tables going on from the higher of the two. This
+   is the one step that copies rows: those of the last shard, which is
+   merged only while it holds a quarter of what splits one.
+2. Each shard's log since its checkpoint is given to the merged shard
+   as a split gives a half the shard's: the sibling's whole
+   (`Tx::replay_merged`), the last's for the rows of its split tables
+   alone, with the writes of its votes kept until their outcomes and
+   made if they committed (`Tx::replay_other`); the tables, the roles
+   and the reference tables are the sibling's, and the same. A change
+   to the tables in either log stops the merge, which is made at a later
+   look: the rows taken were of the tables as they were.
+3. Once neither shard has a vote waiting and the order holds no entry
+   that touched either (its `ran` rows, which go once every shard of an
+   entry has its outcome), both are held, checked so again, given their
+   last commits, and one swap of the database's record is the merge:
+   the sibling's bits one fewer, the last shard gone from the map, its
+   next version, and `split <sibling> <history>` with `split <last>`
+   and no history. `finish_split` gives the sibling its record, and the
+   last a record that says it was dropped; the two files go, the last's
+   history is ended as a dropped database's is, and the merged shard is
+   taken up here. A transaction across shards that is given a place in
+   the order after the check, and comes to the shard that is gone, is
+   voted no there and goes nowhere.
+
+**Its name after a merge.** A client, or a server, may send a statement
+to the last shard by a map from before the merge. A greeting for a
+shard name the database's map has no shard of is answered by any
+server, with the database's password (`cluster::Admitted::Gone`;
+`order::Peers` reaches it at the server that asks): each statement is
+refused `WrongShard`, a part of an entry of the order is voted no for
+it, and what begins, ends or marks a transaction is answered, so that
+a transaction comes to its first statement and is refused there. The
+client reads the map again, and sends the statement where it now says.
+No client changed for it.
+
+**By themselves** (`cluster::grow`, at each look of `balancing`). A
+server counts what each shard it has holds (`Database::size`, its pages
+but the free ones) and commits a second (`Database::commits`), says
+both in its file in the catalog (`shard <name> <bytes> <commits>`)
+where either has changed by an eighth, and keeps, for each, how many
+looks in a row it was past what splits a shard (`DATABASE_SPLIT_MB`,
+`DATABASE_SPLIT_COMMITS`) and under a quarter of both.
+
+- **A split** is made where a shard of the fewest bits of its database
+  has been past either for two looks: of the next shard in order, the
+  one of fewest bits and of those the lowest number (`to_split`), by
+  this server or by the server that has it (`Shard::Split`). Shards
+  are split in that order alone, the order `database shard` splits
+  them in, so that every number below the count is a shard and every
+  map is one the clients already read. The shards of fewest bits hold
+  twice the keys of the others, and are the first that a load spread
+  by the hash makes hot. A hot shard of more bits splits nothing: its
+  load is a few keys', which no split spreads, and that bounds the
+  splits it can cause to a round of the fewest.
+- **A merge** is of the last shard and its sibling (`to_merge`), where
+  the last has been under a quarter of both for twelve looks, a
+  minute at five seconds a look, and the sibling is under them too: by
+  its own count where it is here, and else by what its server says,
+  to which the last is then given (`give`), to be merged there at its
+  looks. Merged, the two hold half of what splits one, at the most:
+  the shard must double before it is split again, which is the margin
+  that keeps them from being split and merged back and forth.
+- A shard that a split or a merge made here was not given by another
+  server (`Cluster::made_here`): placement may give it away at once.
 
 **A server on its own that joins a cluster** needs nothing of its own:
 `begin` enters each database it has in the catalog as its own

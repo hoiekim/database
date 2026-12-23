@@ -989,11 +989,13 @@ key ranges uses every core of one database as well as data split into
 **Servers say what they carry.** The file each server keeps in the
 catalog says how many databases it has, and how many requests a second
 it answers, where that has changed by an eighth since it last said;
-under ten it says none. As first written it was also to say each
-shard's size and rate of commits, and its cores, memory and disk
-budget. Requests are what placement turned out to need, and a server's
-own count, with nothing to read from the system; the rest is not said
-until something reads it.
+under ten it says none. It also says, of each shard it has, how many
+bytes the shard holds and how many transactions a second it commits,
+where either has changed by an eighth: splits and merges read those.
+As first written it was also to say its cores, memory and disk budget.
+Requests are what placement turned out to need, and a server's own
+count, with nothing to read from the system; the rest is not said until
+something reads it.
 
 **Placement by load.** The server that answers the most requests, where
 that is a tenth more than the servers do on average, gives the one
@@ -1064,8 +1066,46 @@ remove the other's rows afterwards. As built the removing comes before
 it, so the time a split takes grows with the shard's size, and the time
 writes wait does not. The disk for the rows that moved is counted twice
 until each half has removed the other's. A shard splits alone, so a
-large or busy one splits without the others. Merging two shards into
-one is not built.
+large or busy one splits without the others.
+
+**Splits by themselves.** As first written, placement was to split a
+shard for its size or its rate of commits. As built, a server splits
+one where a shard of its database has been past either
+(`DATABASE_SPLIT_MB`, 1024; `DATABASE_SPLIT_COMMITS`, 5,000 a second)
+at two of its looks in a row: not that shard, but the next in the
+order `database shard` splits them in, the one of fewest bits and of
+those the lowest number, and only where the hot shard is one of the
+fewest bits. So every number below the count is a shard, and every map
+is one that every client reads already. A key's hash spreads rows over
+the shards by the keys each holds, and the shards of fewest bits hold
+twice the others' and are the first a spread load makes hot; a shard
+of more bits that is hot is so for a few keys, which no split spreads,
+and it splits nothing. A database made with one shard is so split as
+its load grows, and each split's halves may go to the servers added,
+as any shard is given. The server that has the next shard splits it,
+asked by the one whose shard is hot where they differ.
+
+**Merging two shards.** Two shards are made one as a split is undone:
+the last shard and the one it was split from, which differs from it in
+its highest bit, where both hold a quarter of `DATABASE_SPLIT_MB` or
+less and commit a quarter of `DATABASE_SPLIT_COMMITS` or less, the last
+for a minute of looks. Merged, they hold half of what splits a shard at
+most, which must double before it is split again: the margin against
+splitting and merging back and forth. Where the two are on different
+servers, the last is given to the other's first. On that server the
+merged shard is taken up from the sibling's pages as of a checkpoint,
+told it has a bit fewer, and given the last's rows, which are copied:
+the one step of a merge that grows with a shard, and a shard is merged
+only small. Both shards' commits since are given to it as a split
+gives a half the shard's, until few are left. Then, once neither has a
+transaction across shards in the order, both are held, it is given
+their last commits, and one write of the database's record is the
+merge: the map's next version, without the last shard. As first
+written, writes were to wait for only that write; as built they also
+wait for the last commits, as at a split. A client with a map from
+before the merge that asks for the shard that is gone is answered, at
+any server, that the rows are no shard's there (`WrongShard`), reads
+the map again, and goes on.
 
 **Making a database sharded where it is.** A database that is not
 sharded is made one without a dump (`database shard`, `Admin` 25 in
@@ -1095,8 +1135,9 @@ under its own history, from where `database recover` restores it under
 another name.
 
 **What stays one-way.** A sharded database does not become one that is
-not, and its shards are not merged: its rows are read out and written
-to a new database. A server of a cluster does not become a server on
+not: merged down to one shard, it is a sharded database of one shard,
+and becomes one that is not only by its rows read out and written to a
+new database. A server of a cluster does not become a server on
 its own with its directory as it is: one that stops hands its databases
 to the archive, and a server on its own started on its directory has
 none of them. A database leaves the cluster by `database recover

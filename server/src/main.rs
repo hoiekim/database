@@ -63,7 +63,7 @@
 //! | `DATABASE_COPIES` | `3` | with a cluster: on how many servers the log of each part of a sharded database made by this server is kept, where the cluster has three; `1`: on its own only |
 //! | `DATABASE_BALANCE_SECONDS` | `5` | with a cluster: how often a server looks at how many requests a second it answers, says so to the cluster, and gives some of its databases to the server that answers the fewest where it answers far more than the others; `0` never |
 //! | `DATABASE_SPLIT_MB` | `1024` | with a cluster: a shard of a sharded database that holds this much is split, at the server's looks; two that hold a quarter of it and commit a quarter of `DATABASE_SPLIT_COMMITS` are merged. `0`: no shard is split for its size |
-//! | `DATABASE_SPLIT_COMMITS` | `2000` | with a cluster: a shard that commits this many transactions a second is split, as for `DATABASE_SPLIT_MB`. `0`: no shard is split for its commits. Both `0`: no shard is split or merged by itself |
+//! | `DATABASE_SPLIT_COMMITS` | `5000` | with a cluster: a shard that commits this many transactions a second is split, as for `DATABASE_SPLIT_MB`. `0`: no shard is split for its commits. Both `0`: no shard is split or merged by itself |
 //!
 //! The other commands connect to `DATABASE_HOST` (default `127.0.0.1`) on
 //! the port of `DATABASE_LISTEN`, or through `DATABASE_SOCKET` if that is
