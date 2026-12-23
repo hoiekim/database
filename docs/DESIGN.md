@@ -2139,8 +2139,8 @@ statement to the shard it is for, as the connection's role
 (`Shard::As`); a query that names no shard to all of them, and puts the
 rows together. A transaction of the connection is begun on each shard
 it comes to, over a connection the server keeps to that shard. A client
-that knows the shards (the Rust client) does the same itself and saves
-the hop.
+that knows the shards (every client in `clients/`) does the same itself
+and saves the hop.
 
 **A server knows of the database what the connection's role may.**
 The map and the tables it goes by are read from the first shard as

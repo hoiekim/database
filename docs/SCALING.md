@@ -315,9 +315,8 @@ server, so they are written once and not in every client. A client that
 knows none of this still has the whole database: it sends everything
 to a coordinator, which sends each statement on and carries the
 client's transactions as a client would, on connections of its own to
-the shards, at the price of that hop. The Rust client learns it; the
-clients in the other seven languages do not yet, and work through a
-coordinator.
+the shards, at the price of that hop. Every client learns it: the Rust
+client and the clients in the other seven languages alike.
 
 ### 3. Pages in the object store
 
@@ -1223,7 +1222,7 @@ without those after it.
 | 3 | **Pages in the object store** (section 3): layers, the data file as a cache, cheap moves and reading shards that sleep | G1 met |
 | 4 | **Copies** (section 4): the replicated log and failover | G4 met; G3 and G5 measured at three copies |
 | 5 | **Analytics** (section 6): the specialized and parallel scans, merging, skipping, packed pages and log | G6 met; G5's disk |
-| 6 | **Placement and growth** (section 7) and routing in the clients of the other languages | G7 met; G8's cost of a read on one shard in every client |
+| 6 | **Placement and growth** (section 7) and routing in the clients of the other languages | G7 met; G8 met in every client, for its statements and its transactions |
 
 **Phase 0, as built.** `bench-standard --tpcc` runs TPC-C at its
 standard mix and checks its twelve consistency conditions after the
@@ -1331,9 +1330,17 @@ load. And routing in every client: the TypeScript, Python, Go, Java,
 C#, Swift and C++ clients read the map as the Rust client does and send
 a statement for one shard straight to it by the same rules, each ported
 with the same cases as tests and shown against a cluster to reach that
-shard alone; their transactions still go through the server they are
-connected to. A read so sent is the request the Rust client sends, and
-costs the shard's server what it does (G8). Not built: moves by a
+shard alone. A read so sent is the request the Rust client sends, and
+costs the shard's server what it does. Their transactions are run on
+the shards as the Rust client runs them: begun on each shard a
+statement comes to, the savepoints that stand given to a shard reached
+later, committed on one shard there or sealed on each and committed by
+the database, and run again as the Rust client's are, up to 24 runs;
+each client has the Rust client's cases as tests and one against a
+cluster that shows a transaction's statements reaching their shards
+alone and committing on all of them or on none. G8 is met in every
+client (`PERFORMANCE.md`, "A transaction across shards in each
+client"). Not built: moves by a
 follower that takes over, merging shards, and zones.
 
 What the first figures say for the phases after:

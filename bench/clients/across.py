@@ -120,6 +120,9 @@ def main() -> None:
                 DATABASE_ARCHIVE=str(work / "archive"),
                 DATABASE_CLUSTER=str(work / "cluster"),
                 DATABASE_NODE=f"127.0.0.1:{port}",
+                # No shard is moved for its load while the clients are
+                # measured, which would put the move in one side's figures.
+                DATABASE_BALANCE_SECONDS="0",
             )
             processes.append(subprocess.Popen([args.server, how], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
 
@@ -160,7 +163,9 @@ def main() -> None:
                     for _ in range(args.rounds):
                         for name, _ in checkouts:
                             before = spent()
-                            done = subprocess.run(commands[name][client] + [str(port), str(args.runs), str(args.warm), shape], check=True, capture_output=True, text=True)
+                            done = subprocess.run(commands[name][client] + [str(port), str(args.runs), str(args.warm), shape], capture_output=True, text=True)
+                            if done.returncode != 0:
+                                sys.exit(f"{client} of {name} failed:\n{done.stderr}")
                             cpu = (spent() - before) / (args.runs + args.warm) * 1e6
                             median, p99 = (float(x) for x in done.stdout.split())
                             rounds[name].append((median, p99, cpu))

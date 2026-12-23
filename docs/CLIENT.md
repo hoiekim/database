@@ -1168,7 +1168,11 @@ transaction is one round trip as well. One that stayed on one shard
 commits there; one that came to several seals its part on each and is
 committed by the server it is connected to, in one request more. A
 shard that has been split since the transaction began says so, and the
-transaction conflicts, to be run again by the map as it is now. The
+transaction conflicts, to be run again by the map as it is now. A shard
+whose server let it go since the client last used it (a move does)
+closed the connections kept to it: the transaction's beginning there,
+refused so with `Connection`, is sent once more on a new connection,
+which finds the shard where it is now. The
 other clients' names for the
 four requests: `createShardedDatabase`, `createShardedTable`,
 `createReferenceTable` and `shardDatabase` in TypeScript, Java and
