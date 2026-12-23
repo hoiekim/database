@@ -1208,7 +1208,7 @@ fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given:
 /// Whether a server of the cluster takes a connection now: a database
 /// given to one that does not is served by nobody until a router has
 /// seen as much and given it to another.
-fn reachable(node: &str) -> bool {
+pub(crate) fn reachable(node: &str) -> bool {
     use std::net::ToSocketAddrs;
     node.to_socket_addrs().ok().and_then(|mut addresses| addresses.next()).is_some_and(|address| std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
 }

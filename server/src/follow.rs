@@ -957,17 +957,9 @@ impl Following {
         let Some(cluster) = &state.cluster else { return Ok(Vec::new()) };
         let catalog = cluster.catalog.clone();
         let nodes = tokio::task::spawn_blocking(move || catalog.zones()).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?.map_err(io)?;
-        let mut open = tokio::task::JoinSet::new();
-        for (node, _) in nodes.iter().filter(|(node, _)| *node != cluster.node && !kept.contains(node) && !not.contains(node)) {
-            let node = node.clone();
-            open.spawn(async move { (tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(node.as_str())).await.is_ok_and(|connected| connected.is_ok()), node) });
-        }
-        let mut reached = Vec::new();
-        while let Some(Ok((up, node))) = open.join_next().await {
-            if up {
-                reached.push(node);
-            }
-        }
+        // Tried all at once, each for a second at most.
+        let others: Vec<String> = nodes.iter().map(|(node, _)| node.clone()).filter(|node| *node != cluster.node && !kept.contains(node) && !not.contains(node)).collect();
+        let reached = tokio::task::spawn_blocking(move || std::thread::scope(|scope| others.iter().map(|node| (node, scope.spawn(|| crate::cluster::reachable(node)))).collect::<Vec<_>>().into_iter().filter_map(|(node, up)| up.join().unwrap_or(false).then(|| node.clone())).collect::<Vec<String>>())).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?;
         let candidates: Vec<(String, String)> = nodes.into_iter().filter(|(node, _)| kept.contains(node) || reached.contains(node)).collect();
         Ok(crate::cluster::followers_for(&cluster.zone, count, kept, &candidates))
     }
