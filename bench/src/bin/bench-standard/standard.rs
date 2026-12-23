@@ -29,16 +29,22 @@ struct Started {
 }
 
 impl Started {
-    /// Its servers' processes.
+    /// Its servers' processes on this machine: none of one that runs
+    /// on machines of its own (`BENCH_TIDB`).
     fn pids(&self) -> Vec<u32> {
-        std::iter::once(&self.server).chain(&self.more).map(|server| server.pid().expect("a server of its own")).collect()
+        std::iter::once(&self.server).chain(&self.more).filter_map(Server::pid).collect()
     }
 
     /// The CPU seconds its servers have used, and its router where
     /// that is part of what answers (a target of several servers).
+    /// `None` where they run elsewhere.
     fn cpu(&self) -> Option<f64> {
+        let pids = self.pids();
+        if pids.is_empty() {
+            return None;
+        }
         let router = self.router.as_ref().filter(|_| !self.more.is_empty()).map(|cluster| cluster.router.id());
-        self.pids().into_iter().chain(router).map(server_cpu).sum()
+        pids.into_iter().chain(router).map(server_cpu).sum()
     }
 }
 
@@ -84,6 +90,10 @@ async fn start(name: &str, binary: &std::path::Path, cluster_binary: &std::path:
             let server = servers.remove(0);
             Started { name: COCKROACHES, server, more: servers, target: Target::Pg(Arc::new(pg)), router: None }
         }),
+        "tidb" => {
+            let connections: usize = std::env::var("BENCH_CONNECTIONS").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(CONNECTIONS);
+            start_tidb(connections).await.map(|(server, name, my)| Started { name, server, more: Vec::new(), target: Target::My(Arc::new(my)), router: None })
+        }
         _ => None,
     }
 }
@@ -95,6 +105,8 @@ async fn written(target: &Target) {
         Target::Ours(db) => db.admin().checkpoint().await.expect("a checkpoint"),
         Target::Pg(pg) if pg.dialect == Dialect::Cockroach => {}
         Target::Pg(_) => target.pg(0).batch_execute("CHECKPOINT").await.expect("a checkpoint"),
+        // TiDB has nothing to ask for: its stores write as they go.
+        Target::My(_) => {}
     }
 }
 
@@ -142,7 +154,7 @@ async fn footprint(started: &Started, idle: u64, peaks: Vec<limits::Peak>, binar
     written(&started.target).await;
     let servers: Vec<&Server> = std::iter::once(&started.server).chain(&started.more).collect();
     let (mut after, mut most, mut cpu, mut disk) = (0, 0, 0.0, (0, 0));
-    for (server, peak) in servers.iter().zip(peaks) {
+    for (server, peak) in servers.iter().filter(|server| server.pid().is_some()).zip(peaks) {
         let cost = cost(server, server.pid().expect("a server of its own"), peak);
         let files = disk_bytes(&server.dir);
         (after, most, cpu, disk) = (after.max(cost.memory), most.max(cost.peak), cpu + cost.cpu, (disk.0 + files.0, disk.1 + files.1));
@@ -153,7 +165,7 @@ async fn footprint(started: &Started, idle: u64, peaks: Vec<limits::Peak>, binar
         let (data, log) = disk_bytes(&cluster.shared);
         data + log
     });
-    Footprint { servers: servers.len(), idle, after, peak: most, cpu, disk, ballast: (ballast > 0).then_some(ballast), shared, binary }
+    Footprint { servers: servers.iter().filter(|server| server.pid().is_some()).count(), idle, after, peak: most, cpu, disk, ballast: (ballast > 0).then_some(ballast), shared, binary }
 }
 
 fn binary_of(name: &str, binary: &std::path::Path, cluster_binary: &std::path::Path) -> Option<u64> {
@@ -161,6 +173,7 @@ fn binary_of(name: &str, binary: &std::path::Path, cluster_binary: &std::path::P
         "ours" => binary.to_path_buf(),
         "cluster" | "sharded" => cluster_binary.to_path_buf(),
         "cockroach" | "cockroaches" => family::find("BENCH_COCKROACH", "cockroach")?,
+        "tidb" if std::env::var_os("BENCH_TIDB").is_none() => family::find("BENCH_TIDB_BINARY", "tidb-server")?,
         _ => return None,
     };
     std::fs::metadata(path).ok().map(|m| m.len())
@@ -170,7 +183,7 @@ fn binary_of(name: &str, binary: &std::path::Path, cluster_binary: &std::path::P
 pub async fn standard(tpcc: bool, wanted: impl Fn(&str) -> bool, binary: PathBuf, cluster_binary: PathBuf) {
     let connections: usize = std::env::var("BENCH_CONNECTIONS").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(CONNECTIONS);
     let (mut tpccs, mut ycsbs) = (Vec::new(), Vec::new());
-    for name in ["ours", "cluster", "sharded", "postgres", "cockroach", "cockroaches"] {
+    for name in ["ours", "cluster", "sharded", "postgres", "cockroach", "cockroaches", "tidb"] {
         if !wanted(name) {
             continue;
         }
@@ -189,6 +202,7 @@ pub async fn standard(tpcc: bool, wanted: impl Fn(&str) -> bool, binary: PathBuf
         let size = binary_of(name, &binary, &cluster_binary);
         let retried = |target: &Target| match target {
             Target::Pg(pg) => pg.retried.load(Ordering::Relaxed),
+            Target::My(my) => my.retried.load(Ordering::Relaxed),
             Target::Ours(_) => 0,
         };
         if tpcc {
@@ -255,12 +269,14 @@ fn footprints<'a>(names: &[&str], footprints: impl Iterator<Item = &'a Footprint
     if footprints.clone().any(|f| f.servers > 1) {
         row(std::iter::once("Servers, each a process on this machine".to_string()).chain(footprints.clone().map(|f| f.servers.to_string())));
     }
-    row(std::iter::once("Memory when idle".to_string()).chain(footprints.clone().map(|f| mb(f.idle))));
-    row(std::iter::once("Memory after the run".to_string()).chain(footprints.clone().map(|f| mb(f.after))));
-    row(std::iter::once("Most memory held".to_string()).chain(footprints.clone().map(|f| mb(f.peak))));
-    row(std::iter::once("CPU for the whole run".to_string()).chain(footprints.clone().map(|f| format!("{:.1} s", f.cpu))));
-    row(std::iter::once("Data files on disk".to_string()).chain(footprints.clone().map(|f| mb(f.disk.0))));
-    row(std::iter::once("Log files on disk".to_string()).chain(footprints.clone().map(|f| mb(f.disk.1))));
+    // Of a target on machines of its own, nothing is measured here.
+    let here = |f: &Footprint, what: String| if f.servers == 0 { "elsewhere".to_string() } else { what };
+    row(std::iter::once("Memory when idle".to_string()).chain(footprints.clone().map(|f| here(f, mb(f.idle)))));
+    row(std::iter::once("Memory after the run".to_string()).chain(footprints.clone().map(|f| here(f, mb(f.after)))));
+    row(std::iter::once("Most memory held".to_string()).chain(footprints.clone().map(|f| here(f, mb(f.peak)))));
+    row(std::iter::once("CPU for the whole run".to_string()).chain(footprints.clone().map(|f| here(f, format!("{:.1} s", f.cpu)))));
+    row(std::iter::once("Data files on disk".to_string()).chain(footprints.clone().map(|f| here(f, mb(f.disk.0)))));
+    row(std::iter::once("Log files on disk".to_string()).chain(footprints.clone().map(|f| here(f, mb(f.disk.1)))));
     if footprints.clone().any(|f| f.shared.is_some()) {
         row(std::iter::once("The archive its servers share".to_string()).chain(footprints.clone().map(|f| f.shared.map_or(String::new(), mb))));
     }

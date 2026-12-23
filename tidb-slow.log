@@ -1,0 +1,358 @@
+# Time: 2026-12-23T20:28:02.029496366Z
+# Txn_start_ts: 471350032911564801
+# User@Host: root[root] @ 127.0.0.1 [127.0.0.1]
+# Conn_ID: 2097178
+# Exec_retry_time: 0.327698775 Exec_retry_count: 3
+# Query_time: 0.328797224
+# Parse_time: 0.000042785
+# Compile_time: 0.000381414
+# Rewrite_time: 0.000056275
+# Optimize_time: 0.000240255
+# Wait_TS: 0.000002296
+# Cop_time: 0.000304443 Request_count: 1
+# DB: bench
+# Is_internal: false
+# Digest: 0f669bf5868671979cc5157f41a4fe35fb258e22232ea5600b1c70e00035f5a5
+# Stats: new_order:pseudo[10000;0]
+# Num_cop_tasks: 1
+# Cop_proc_avg: 0 Cop_proc_addr: store1
+# Cop_wait_avg: 0 Cop_wait_addr: store1
+# Mem_max: 25561
+# Prepared: false
+# Plan_from_cache: false
+# Plan_from_binding: false
+# Has_more_results: false
+# KV_total: 0
+# PD_total: 0.000000876
+# Backoff_total: 0
+# Write_sql_response_total: 0.000052856
+# Result_rows: 4
+# Succ: true
+# IsExplicitTxn: true
+# IsSyncStatsFailed: false
+# Plan: tidb_decode_plan('1QfwTDAJM184CTAJMC4wMQliZW5jaC5uZXdfb3JkZXIubm9fb19pZAk0CXRpbWU6MzI3LjltcywgbG9vcHM6OCwgQ29uY3VycmVuY3k6T0ZGARokY2tfa2V5czogewU0SDQ2LjjCtXMsIHJlZ2lvbjoxLCAFHzQxLCBzbG93ZXN0X3JwYwEuKG90YWw6IDAuMDAwFS88X2lkOiAxMzAsIHN0b3JlOgkHDDEsIH0NayBycGM6MzMuNjMJZHRwY19jb3VudDoxfQkyNC43IEtCCU4vQQoxCTI2XzkR5zBmb3IgdXBkYXRlIDAJHdwAOB3cATcBBBwKMgkxNl8xMxE8JG9mZnNldDowLCANaRFBEDg2Ni42BYYtHgE+AQQcCjMJMzFfMjAFQjwxMAlkYXRhOkxpbWl0XzE5FT4MNTkuMR0+ADQBYGhwX3Rhc2s6IHtudW06IDQsIG1heDogMjI5LjQFKxhtaW46IDk2DTkkYXZnOiAxNTkuNwUdCHA5NS4sAExjb3ByX2NhY2hlX2hpdF9yYXRpbyluGCwgYnVpbGQFbAhfZHUFGgxuOiAxEUkwbWF4X2Rpc3RzcWxfYz3wECAxfSwgIXIkaW5mbzp7Q29wOgGpJZMINCwgJdAAX0UEGDU5OcK1c30hkxgxIEJ5dGVzJRgANCVaDDkJMV9BfwQxMFpcAQRrdgWbFDp7cHJvYwGOEDoyMDcuAVIELCAhAgw3OC4yBfIpAQgzNC5JcQxwODA6GSohDxkOEGl0ZXJzIcUhYQxzOjR9AZEBBBwKNQk0NF8xOBmVFHRhYmxlOnUUYCwgcmFuZ2U6WzEgMSwxIDFdLCBrZWVwIG9hMRA6dHJ1ZUGsPGF0czpwc2V1ZG8JMjU2CXT+xQC6xQA=')
+# Plan_digest: 3079c0defdab9df78f6b79e490b7d0bd98783e4cc4612e5917da7a20d197f170
+# Binary_plan: tidb_decode_binary_plan('sgnwRgqtCQoMUHJvamVjdGlvbl84EqcHCgxTZWxlY3RMb2NrXzkSwwYKCExpbWl0XzEzEt0FCg5UYWJsZVJlYWRlcl8yMBKoAwoIDSAYORLxAQoRVAUgWGFuZ2VTY2FuXzE4IdTK0+vaaWxAKZqZAQHYuT8wgAI4AkACShQKEgoFYmVuY2gSCW5ld19vcmRlclIucmFuZ2U6WzEgMSwxIDFdLCBrZWVwIAUd8Ek6dHJ1ZSwgc3RhdHM6cHNldWRvamd0aWt2X3Rhc2s6e3Byb2MgbWF4OjIwNy45wrVzLCBtaW46NzguMsK1cywgYXZnOiAxMzQuOAUPDHA4MDoZKghwOTUdDiBpdGVyczowLCABWhRzOjR9cP8RAQQBeBEKBP8BSt4AAAQB3RxSEW9mZnNldAFCGGNvdW50OjH+qgD+qgAYO3gQmi6TLz2ILAQ4AUABUg1kYXRhOjHFLFoWdGltZTo4NTkuMSUlMGxvb3BzOjRi0gFjb3ApaCQge251bTogNCwgIWwUIDIyOS40BSwhbQggOTYNOgBhJW4MNTkuNwUdIWAdLIBjb3ByX2NhY2hlX2hpdF9yYXRpbzogMC4wMCwgYnVpbGQFbAhfZHUFGgxuOiAxEUmobWF4X2Rpc3RzcWxfY29uY3VycmVuY3k6IDF9LCBycGNfaW5mbzp7Q29wOgGpNF9ycGM6NCwgdG90YWxfBd4ENTlBHQx9fXDxMswBNSIcexSuR+F6hD8tIkbMATEmDDY2LjYF3SkmADhaJQJeWQA4DGZvciB1cGRhdGUgMFoVBZwcMzI3Ljhtcyx6UwAQRTFjabEhzjqsAAAXZVEALnVQHC5ub19vX2lkHV4AOR1eCGIPQz1CGE9GRmKKAWxh+xhrZXlzOiB7BZMMNDYuOAXmJHJlZ2lvbjoxLCAFHyQxLCBzbG93ZXN0JWQEIHslYynFCDBzLA0vHF9pZDogMTMwYbgUb3JlOiBzAQcMMSwgfQHkBGNrBTwQMzMuNjMJZAhwY19tMkR9cOjFAXj///////////8BGAE=')
+# Resource_group: default
+# Request_unit_read: 1.9045166015625
+# Request_unit_write: 6.8
+use bench;
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
+# Time: 2026-12-23T20:28:02.168933109Z
+# Txn_start_ts: 471350032950362113
+# User@Host: root[root] @ 127.0.0.1 [127.0.0.1]
+# Conn_ID: 2097174
+# Exec_retry_time: 0.318916865 Exec_retry_count: 3
+# Query_time: 0.320113407
+# Parse_time: 0.000036593
+# Compile_time: 0.000369117
+# Rewrite_time: 0.000056458
+# Optimize_time: 0.000229497
+# Wait_TS: 0.00000212
+# Cop_time: 0.000305486 Request_count: 1
+# DB: bench
+# Is_internal: false
+# Digest: 0f669bf5868671979cc5157f41a4fe35fb258e22232ea5600b1c70e00035f5a5
+# Stats: new_order:pseudo[10000;0]
+# Num_cop_tasks: 1
+# Cop_proc_avg: 0 Cop_proc_addr: store1
+# Cop_wait_avg: 0 Cop_wait_addr: store1
+# Mem_max: 29401
+# Prepared: false
+# Plan_from_cache: false
+# Plan_from_binding: false
+# Has_more_results: false
+# KV_total: 0
+# PD_total: 0.000000883
+# Backoff_total: 0
+# Write_sql_response_total: 0.000039791
+# Result_rows: 4
+# Succ: true
+# IsExplicitTxn: true
+# IsSyncStatsFailed: false
+# Plan: tidb_decode_plan('1AfwTDAJM184CTAJMC4wMQliZW5jaC5uZXdfb3JkZXIubm9fb19pZAk0CXRpbWU6MzE5LjJtcywgbG9vcHM6OCwgQ29uY3VycmVuY3k6T0ZGARokY2tfa2V5czogewU0SDYzLjXCtXMsIHJlZ2lvbjoxLCAFHzQxLCBzbG93ZXN0X3JwYwEuKG90YWw6IDAuMDAwFS88X2lkOiAxMzAsIHN0b3JlOgkHGDEsIH0sIGwBayRycGM6NDQuODQzCWV0cGNfY291bnQ6MX0JMjguNSBLQglOL0EKMQkyNl85EegwZm9yIHVwZGF0ZSAwCVrdAAE3AQQcCjIJMTZfMTMRPCRvZmZzZXQ6MCwgDWkRQQwxLjAyPR0BPAEEHAozCTMxXzIwBUA8MTAJZGF0YTpMaW1pdF8xOR08ADEZPAA0AVxocF90YXNrOiB7bnVtOiA0LCBtYXg6IDIwMS4yBesgbWluOiA5Ni44BQ4cYXZnOiAxNTUNHQhwOTUuLABMY29wcl9jYWNoZV9oaXRfcmF0aW8paxgsIGJ1aWxkBWwIX2R1BRoYbjogMTcuNgVYMG1heF9kaXN0c3FsX2M97RAgMX0sICFuJGluZm86e0NvcDoBqSmQBCwgJc0AX0UBCDU3NQVMLH19CTI0MSBCeXRlcyUYADQlWAw5CTFfQX4EMTBaWgEEa3YFnRQ6e3Byb2MBkBQ6MTY4LjkJnhhpbjo4MC4xBQ0pAwQyOQ0cCHA4MB0qIREZOBBpdGVycyHDIWMMczo0fQGRAQQcCjUJNDRfMTgZlRR0YWJsZTp1E0AsIHJhbmdlOlsxIDEsMSAxXUHPMGVwIG9yZGVyOnRydWVBqzxhdHM6cHNldWRvCTI1Ngl0/sUAusUA')
+# Plan_digest: 3079c0defdab9df78f6b79e490b7d0bd98783e4cc4612e5917da7a20d197f170
+# Binary_plan: tidb_decode_binary_plan('sQnwRgqsCQoMUHJvamVjdGlvbl84EqUHCgxTZWxlY3RMb2NrXzkSwQYKCExpbWl0XzEzEt0FCg5UYWJsZVJlYWRlcl8yMBKoAwoIDSAYORLxAQoRVAUgWGFuZ2VTY2FuXzE4IdTK0+vaaWxAKZqZAQHYuT8wgAI4AkACShQKEgoFYmVuY2gSCW5ld19vcmRlclIucmFuZ2U6WzEgMSwxIDFdLCBrZWVwIAUd8Ek6dHJ1ZSwgc3RhdHM6cHNldWRvamd0aWt2X3Rhc2s6e3Byb2MgbWF4OjE2OC45wrVzLCBtaW46ODAuMcK1cywgYXZnOiAxMjkuOQUPDHA4MDoZKghwOTUdDiBpdGVyczowLCABWhRzOjR9cP8RAQQBeBEKBP8BSt4AAAQB3RxSEW9mZnNldAFCGGNvdW50OjH+qgD+qgAYO3gQmi6TLz2ILAQ4AUABUg1kYXRhOjHFbFoUdGltZToxLjAxbXMsIGxvb3BzOjRi1AFjb3ApZiQge251bTogNCwgIWoUIDIwMS4yJU8haxAgOTYuOAUOAGElbAQ1NQ0dIV4dLIBjb3ByX2NhY2hlX2hpdF9yYXRpbzogMC4wMCwgYnVpbGQFbAhfZHUFGhhuOiAxNy42BViobWF4X2Rpc3RzcWxfY29uY3VycmVuY3k6IDF9LCBycGNfaW5mbzp7Q29wOgGpNF9ycGM6NCwgdG90YWxfBdwINTc1BUwMfX1w8TLMATUiHHsUrkfheoQ/LSJGzAE5JgAyOSYAOFojAl5XADgMZm9yIHVwZGF0ZSAwWhUFnAwzMTkuilMAEEUxY2mxIcw6qgAAF2VPAC51Thwubm9fb19pZFpeAAhiD0M9QhhPRkZiiwFsYfkYa2V5czogewWTDDYzLjUleiRyZWdpb246MSwgBR8kMSwgc2xvd2VzdCVkBCB7JWMpxQgwcywNLxxfaWQ6IDEzMGG2FG9yZTogcwEHFDEsIH0sIAVrJaAQNC44NDMJZQhwY19tMUR9cOjjAXj///////////8BGAE=')
+# Resource_group: default
+# Request_unit_read: 1.9045166015625
+# Request_unit_write: 6.8
+use bench;
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
+# Time: 2026-12-23T20:28:15.099251715Z
+# Txn_start_ts: 471350036345126914
+# User@Host: root[root] @ 127.0.0.1 [127.0.0.1]
+# Conn_ID: 2097180
+# Exec_retry_time: 0.29975563 Exec_retry_count: 4
+# Query_time: 0.300595233
+# Parse_time: 0.00003212
+# Compile_time: 0.000264991
+# Rewrite_time: 0.000052423
+# Optimize_time: 0.000148312
+# Wait_TS: 0.000001858
+# Cop_time: 0.000274843 Request_count: 1
+# DB: bench
+# Is_internal: false
+# Digest: 0f669bf5868671979cc5157f41a4fe35fb258e22232ea5600b1c70e00035f5a5
+# Stats: new_order:pseudo[10000;0]
+# Num_cop_tasks: 1
+# Cop_proc_avg: 0 Cop_proc_addr: store1
+# Cop_wait_avg: 0 Cop_wait_addr: store1
+# Mem_max: 25561
+# Prepared: false
+# Plan_from_cache: false
+# Plan_from_binding: false
+# Has_more_results: false
+# KV_total: 0
+# PD_total: 0.000000686
+# Backoff_total: 0
+# Write_sql_response_total: 0.000015226
+# Result_rows: 5
+# Succ: true
+# IsExplicitTxn: true
+# IsSyncStatsFailed: false
+# Plan: tidb_decode_plan('2AfwWzAJM184CTAJMC4wMQliZW5jaC5uZXdfb3JkZXIubm9fb19pZAk1CXRpbWU6Mjk5LjdtcywgbG9vcHM6MTAsIENvbmN1cnJlbmN5Ok9GRiwgbG9ja19rZXlzOiB7BTVMNDIuNMK1cywgcmVnaW9uOjEsIGsBHzQxLCBzbG93ZXN0X3JwYwEuKG90YWw6IDAuMDAwFS88X2lkOiAxMzAsIHN0b3JlOgkHDDEsIH0BhgRjawU8FDMwLjExOQlldHBjX2NvdW50OjF9CTI0LjcgS0IJTi9BCjEJMjZfORHpMGZvciB1cGRhdGUgMAkd3gA2Lt4AATgBBBwKMgkxNl8xMxE9JG9mZnNldDowLCANahFCDDExLjRSQQAYMwkzMV8yMAVBPDEwCWRhdGE6TGltaXRfMTlWPQAANQFdbHBfdGFzazoge251bTogNSwgbWF4OiAzMjAuMsIhUiRtaW46IDEyOC41BQ8cYXZnOiAyMTMNHghwOTUuLQBMY29wcl9jYWNoZV9oaXRfcmF0aW8pbhgsIGJ1aWxkBW0IX2R1BRoQbjogMjINWDRtYXhfZGlzdHNxbF9jbznwECAxfSwgIXEkaW5mbzp7Q29wOgGqJZMINSwgJdAAX0UEGDEuMDJtc30hkhgxIEJ5dGVzJVgANCVYDDkJMV9BgAQxMFpaAQRrdgWbFDp7cHJvYwGODDoyODhNVSEDEDEwOS44OQIQMTg1LjcFDwhwODAdKyEQGTkQaXRlcnMhxCFjDHM6NX0BkgEEHAo1CTQ0XzE4GZYUdGFibGU6dRZcLCByYW5nZTpbMSAxLDEgMV0sIGtlZXAgZTMQOnRydWVBrTxhdHM6cHNldWRvCTMyMAl0/sYAvsYA')
+# Plan_digest: 3079c0defdab9df78f6b79e490b7d0bd98783e4cc4612e5917da7a20d197f170
+# Binary_plan: tidb_decode_binary_plan('tQnwRgqwCQoMUHJvamVjdGlvbl84EqgHCgxTZWxlY3RMb2NrXzkSwwYKCExpbWl0XzEzEt4FCg5UYWJsZVJlYWRlcl8yMBKqAwoIDSAYORLyAQoRVAUgWGFuZ2VTY2FuXzE4IdTK0+vaaWxAKZqZAQHYuT8wwAI4AkACShQKEgoFYmVuY2gSCW5ld19vcmRlclIucmFuZ2U6WzEgMSwxIDFdLCBrZWVwIAUd8Dw6dHJ1ZSwgc3RhdHM6cHNldWRvamh0aWt2X3Rhc2s6e3Byb2MgbWF4OjI4OC40wrVzLCBtaW46MTA5LjjCAQ4oYXZnOiAxODUuN8IBDwxwODA6GSsIcDk1HQ4gaXRlcnM6MCwgAVsUczo1fXD/EQEEAXgRCgT/AUrfAAAFAd4cUhFvZmZzZXQBQhhjb3VudDox/qsA7qsABasYO3gQmi6TLz2KLAU4AUABUg1kYXRhOjHHbFoUdGltZToxMS40bXMsIGxvb3BzOjVi0wFjb3ApaCQge251bTogNSwgIWwUIDMyMC4yJVAhbRQgMTI4LjUFDyVuCDIxMw0eIWAdLYBjb3ByX2NhY2hlX2hpdF9yYXRpbzogMC4wMCwgYnVpbGQFbQhfZHUFGhBuOiAyMg1YqG1heF9kaXN0c3FsX2NvbmN1cnJlbmN5OiAxfSwgcnBjX2luZm86e0NvcDoBqjRfcnBjOjUsIHRvdGFsXwndIC4wMm1zfX1w8TLMATUhHHsUrkfheoQ/LSFGzAEEWhUJSDIlAQQxMFokAl5YADgMZm9yIHVwZGF0ZSAwWhYFUxAyOTkuNjl5YlQAEEUxY2mxIc06rAAAF2VSAC51URwubm9fb19pZB1fADcuXwAIYg9DPUMYT0ZGYosBbGH9GGtleXM6IHsFlQg0Mi5pTyRyZWdpb246MSwgBR8kMSwgc2xvd2VzdCVlBCB7JWQpxggwcywNLxxfaWQ6IDEzMGG6FG9yZTogcwEHDDEsIH1BXwRjawU8FDMwLjExOUU4IcNtNER9cOjFAXj///////////8BGAE=')
+# Resource_group: default
+# Request_unit_read: 2.380645751953125
+# Request_unit_write: 8.5
+use bench;
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
+# Time: 2026-12-23T20:28:15.179076898Z
+# Txn_start_ts: 471350036348272643
+# User@Host: root[root] @ 127.0.0.1 [127.0.0.1]
+# Conn_ID: 2097158
+# Exec_retry_time: 0.366181524 Exec_retry_count: 3
+# Query_time: 0.3680929
+# Parse_time: 0.000062896
+# Compile_time: 0.000364091
+# Rewrite_time: 0.00007528
+# Optimize_time: 0.00018491
+# Wait_TS: 0.000001763
+# Cop_time: 0.00108391 Request_count: 1
+# DB: bench
+# Is_internal: false
+# Digest: 0f669bf5868671979cc5157f41a4fe35fb258e22232ea5600b1c70e00035f5a5
+# Stats: new_order:pseudo[10000;0]
+# Num_cop_tasks: 1
+# Cop_proc_avg: 0 Cop_proc_addr: store1
+# Cop_wait_avg: 0 Cop_wait_addr: store1
+# Mem_max: 26841
+# Prepared: false
+# Plan_from_cache: false
+# Plan_from_binding: false
+# Has_more_results: false
+# KV_total: 0
+# PD_total: 0.000000799
+# Backoff_total: 0
+# Write_sql_response_total: 0.000068154
+# Result_rows: 4
+# Succ: true
+# IsExplicitTxn: true
+# IsSyncStatsFailed: false
+# Plan: tidb_decode_plan('wQfwTDAJM184CTAJMC4wMQliZW5jaC5uZXdfb3JkZXIubm9fb19pZAk0CXRpbWU6MzY3LjFtcywgbG9vcHM6OCwgQ29uY3VycmVuY3k6T0ZGARokY2tfa2V5czogewU0SDYwLjjCtXMsIHJlZ2lvbjoxLCAFHzQxLCBzbG93ZXN0X3JwYwEuKG90YWw6IDAuMDAwFS88X2lkOiAxMzAsIHN0b3JlOgkHDDEsIH0NayRycGM6NDMuODQ3CWV0cGNfY291bnQ6MX0JMjYuMCBLQglOL0EKMQkyNl85EegwZm9yIHVwZGF0ZSAwCVrdAAE3AQQcCjIJMTZfMTMRPCRvZmZzZXQ6MCwgDWkRQQwyLjY5PR0BPAEEHAozCTMxXzIwBUA8MTAJZGF0YTpMaW1pdF8xOVY8AAA0AVxocF90YXNrOiB7bnVtOiA0LCBtYXg6IDMxMi45BesgbWluOiAxMzEuCfocYXZnOiAyMjMFHAhwOTUuKwBMY29wcl9jYWNoZV9oaXRfcmF0aW8pahgsIGJ1aWxkBWsIX2R1BRoYbjogMjEuNQVJMG1heF9kaXN0c3FsX2M97BAgMX0sICFtJGluZm86e0NvcDoBqCmPBCwgJcwAX0UABDg0SQEsfX0JMjQxIEJ5dGVzJRcANCVXDDkJMV9BfQQxMFpZAQRrdgWdFDp7cHJvYwGQDDoyNzYJnBRpbjoxMTQFDAX+BDE4SWoIcDgwFSUhChExEGl0ZXJzIbkhWQxzOjR9AYgBBBwKNQk0NF8xOBmMFHRhYmxlOnUJQCwgcmFuZ2U6WzEgMSwxIDFdQcUMZXAgb2EmEDp0cnVlQaE8YXRzOnBzZXVkbwkyNTYJdP68AJa8AA==')
+# Plan_digest: 3079c0defdab9df78f6b79e490b7d0bd98783e4cc4612e5917da7a20d197f170
+# Binary_plan: tidb_decode_binary_plan('ngnwRgqZCQoMUHJvamVjdGlvbl84EpIHCgxTZWxlY3RMb2NrXzkSrgYKCExpbWl0XzEzEsoFCg5UYWJsZVJlYWRlcl8yMBKWAwoIDSAYORLoAQoRVAUgWGFuZ2VTY2FuXzE4IdTK0+vaaWxAKZqZAQHYuT8wgAI4AkACShQKEgoFYmVuY2gSCW5ld19vcmRlclIucmFuZ2U6WzEgMSwxIDFdLCBrZWVwIAUd4Dp0cnVlLCBzdGF0czpwc2V1ZG9qXnRpa3ZfdGFzazp7cHJvYyBtYXg6Mjc2wrVzLCBtaW46MTE0wgEMIGF2ZzogMTg4wgENDHA4MDoRJQhwOTUVDCBpdGVyczowLCABURRzOjR9cP8RAQQBeBEKBP8BStUAMAQ4AkACUhFvZmZzZXQBQhhjb3VudDox/qEA2qEAGDt4EJouky89diwEOAFAAVINZGF0YToxs2xaFHRpbWU6Mi42OW1zLCBsb29wczo0YtMBY29wKVQkIHtudW06IDQsICFYFCAzMTIuOSVCIVsUIDEzMS43BQ8lXggyMjMFDSFSHSuAY29wcl9jYWNoZV9oaXRfcmF0aW86IDAuMDAsIGJ1aWxkBWsIX2R1BRoYbjogMjEuNQVJqG1heF9kaXN0c3FsX2NvbmN1cnJlbmN5OiAxfSwgcnBjX2luZm86e0NvcDoBqDRfcnBjOjQsIHRvdGFsXwXbDDg0MC4h8wx9fXDxMsIBNSEcexSuR+F6hD8tIUbCAVIlAQA4WhkCXlcAOAxmb3IgdXBkYXRlIDBaFQWcEDM2Ny4xOXheUwAQRTFjabEhyzqqAAAXZTwALnU7HC5ub19vX2lkWl4ACGIPQz1CGE9GRmKLAWxh5hhrZXlzOiB7BZMANikuLCwgcmVnaW9uOjEsIAUfJDEsIHNsb3dlc3QlZAQgeyVjKcUAMBUvCF9pZEEUADBhoxRvcmU6IHMBBwwxLCB9QVwEY2sFPBA0My44NEk1IcJtJ0R9cOjPAXj///////////8BGAE=')
+# Resource_group: default
+# Request_unit_read: 1.9045166015625
+# Request_unit_write: 6.8
+use bench;
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
+# Time: 2026-12-23T20:28:15.258417703Z
+# Txn_start_ts: 471350036352204800
+# User@Host: root[root] @ 127.0.0.1 [127.0.0.1]
+# Conn_ID: 2097168
+# Exec_retry_time: 0.432164335 Exec_retry_count: 4
+# Query_time: 0.433124694
+# Parse_time: 0.000028712
+# Compile_time: 0.000292223
+# Rewrite_time: 0.000050402
+# Optimize_time: 0.000182212
+# Wait_TS: 0.0000015
+# Cop_time: 0.000288226 Request_count: 1
+# DB: bench
+# Is_internal: false
+# Digest: 0f669bf5868671979cc5157f41a4fe35fb258e22232ea5600b1c70e00035f5a5
+# Stats: new_order:pseudo[10000;0]
+# Num_cop_tasks: 1
+# Cop_proc_avg: 0 Cop_proc_addr: store1
+# Cop_wait_avg: 0 Cop_wait_addr: store1
+# Mem_max: 28121
+# Prepared: false
+# Plan_from_cache: false
+# Plan_from_binding: false
+# Has_more_results: false
+# KV_total: 0
+# PD_total: 0.000000601
+# Backoff_total: 0
+# Write_sql_response_total: 0.00003938
+# Result_rows: 5
+# Succ: true
+# IsExplicitTxn: true
+# IsSyncStatsFailed: false
+# Plan: tidb_decode_plan('1gfwWzAJM184CTAJMC4wMQliZW5jaC5uZXdfb3JkZXIubm9fb19pZAk1CXRpbWU6NDMyLjNtcywgbG9vcHM6MTAsIENvbmN1cnJlbmN5Ok9GRiwgbG9ja19rZXlzOiB7CTVIOC4xwrVzLCByZWdpb246MSwgawEfNDEsIHNsb3dlc3RfcnBjAS4ob3RhbDogMC4wMDAVLzxfaWQ6IDEzMCwgc3RvcmU6CQcMMSwgfQGGBGNrBTwUMzMuODQ0CWV0cGNfY291bnQ6MX0JMjcuMiBLQglOL0EKMQkyNl85EekwZm9yIHVwZGF0ZSAwCR3eADIu3gABOAEEHAoyCTE2XzEzET0kb2Zmc2V0OjAsIA1qEUIMMy42OVJBABgzCTMxXzIwBUE8MTAJZGF0YTpMaW1pdF8xOR09ADgZPQA1AV1gcF90YXNrOiB7bnVtOiA1LCBtYXg6IDIzNC1SJG1pbjogMTQ2LjkF/CRhdmc6IDE4Ni4zBQ8IcDk1Li0ATGNvcHJfY2FjaGVfaGl0X3JhdGlvKW4YLCBidWlsZAVtCF9kdQUaDG46IDIptzRtYXhfZGlzdHNxbF9jbznuECAxfSwgIW8kaW5mbzp7Q29wOgGoJZEINSwgJc4AX0UCRDg3OMK1c319CTI0MSBCeXRlcyVWADQlVhg5CTFfMAkwIRdWWAEEa3YFmRQ6e3Byb2MBjgw6MjA1PQEQMTE2LjIF8SkADDU4LjQFDwhwODAdKyEOGTkQaXRlcnMhwiFhDHM6NX0BkgEEHAo1CTQ0XzE4GZYUdGFibGU6dRRALCByYW5nZTpbMSAxLDEgMV1BzwhlcCBlMRA6dHJ1ZUGrPGF0czpwc2V1ZG8JMzIwCXT+xgC+xgA=')
+# Plan_digest: 3079c0defdab9df78f6b79e490b7d0bd98783e4cc4612e5917da7a20d197f170
+# Binary_plan: tidb_decode_binary_plan('swnwRgquCQoMUHJvamVjdGlvbl84EqYHCgxTZWxlY3RMb2NrXzkSwQYKCExpbWl0XzEzEtwFCg5UYWJsZVJlYWRlcl8yMBKqAwoIDSAYORLyAQoRVAUgWGFuZ2VTY2FuXzE4IdTK0+vaaWxAKZqZAQHYuT8wwAI4AkACShQKEgoFYmVuY2gSCW5ld19vcmRlclIucmFuZ2U6WzEgMSwxIDFdLCBrZWVwIAUd8Dw6dHJ1ZSwgc3RhdHM6cHNldWRvamh0aWt2X3Rhc2s6e3Byb2MgbWF4OjIwNS4xwrVzLCBtaW46MTE2LjLCAQ4oYXZnOiAxNTguNMIBDwxwODA6GSsIcDk1HQ4gaXRlcnM6MCwgAVsUczo1fXD/EQEEAXgRCgT/AUrfAAAFAd4cUhFvZmZzZXQBQhhjb3VudDox/qsA7qsABasYO3gQmi6TLz2KLAU4AUABUg1kYXRhOjHHbFoUdGltZTozLjY4bXMsIGxvb3BzOjVi0QFjb3ApaCQge251bTogNSwgIWwQIDIzNC45bRQgMTQ2LjklXyluDDg2LjMFDyFgHS2AY29wcl9jYWNoZV9oaXRfcmF0aW86IDAuMDAsIGJ1aWxkBW0IX2R1BRoMbjogMg1l8DxheF9kaXN0c3FsX2NvbmN1cnJlbmN5OiAxfSwgcnBjX2luZm86e0NvcDp7bnVtX3JwYzo1LCB0b3RhbF90AdskODc4wrVzfX1w8TLKATUfHHsUrkfheoQ/LR9GygEEWhUxIwA5OSMEMTBaIgJeWAA4DGZvciB1cGRhdGUgMFoWBVMQNDMyLjKKVAAQRTFjabEhyzqsAAAXZVAALnVPHC5ub19vX2lkHV8AMy5fAAhiD0M9QxhPRkZiiwFsYfsYa2V5czogewmVBDguKXskcmVnaW9uOjEsIAUfKDEsIHNsb3dlc3RfIWUIIHt0IWQpxAgwcywNLxxfaWQ6IDEzMGG4FG9yZTogcwEHDDEsIH1BXQRjawU8EDMzLjg0aZUhw20yRH1w6NkBeP///////////wEYAQ==')
+# Resource_group: default
+# Request_unit_read: 2.380645751953125
+# Request_unit_write: 8.5
+use bench;
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
+# Time: 2026-12-23T20:28:15.339240152Z
+# Txn_start_ts: 471350036362428418
+# User@Host: root[root] @ 127.0.0.1 [127.0.0.1]
+# Conn_ID: 2097172
+# Exec_retry_time: 0.473583421 Exec_retry_count: 4
+# Query_time: 0.474547234
+# Parse_time: 0.000029798
+# Compile_time: 0.000273449
+# Rewrite_time: 0.000049188
+# Optimize_time: 0.00017152
+# Wait_TS: 0.000002015
+# Cop_time: 0.00031012 Request_count: 1
+# DB: bench
+# Is_internal: false
+# Digest: 0f669bf5868671979cc5157f41a4fe35fb258e22232ea5600b1c70e00035f5a5
+# Stats: new_order:pseudo[10000;0]
+# Num_cop_tasks: 1
+# Cop_proc_avg: 0 Cop_proc_addr: store1
+# Cop_wait_avg: 0 Cop_wait_addr: store1
+# Mem_max: 26841
+# Prepared: false
+# Plan_from_cache: false
+# Plan_from_binding: false
+# Has_more_results: false
+# KV_total: 0
+# PD_total: 0.000000845
+# Backoff_total: 0
+# Write_sql_response_total: 0.000052613
+# Result_rows: 5
+# Succ: true
+# IsExplicitTxn: true
+# IsSyncStatsFailed: false
+# Plan: tidb_decode_plan('1wfwWzAJM184CTAJMC4wMQliZW5jaC5uZXdfb3JkZXIubm9fb19pZAk1CXRpbWU6NDczLjJtcywgbG9vcHM6MTAsIENvbmN1cnJlbmN5Ok9GRiwgbG9ja19rZXlzOiB7CTVINi44wrVzLCByZWdpb246MSwgawEfNDEsIHNsb3dlc3RfcnBjAS4ob3RhbDogMC4wMDAVLzxfaWQ6IDEzMCwgc3RvcmU6CQcMMSwgfQGGBGNrBTwUMzMuMjE1CWV0cGNfY291bnQ6MX0JMjYuMCBLQglOL0EKMQkyNl85EekwZm9yIHVwZGF0ZSAwCV7eAAE4AQQcCjIJMTZfMTMRPSRvZmZzZXQ6MCwgDWoRQgwzLjAxLh8BAT0BBBwKMwkzMV8yMAVBPDEwCWRhdGE6TGltaXRfMTkVPRk6ADUBWmhwX3Rhc2s6IHtudW06IDUsIG1heDogMjE5LjYF6iRtaW46IDE1MC4xBQ8gYXZnOiAxNzguKQgIcDk1Li0AUGNvcHJfY2FjaGVfaGl0X3JhdGlvOiVrGCwgYnVpbGQFbQhfZHUFGhBuOiAyMg1JNG1heF9kaXN0c3FsX2NvOe0QIDF9LCAhbiRpbmZvOntDb3A6AaolkAg1LCAlzQBfRQFMODM4LjLCtXN9fQkyNDEgQnl0ZXMlFgA0JVcMOQkxX0F/BDEwWlkBBGt2BZ0UOntwcm9jAZAMOjE1NBGeFGluOjEyNi0TKQQMNDMuNyUTCHA4MB0rIRIAMRU5EGl0ZXJzIcMhZQxzOjV9AZIBBBwKNQk0NF8xOBmWFHRhYmxlOnUVQCwgcmFuZ2U6WzEgMSwxIDFdQdAIZXAgZTIQOnRydWVBrDxhdHM6cHNldWRvCTMyMAl0/sYAvsYA')
+# Plan_digest: 3079c0defdab9df78f6b79e490b7d0bd98783e4cc4612e5917da7a20d197f170
+# Binary_plan: tidb_decode_binary_plan('tAnwRgqvCQoMUHJvamVjdGlvbl84EqcHCgxTZWxlY3RMb2NrXzkSwgYKCExpbWl0XzEzEt0FCg5UYWJsZVJlYWRlcl8yMBKqAwoIDSAYORLyAQoRVAUgWGFuZ2VTY2FuXzE4IdTK0+vaaWxAKZqZAQHYuT8wwAI4AkACShQKEgoFYmVuY2gSCW5ld19vcmRlclIucmFuZ2U6WzEgMSwxIDFdLCBrZWVwIAUd8Dw6dHJ1ZSwgc3RhdHM6cHNldWRvamh0aWt2X3Rhc2s6e3Byb2MgbWF4OjE1NC41wrVzLCBtaW46MTI2LjbCAQ4oYXZnOiAxNDMuN8IBDxRwODA6MTURKwhwOTUdDiBpdGVyczowLCABWxRzOjV9cP8RAQQBeBEKBP8BSt8AAAUB3hxSEW9mZnNldAFCGGNvdW50OjH+qwDuqwAFqxg7eBCaLpMvPYosBTgBQAFSDWRhdGE6McdgWhF0aW1lOjNtcywgbG9vcHM6NWLVAWNvcCllJCB7bnVtOiA1LCAhaRAgMjE5LilcIWoUIDE1MC4xJVwpawg3OC4piCFdHS2AY29wcl9jYWNoZV9oaXRfcmF0aW86IDAuMDAsIGJ1aWxkBW0IX2R1BRoQbjogMjINSahtYXhfZGlzdHNxbF9jb25jdXJyZW5jeTogMX0sIHJwY19pbmZvOntDb3A6Aao0X3JwYzo1LCB0b3RhbF8F2iw4MzguMsK1c319cPEyywE1IBx7FK5H4XqEPy0gRssBBFoVBUoMMy4wMTknBDEwWiMCXlgAOAxmb3IgdXBkYXRlIDBaFgVTEDQ3My4yilQAEEUxY2mxIcw6rAAAF2VRAC51UBwubm9fb19pZF5fAAhiD0M9RRhPRkZiiwFsYfwYa2V5czogewmVCDYuOCXVJHJlZ2lvbjoxLCAFHyQxLCBzbG93ZXN0JWcEIHslZinICDBzLA0vHF9pZDogMTMwYbkUb3JlOiBzAQcMMSwgfUFhBGNrBTwQMzMuMjFJKyHFbTNEfXDozwF4////////////ARgB')
+# Resource_group: default
+# Request_unit_read: 2.380645751953125
+# Request_unit_write: 8.5
+use bench;
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
+# Time: 2026-12-23T20:28:15.408766689Z
+# Txn_start_ts: 471350036368719873
+# User@Host: root[root] @ 127.0.0.1 [127.0.0.1]
+# Conn_ID: 2097178
+# Exec_retry_time: 0.519215909 Exec_retry_count: 4
+# Query_time: 0.52030151
+# Parse_time: 0.000031012
+# Compile_time: 0.000291533
+# Rewrite_time: 0.000053029
+# Optimize_time: 0.000177913
+# Wait_TS: 0.000001716
+# Cop_time: 0.00036927 Request_count: 1
+# DB: bench
+# Is_internal: false
+# Digest: 0f669bf5868671979cc5157f41a4fe35fb258e22232ea5600b1c70e00035f5a5
+# Stats: new_order:pseudo[10000;0]
+# Num_cop_tasks: 1
+# Cop_proc_avg: 0 Cop_proc_addr: store1
+# Cop_wait_avg: 0 Cop_wait_addr: store1
+# Mem_max: 28121
+# Prepared: false
+# Plan_from_cache: false
+# Plan_from_binding: false
+# Has_more_results: false
+# KV_total: 0
+# PD_total: 0.000000774
+# Backoff_total: 0
+# Write_sql_response_total: 0.000058551
+# Result_rows: 5
+# Succ: true
+# IsExplicitTxn: true
+# IsSyncStatsFailed: false
+# Plan: tidb_decode_plan('2gfwWzAJM184CTAJMC4wMQliZW5jaC5uZXdfb3JkZXIubm9fb19pZAk1CXRpbWU6NTE5LjJtcywgbG9vcHM6MTAsIENvbmN1cnJlbmN5Ok9GRiwgbG9ja19rZXlzOiB7BTVMNjYuNMK1cywgcmVnaW9uOjEsIGsBHzQxLCBzbG93ZXN0X3JwYwEuKG90YWw6IDAuMDAwFS88X2lkOiAxMzAsIHN0b3JlOgkHDDEsIH0BhgRjawU8EDM4Ljc0DWV0cGNfY291bnQ6MX0JMjcuMiBLQglOL0EKMQkyNl85EekwZm9yIHVwZGF0ZSAwCV7eAAE4AQQcCjIJMTZfMTMRPSRvZmZzZXQ6MCwgDWoRQgwzLjE2Lh8BAT0BBBwKMwkzMV8yMAVBPDEwCWRhdGE6TGltaXRfMTkdPQA0GT0ANQFdaHBfdGFzazoge251bTogNSwgbWF4OiAyMzcuNyVSJG1pbjogMTUxLjIFDyRhdmc6IDE5MC44BQ8IcDk1Li0ATGNvcHJfY2FjaGVfaGl0X3JhdGlvKW4YLCBidWlsZAVtCF9kdQUaEG46IDI0EWcwYXhfZGlzdHNxbF9jbznwECAxfSwgIXE0aW5mbzp7Q29wOntudW0lkwg1LCAl0ABfRQRMODk1LjnCtXN9fQkyNDEgQnl0ZXMlGQA0JVoMOQkxX0GCBDEwWlwBBGt2BZ0UOntwcm9jJQYQMjEwLjMF5yEFEDEzMi4xBQ4pBAQ2NQ0PCHA4MB0rIRIZORBpdGVycyHGIWUYczo1fQlOLymvGDUJNDRfMTgZlhR0YWJsZTp1GEAsIHJhbmdlOlsxIDEsMSAxXUHTCGVwIGU1EDp0cnVlQa88YXRzOnBzZXVkbwkzMjAJdP7GAL7GAA==')
+# Plan_digest: 3079c0defdab9df78f6b79e490b7d0bd98783e4cc4612e5917da7a20d197f170
+# Binary_plan: tidb_decode_binary_plan('twnwRgqyCQoMUHJvamVjdGlvbl84EqoHCgxTZWxlY3RMb2NrXzkSxQYKCExpbWl0XzEzEuAFCg5UYWJsZVJlYWRlcl8yMBKqAwoIDSAYORLyAQoRVAUgWGFuZ2VTY2FuXzE4IdTK0+vaaWxAKZqZAQHYuT8wwAI4AkACShQKEgoFYmVuY2gSCW5ld19vcmRlclIucmFuZ2U6WzEgMSwxIDFdLCBrZWVwIAUd8Dw6dHJ1ZSwgc3RhdHM6cHNldWRvamh0aWt2X3Rhc2s6e3Byb2MgbWF4OjIxMC4zwrVzLCBtaW46MTMyLjHCAQ4gYXZnOiAxNjUuCQ8McDgwOhkrCHA5NR0OIGl0ZXJzOjAsIAFbFHM6NX1w/xEBBAF4EQoE/wFK3wAABQHeHFIRb2Zmc2V0AUIYY291bnQ6Mf6rAO6rAAWrGDt4EJouky89iiwFOAFAAVINZGF0YToxx2xaFHRpbWU6My4xNG1zLCBsb29wczo1YtUBY29wKWgkIHtudW06IDUsICFsGCAyMzcuN8IhXyFtFCAxNTEuMgUPKW4MOTAuOAUPIWAdLYBjb3ByX2NhY2hlX2hpdF9yYXRpbzogMC4wMCwgYnVpbGQFbQhfZHUFGhBuOiAyNBFn8DxheF9kaXN0c3FsX2NvbmN1cnJlbmN5OiAxfSwgcnBjX2luZm86e0NvcDp7bnVtX3JwYzo1LCB0b3RhbF90Ad0sODk1LjnCtXN9fXDxMs4BNSMcexSuR+F6hD8tI0bOAQRaFTEnADY5JwQxMFomAl5YADgMZm9yIHVwZGF0ZSAwWhYFUxA1MTkuMopUABBFMWNpsSHPOqwAABdlVAAudVMcLm5vX29faWReXwAIYg9DPUUYT0ZGYosBbGH/GGtleXM6IHsFlQw2Ni40JcYkcmVnaW9uOjEsIAUfKDEsIHNsb3dlc3RfIWcIIHt0IWYpyAgwcywNLxxfaWQ6IDEzMGG8FG9yZTogcwEHDDEsIH1BYQRjawU8EDM4Ljc0DWUIcGNfbTZEfXDo2QF4////////////ARgB')
+# Resource_group: default
+# Request_unit_read: 2.380645751953125
+# Request_unit_write: 8.5
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
+# Time: 2026-12-23T20:28:15.488394596Z
+# Txn_start_ts: 471350036409876481
+# User@Host: root[root] @ 127.0.0.1 [127.0.0.1]
+# Conn_ID: 2097164
+# Exec_retry_time: 0.439126112 Exec_retry_count: 3
+# Query_time: 0.440127333
+# Parse_time: 0.000039639
+# Compile_time: 0.000319342
+# Rewrite_time: 0.000052059
+# Optimize_time: 0.000191273
+# Wait_TS: 0.000002023
+# Cop_time: 0.000326577 Request_count: 1
+# DB: bench
+# Is_internal: false
+# Digest: 0f669bf5868671979cc5157f41a4fe35fb258e22232ea5600b1c70e00035f5a5
+# Stats: new_order:pseudo[10000;0]
+# Num_cop_tasks: 1
+# Cop_proc_avg: 0 Cop_proc_addr: store1
+# Cop_wait_avg: 0 Cop_wait_addr: store1
+# Mem_max: 26841
+# Prepared: false
+# Plan_from_cache: false
+# Plan_from_binding: false
+# Has_more_results: false
+# KV_total: 0
+# PD_total: 0.000000862
+# Backoff_total: 0
+# Write_sql_response_total: 0.000022249
+# Result_rows: 4
+# Succ: true
+# IsExplicitTxn: true
+# IsSyncStatsFailed: false
+# Plan: tidb_decode_plan('0wfwTDAJM184CTAJMC4wMQliZW5jaC5uZXdfb3JkZXIubm9fb19pZAk0CXRpbWU6NDM5LjRtcywgbG9vcHM6OCwgQ29uY3VycmVuY3k6T0ZGARokY2tfa2V5czogewU0SDU3LjTCtXMsIHJlZ2lvbjoxLCAFHzQxLCBzbG93ZXN0X3JwYwEuKG90YWw6IDAuMDAwFS88X2lkOiAxMzAsIHN0b3JlOgkHDDEsIH0NayRycGM6NDEuOTI1CWV0cGNfY291bnQ6MX0JMjYuMCBLQglOL0EKMQkyNl85EegwZm9yIHVwZGF0ZSAwCR3dADMd3QE3AQQcCjIJMTZfMTMRPCRvZmZzZXQ6MCwgDWkRQQwyLjg2TkAAGDMJMzFfMjAFQDwxMAlkYXRhOkxpbWl0XzE5HTwANRk8ADQBXGBwX3Rhc2s6IHtudW06IDQsIG1heDogMzAwBekgbWluOiAxNDQuCfgkYXZnOiAyMTQuOAUeCHA5NRkrTGNvcHJfY2FjaGVfaGl0X3JhdGlvKWgYLCBidWlsZAVpCF9kdQUaGG46IDE3LjIFRzBtYXhfZGlzdHNxbF9jPeoQIDF9LCAhayRpbmZvOntDb3A6AaYpjQQsICXKAF8l/kw4MTYuM8K1c319CTI0MSBCeXRlcyVVADQlVQw5CTFfQXsEMTBaVwEEa3YFnRQ6e3Byb2MBkBA6MjYzLgn0IQMQMTI1LjYFrCUCEDE4OC45BQ8IcDgwHSshEBk5EGl0ZXJzIcEhYQxzOjR9AZIBBCAKNQk0NF8xOAkVlhR0YWJsZTp1EUAsIHJhbmdlOlsxIDEsMSAxXUHNDGVwIG9hLhA6dHJ1ZUGpPGF0czpwc2V1ZG8JMjU2CXT+xgC+xgA=')
+# Plan_digest: 3079c0defdab9df78f6b79e490b7d0bd98783e4cc4612e5917da7a20d197f170
+# Binary_plan: tidb_decode_binary_plan('sAnwRgqrCQoMUHJvamVjdGlvbl84EqQHCgxTZWxlY3RMb2NrXzkSwAYKCExpbWl0XzEzEtwFCg5UYWJsZVJlYWRlcl8yMBKqAwoIDSAYORLyAQoRVAUgWGFuZ2VTY2FuXzE4IdTK0+vaaWxAKZqZAQHYuT8wgAI4AkACShQKEgoFYmVuY2gSCW5ld19vcmRlclIucmFuZ2U6WzEgMSwxIDFdLCBrZWVwIAUd8Dw6dHJ1ZSwgc3RhdHM6cHNldWRvamh0aWt2X3Rhc2s6e3Byb2MgbWF4OjI2My41wrVzLCBtaW46MTI1LjbCAQ4oYXZnOiAxODguOcIBDwxwODA6GSsIcDk1HQ4gaXRlcnM6MCwgAVsUczo0fXD/EQEEAXgRCgT/AUrfAAAEAd4cUhFvZmZzZXQBQhhjb3VudDox/qsA7qsABasYO3gQmi6TLz2KLAQ4AUABUg1kYXRhOjHHbFoUdGltZToyLjg1bXMsIGxvb3BzOjRi0QFjb3ApaCQge251bTogNCwgIWwMIDMwMCVOIWsQIDE0NC4peiVsEDIxNC44BR4hXhUrgGNvcHJfY2FjaGVfaGl0X3JhdGlvOiAwLjAwLCBidWlsZAVpCF9kdQUaGG46IDE3LjIFR6htYXhfZGlzdHNxbF9jb25jdXJyZW5jeTogMX0sIHJwY19pbmZvOntDb3A6AaY0X3JwYzo0LCB0b3RhbF8F2Sw4MTYuM8K1c319cPEyygE1Hxx7FK5H4XqEPy0fRsoBOSMANjkjADhaIQJeVwA4DGZvciB1cGRhdGUgMFoVBZwQNDM5LjOGUwAQRTFjabEhyTqqAAAXZU4ALnVNHC5ub19vX2lkHV4ANB1eCGIPQz1CGE9GRmKLAWxh+BhrZXlzOiB7BZMMNTcuNCV6JHJlZ2lvbjoxLCAFHyQxLCBzbG93ZXN0JWQEIHslYynFCDBzLA0vHF9pZDogMTMwYbUUb3JlOiBzAQcMMSwgfUFaBGNrBTwQNDEuOTJJNSHCbS9EfXDozwF4////////////ARgB')
+# Resource_group: default
+# Request_unit_read: 1.9045166015625
+# Request_unit_write: 6.8
+use bench;
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
+# Time: 2026-12-23T20:28:16.196283637Z
+# Txn_start_ts: 471350036620640257
+# User@Host: root[root] @ 127.0.0.1 [127.0.0.1]
+# Conn_ID: 2097178
+# Exec_retry_time: 0.345519725 Exec_retry_count: 4
+# Query_time: 0.346653989
+# Parse_time: 0.000024024
+# Compile_time: 0.00025525
+# Rewrite_time: 0.000049197
+# Optimize_time: 0.000159134
+# Wait_TS: 0.000001292
+# Cop_time: 0.000331804 Request_count: 1
+# DB: bench
+# Is_internal: false
+# Digest: 0f669bf5868671979cc5157f41a4fe35fb258e22232ea5600b1c70e00035f5a5
+# Stats: new_order:pseudo[10000;0]
+# Num_cop_tasks: 1
+# Cop_proc_avg: 0 Cop_proc_addr: store1
+# Cop_wait_avg: 0 Cop_wait_addr: store1
+# Mem_max: 26841
+# Prepared: false
+# Plan_from_cache: false
+# Plan_from_binding: false
+# Has_more_results: false
+# KV_total: 0
+# PD_total: 0.000000604
+# Backoff_total: 0
+# Write_sql_response_total: 0.000061758
+# Result_rows: 5
+# Succ: true
+# IsExplicitTxn: true
+# IsSyncStatsFailed: false
+# Plan: tidb_decode_plan('2QfwWzAJM184CTAJMC4wMQliZW5jaC5uZXdfb3JkZXIubm9fb19pZAk1CXRpbWU6MzQ1LjdtcywgbG9vcHM6MTAsIENvbmN1cnJlbmN5Ok9GRiwgbG9ja19rZXlzOiB7BTVQMTI2LjfCtXMsIHJlZ2lvbjoxLCBrASA0MSwgc2xvd2VzdF9ycGMBLyhvdGFsOiAwLjAwMBUvPF9pZDogMTMwLCBzdG9yZToJBwwxLCB9AYcEY2sFPBQ4Mi4yMzkJZXRwY19jb3VudDoxfQkyNi4wIEtCCU4vQQoxCTI2XzkR6jBmb3IgdXBkYXRlIDAJXt8AATgBBBwKMgkxNl8xMxE9JG9mZnNldDowLCANahFCDDUuNDUuIAEBPQEEHAozCTMxXzIwBUE8MTAJZGF0YTpMaW1pdF8xOR09ADQZPQA1AV1ocF90YXNrOiB7bnVtOiA1LCBtYXg6IDM3Mi42Be0kbWluOiAxNzEuMwUPJGF2ZzogMjM0LjEFDwhwOTUuLQBMY29wcl9jYWNoZV9oaXRfcmF0aW8pbhgsIGJ1aWxkBW0IX2R1BRoQbjogMjURZzBheF9kaXN0c3FsX2NvOfEQIDF9LCAhcSRpbmZvOntDb3A6Aaolkwg1LCAl0ABfSQVALjExbXN9fQkyNDEgQnl0ZXMlFwA0JVgMOQkxX0GBBDEwWloBBGt2BZsUOntwcm9jJQQQMzQyLjkF5SEDEDEzOC41BQ4pAgQwNE1yCHA4MB0rIRAZORBpdGVycyHEIWMMczo1fQGSAQQcCjUJNDRfMTgZlhR0YWJsZTp1F0AsIHJhbmdlOlsxIDEsMSAxXUHRCGVwIGU0EDp0cnVlQa08YXRzOnBzZXVkbwkzMjAJdP7GAL7GAA==')
+# Plan_digest: 3079c0defdab9df78f6b79e490b7d0bd98783e4cc4612e5917da7a20d197f170
+# Binary_plan: tidb_decode_binary_plan('tgnwRgqxCQoMUHJvamVjdGlvbl84EqgHCgxTZWxlY3RMb2NrXzkSwwYKCExpbWl0XzEzEt4FCg5UYWJsZVJlYWRlcl8yMBKqAwoIDSAYORLyAQoRVAUgWGFuZ2VTY2FuXzE4IdTK0+vaaWxAKZqZAQHYuT8wwAI4AkACShQKEgoFYmVuY2gSCW5ld19vcmRlclIucmFuZ2U6WzEgMSwxIDFdLCBrZWVwIAUd8Dw6dHJ1ZSwgc3RhdHM6cHNldWRvamh0aWt2X3Rhc2s6e3Byb2MgbWF4OjM0Mi45wrVzLCBtaW46MTM4LjXCAQ4oYXZnOiAyMDQuN8IBDwxwODA6GSsIcDk1HQ4gaXRlcnM6MCwgAVsUczo1fXD/EQEEAXgRCgT/AUrfAAAFAd4cUhFvZmZzZXQBQhhjb3VudDox/qsA7qsABasYO3gQmi6TLz2KLAU4AUABUg1kYXRhOjHHbFoUdGltZTo1LjQ0bXMsIGxvb3BzOjVi0wFjb3ApaCQge251bTogNSwgIWwUIDM3Mi42JVAhbRQgMTcxLjMFDyluDDM0LjEFDyFgHS2AY29wcl9jYWNoZV9oaXRfcmF0aW86IDAuMDAsIGJ1aWxkBW0IX2R1BRoQbjogMjURZ/A8YXhfZGlzdHNxbF9jb25jdXJyZW5jeTogMX0sIHJwY19pbmZvOntDb3A6e251bV9ycGM6NSwgdG90YWxfdAHdJDEuMTFtc319cPEyzAE1IRx7FK5H4XqEPy0hRswBBFoVMSUANTklBDEwWiQCXlgAOAxmb3IgdXBkYXRlIDBaFgVTEDM0NS43ilQAEEUxY2mxIc06rAAAF2VSAC51URwubm9fb19pZF5fAAhiD0M9QxhPRkZijAFsYf0Ya2V5czogewWVCDEyNm0zJHJlZ2lvbjoxLCAFICgxLCBzbG93ZXN0XyFmCCB7dCFlKccIMHMsDS8cX2lkOiAxMzBhuxRvcmU6IHMBBwwxLCB9QWAEY2sFPBA4Mi4yM2m1IcRtNUR9cOjPAXj///////////8BGAE=')
+# Resource_group: default
+# Request_unit_read: 2.380645751953125
+# Request_unit_write: 8.5
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
