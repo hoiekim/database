@@ -1121,7 +1121,27 @@ admin.admin().shard_database("shop", 4, &[("orders", &["customer"]), ("items", &
 - **A query that names no shard key is answered by every shard**, and
   its `order_by`, `distinct`, `limit` and `offset` hold over all of
   them. It may join a reference table, or a table split by the same key
-  on that key, and not read rows of another shard in a query inside it.
+  on that key.
+- **A query in an expression may read every shard.** One that reads
+  nothing of the query it is in (`list_of`, `scalar` or `exists` of a
+  query of its own) is answered over all the shards first. So is one
+  that finds its rows by values the outer query gives it, each with
+  `eq` in its filter or at the front of its key range, if it is an
+  `exists`, or a `scalar` of an aggregate without `group_by`: "each
+  line under the average of its item", "customers with no order". Any
+  other that reads rows of another shard is refused
+  (`InvalidRequest`), and so is one in a batch, in a transaction or in
+  a write. The keys asked for, and what each came to, are held in the
+  memory of the server asked. Every such query finds each shard at one
+  commit throughout.
+- **A query over the rows of a query** is `each` over a `list_of` of
+  it, here as on one database:
+  `Query::row().each("total", list_of(totals)).select("most", max(col("total")))`.
+  `each` gives each distinct item once: where equal rows are to count
+  more than once, select a value that tells them apart as well, as
+  `JsonArray` of the group's key and its total does. Often no such query is needed:
+  `group_by` takes a `scalar` of a query as it takes any expression,
+  which groups customers by how many orders each has.
 - **Counting and grouping are over all the shards too.** `count`,
   `sum`, `min`, `max`, `avg`, `collect` and the two that say whether
   any or all are true give what they would give of one database with

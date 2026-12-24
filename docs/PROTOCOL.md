@@ -1291,7 +1291,27 @@ a reference table, or the shard the statement runs on. For a statement
 that runs on several shards, that means a table split by a key of the
 same types, read at the shard key of the statement's own row: a join on
 the shard key. Anything else would read another shard's rows, and is
-refused (`InvalidRequest`).
+refused (`InvalidRequest`), but for these queries in an expression
+(`Subquery`) of a query that is sent on its own, not in a batch nor in
+a transaction:
+
+- one that names nothing of the query it is in. It is answered over
+  every shard before that one, by these same rules;
+- one of kind `Exists` that does not group, or of kind `Scalar` that
+  aggregates without `group_by` or `having`, with no `offset`, that
+  names columns of the query it is in only in conditions of its
+  filter's outermost `and`, each `=` between an expression of its own
+  rows and one of those columns, or in the leading values, the same in
+  both bounds, of the one range of its primary key or index. The
+  other side of each must name columns that one table of the outer
+  query has. It is refused in a condition of a left join or of a join
+  with a `limit`, in a bound and in `unnest`. An aggregate over
+  `distinct` values is refused in it as in any query over several
+  shards.
+
+Queries that need this may be inside one another, eight deep. Such a
+statement reads each shard at one commit, its newest when the statement
+first came to it.
 
 **Transactions.** `Begin`, `BeginWith`, `Commit`, `Rollback` and the
 three requests about savepoints are answered as on any database. An
@@ -1328,9 +1348,10 @@ Tag 23, then a `u8` that says what is asked:
 | 11 | Split | `number varint, bits u8` | a shard, by a server | `Ok`, once shard `number`, of `bits` bits, is split in two, or is split already |
 | 12 | Read | `position varint, prev varint, time zigzag, role str, part bytes` | a shard, by a server | `Chunk`: the shard's word, below |
 | 13 | BeginWith | `at opt(zigzag), statement opt(Request)` | a shard | `Time`, as 6 answers, then `Chunk`, the ticket of 16 bytes its part will be sealed under, then what `statement` answers if there is one; or one error. From version 12 |
+| 14 | With | `role str, given list(Given), request Request`, where `Given` is `name str, keys varint, columns varint, rows varint`, then each row's `columns` values | a shard, by a server, in a reading transaction | What `request`, a query, answers: see "Queries in steps" |
 
 `opt(zigzag)` is a `bool` and, when it is true, a `zigzag`. Tags 3, 4,
-5, 9, 10, 11 and 12 are answered only on a connection that greeted with the
+5, 9, 10, 11, 12 and 14 are answered only on a connection that greeted with the
 administrator's password: they are what the servers of a cluster ask one
 another (see "Between the servers of a cluster"). A request asked of
 the wrong one of a database and a shard is `InvalidRequest`.
@@ -1380,6 +1401,21 @@ A query on its own that reads several shards reads each at its newest
 commit. That is the default, for what it costs: a batch read at one
 moment is a commit of the order, which such a query is not
 (`PERFORMANCE.md`, "Queries at one moment").
+
+### Queries in steps
+
+`With` (14) is `As` for a query that reads, beside the shard's tables,
+tables given with it: what the server that answers for the database
+has put together from every shard in earlier steps of the same query.
+A given table's name begins with a zero byte, as no table's does. Its
+first `keys` columns are its key, named `<0>key 0`, `<0>key 1` and so on,
+where `<0>` is a zero byte; a further one, if there is one, is
+`<0>value`. No two rows have the same key. The query reads it by its
+whole key, one range whose bounds are the same (`KeyRange::eq`), and in
+no other way. No right is needed to read it; the shard's own tables are
+read as `role`. The server holds a reading transaction (`Begin`, kind 0) on
+each shard from its first step there to its last, begun through `As`.
+No client sends it.
 
 ### The shard map
 

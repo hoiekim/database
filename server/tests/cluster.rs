@@ -2647,6 +2647,7 @@ async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_datab
         ("by two keys, one worked out", named(every().select("n", scalar(theirs().filter((col("s.amount") % 5).eq(col("p.id") % 5)).select("n", count()))))),
         ("by a key of another type", named(every().select("n", scalar(Query::table("sales").alias("s").planned().filter(col("s.amount").eq(col("p.limit"))).select("n", count()))))),
         ("in a joined table's condition", Query::table("goods").alias("g").planned().join(Query::table("people").alias("p").planned().filter(exists(theirs().filter(col("s.code").eq(col("g.code"))))).filter(col("p.id").lt(9))).select("code", col("g.code")).select("id", col("p.id")).order_by(col("code")).order_by(col("id"))),
+        ("of a row joined or of none", named(every().left_join(Query::table("people").alias("f").key([col("p.friend")])).filter(exists(Query::table("sales").alias("s").planned().filter(col("s.person").eq(coalesce([col("f.id"), val(35)]))))))),
         ("either of two", named(every().filter(col("p.id").lt(3).or(exists(theirs().filter(col("s.amount").gt(80))))))),
         ("one of a list of every shard's", named(every().filter(col("p.id").in_list(list_of(Query::table("sales").planned().filter(col("amount").gt(85)).select("person", col("person"))))))),
         ("none of a list that holds a NULL", named(every().filter(col("p.id").not_in_list(list_of(Query::table("sales").planned().filter(col("amount").gt(85)).select("person", col("person"))))))),
@@ -2675,7 +2676,10 @@ async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_datab
     let other = Query::table("sales").alias("s").planned().join(Query::table("sales").alias("t").index("sales_by_person", KeyRange::eq([col("s.person")]))).select("n", count());
     let compared = named(every().filter(exists(Query::table("sales").alias("s").planned().filter(col("s.person").gt(col("p.id"))))));
     let listed = named(every().filter(val(5).in_list(list_of(theirs().select("amount", col("s.amount"))))));
-    for refused in [other, compared, listed] {
+    // Left out of a left join, a condition would change which rows are
+    // joined to none, and so which keys are asked for.
+    let joined = named(every().left_join(Query::table("people").alias("f").key([col("p.friend")]).filter(exists(Query::table("sales").alias("s").planned().filter(col("s.person").eq(col("f.id")))))));
+    for refused in [other, compared, listed, joined] {
         let refused = shop.query(refused.clone()).await.expect_err("a query that needs rows moved");
         assert_eq!(refused.code, ErrorCode::InvalidRequest, "{refused}");
         assert!(refused.message.contains("another shard"), "{refused}");

@@ -1,8 +1,8 @@
 # A cluster for big data: the design
 
 **Status: phases 0 to 4 built, and of phase 5 its fan-out and its
-scan, on every core of a server, and its reading of shards where they
-sleep; the rest proposed.** What is built is said under
+scan, on every core of a server, its queries in steps, and its reading
+of shards where they sleep; the rest proposed.** What is built is said under
 "Phases", phase by phase, with what it measured, and is described as
 the code has it in `DESIGN.md` ("A sharded database", "Pages in the
 archive", "Copies of a log", "Counting and grouping a whole table"),
@@ -284,7 +284,7 @@ it asks. From then on:
   one shard; an update or delete by key or by such a filter; and a
   batch of such statements for one shard. A query inside such a statement
   (a join, a query in an expression) must itself read a reference table
-  or name the same shard. Such a request costs what it costs now (G8).
+  or name the same shard; else it goes to a coordinator. Such a request costs what it costs now (G8).
 - **Anything else** goes to a **coordinator**, which is any server of
   the cluster: a connection with the sharded database's own name is
   sent by the router to any server, spread across them. The coordinator
@@ -978,6 +978,7 @@ key ranges uses every core of one database as well as data split into
   | `avg` | `sum` and the count of non-null values | divides |
   | `group_by` | the groups | merges by group key, then applies `having`, `order_by` and `limit` |
   | `join` | the query | correct only against a reference table, or a table split by the same key and joined on it; any other join is refused |
+  | a query in an expression that reads every shard | what it has of each key, first | puts those together and sends them with the query ("A query answered in steps", below), or refuses it |
   | an aggregate with `distinct` | refused | needs a shuffle ("Not goals") |
 
 - **Skipping shards:** by the shard key. A query that names no way in,
@@ -1002,31 +1003,66 @@ key ranges uses every core of one database as well as data split into
   a shard only for a query that matches no row anywhere. Kept per page
   or per layer within a shard, such bounds could spare a scan its
   pages: that is open ("Open questions", "Bounds within a shard").
+- **A query answered in steps.** A query inside an expression may read
+  rows of every shard, where the shard that runs the outer query has
+  only its own. It is not sent there: the coordinator answers it
+  first. Built (`server/src/session/steps.rs`; `DESIGN.md`, "A query
+  answered in steps"), for two kinds:
+  - **One that stands alone** is asked of every shard by the rules
+    above, and its value or list put in its place. A query over the
+    rows of another, `each` over a `list_of`, is this.
+  - **One that counts, adds up or looks for the rows of a key** the
+    outer query gives it, by a column its table is not split by, is
+    asked once for all the keys: the coordinator reads which keys the
+    outer query may ask for, asks each shard what it has of each, puts
+    those together as it does the groups of any query, and sends the
+    result with the outer query, as a small table each shard looks its
+    keys up in.
+
+  So what crosses the servers is keys and one row for each, and the
+  outer query's own filters keep them few. No table's rows do, and
+  what would need them to is refused as before: a join of two split
+  tables on another key ("Not goals"), an inner query that compares
+  other than by `=`, one that gives a list for each row, and one inside
+  a write, a batch or a transaction. The keys and their rows are held in
+  the coordinator's memory and go to every shard in one message, which
+  bounds them: 256 MiB. All the steps read a shard in one reading
+  transaction, so they find it at one version; between shards it is as
+  for any query outside a batch ("The default, outside a transaction",
+  below). Such a transaction is held by a server, so a shard that sleeps is
+  taken up for it.
 - **TPC-H's queries.** With `orders` and `lineitem` split by the
-  order's key and the other six tables reference tables, seventeen of
-  the benchmark's twenty-two queries are within section 1's rules:
-  every join is on the order's key or to a reference table, and each
-  is answered as DuckDB answers it (`PERFORMANCE.md`, "TPC-H's other
-  queries"). Q11 is asked in two statements, its subquery first,
+  order's key and the other six tables reference tables, all twenty-two
+  of the benchmark's queries are answered as DuckDB answers them
+  (`PERFORMANCE.md`, "TPC-H's other queries"). Seventeen are within
+  section 1's rules: every join is on the order's key or to a reference
+  table. Q11 is asked in two statements, its subquery first,
   because the executor works an uncorrelated subquery in a `having` out
   again for each group; Q16's `not in` a list of suppliers is a join to
   the supplier that leaves them out, and Q18's `in` the orders of large
   quantities a `having` of its own groups, which are each one order:
-  the same rows. The other five are not answered yet, so G6's last
-  part is not met:
-  - **Q17 and Q20** compare a line with the lines of its part, and
-    **Q22** a customer with its orders, in a subquery: rows of every
-    shard by a key the table is not split by. Sent between servers as
-    rows, that would be a shuffle ("Not goals"); answered from what
-    each shard works out for each key, put together where the query
-    was asked, it would not be. Not built: the database refuses such a
-    subquery.
-  - **Q13 and Q15** group the rows that a grouping gave: a table in
-    `from` that is a query, and a view. No query of the protocol does
-    that yet, on one database or on many. Q15's inner query, the
-    revenue of each supplier, a sharded database answers; Q13's joins
-    each customer to its orders, which are on every shard, by a key
-    `orders` is not split by, as Q22 does.
+  the same rows. The other five are answered in steps:
+  - **Q17** compares a line with the average of its part's lines. The
+    coordinator reads which parts the query's filters leave, about one
+    in a thousand, has each shard add up and count the lines of those,
+    and sends the average of each part with the query.
+  - **Q20** is the same by part and supplier, for the pairs its parts
+    leave, in a list that the outer query over the suppliers is given.
+  - **Q22** asks whether a customer has orders: each shard says which of
+    the customers the other conditions leave it has orders of.
+  - **Q13** groups the customers by how many orders each has: each
+    shard counts its orders of each customer, and one shard, which has
+    all the customers, groups them by the sums. It is asked as a
+    grouping by that count, where the benchmark writes a left join and
+    a table in `from`: the same rows.
+  - **Q15** wants the suppliers whose revenue is the greatest. The
+    greatest is asked of the rows of the grouping by supplier (`each`
+    over a `list_of`), and the groups that have it by a `having`. A
+    stored view is not needed.
+
+  A table in `from` that is a query was thought to need a new form of
+  query, on every mode. It did not: `each` over the list of a query's
+  rows says it, and one database has always answered it.
 - **Shards that sleep are read where they are,** from their layers in
   the object store, without being taken up. A query across 10,000
   sleeping tenants does not wake 10,000 shards. Built
@@ -1460,10 +1496,9 @@ warehouses, where they held 1.43 times (`PERFORMANCE.md`, "A sharded
 database on three servers"), which is G5's disk. Shards are skipped
 by the shard key (section 6), not by each column's bounds. TPC-H's
 eight tables are made, `orders` and `lineitem` split by the order's
-key, and seventeen of its twenty-two queries, those within section
-1's rules, are answered as DuckDB answers them; the other five are not
-answered yet (section 6, "TPC-H's queries"; `PERFORMANCE.md`, "TPC-H's
-other queries"). Through the servers a core
+key, and all twenty-two of its queries are answered as DuckDB answers
+them, five of them in steps (R-O36; section 6, "A query answered in
+steps"; `PERFORMANCE.md`, "TPC-H's other queries"). Through the servers a core
 read two thirds of what the engine's scan reads; measured, that was
 not the fan-out but a checkpoint of the load measured beside it, a
 machine's memory shared by every server and the wait for the slowest

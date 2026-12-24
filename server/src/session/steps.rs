@@ -313,33 +313,37 @@ fn cannot_fail(e: &Expr, scopes: &Scopes, params: &[Value]) -> bool {
 /// that cannot be said: a hole decides which rows are joined to none,
 /// or what is read at all.
 fn loosened(map: &Map, q: &Query, params: &[Value]) -> Option<Query> {
-    fn loosen(q: &mut Query, scopes: &Scopes, params: &[Value], matters: bool) -> Option<()> {
+    // In the order the executor tests them: `after` says that a hole
+    // has been passed.
+    fn loosen(q: &mut Query, scopes: &Scopes, params: &[Value], matters: bool, after: &mut bool) -> Option<()> {
         let mut sound = true;
         before_rows(q, &mut |e, _| sound &= !has_hole(e));
+        for join in &mut q.joins {
+            let matters = matters || join.kind == JoinKind::Left || join.query.limit.is_some();
+            loosen(&mut join.query, scopes, params, matters, after)?;
+        }
         sound &= q.unnest.iter().all(|each| !has_hole(&each.expr));
         if let Some(filter) = q.filter.take() {
-            let mut after = false;
+            let mut left_out = false;
             let kept = conditions(filter)
                 .into_iter()
                 .filter(|part| {
                     let hole = has_hole(part);
-                    after |= hole;
-                    !hole && (!after || cannot_fail(part, scopes, params))
+                    *after |= hole;
+                    let kept = !hole && (!*after || cannot_fail(part, scopes, params));
+                    left_out |= !kept;
+                    kept
                 })
                 .collect();
-            sound &= !(after && matters);
+            sound &= !(left_out && matters);
             q.filter = all_of(kept);
-        }
-        for join in &mut q.joins {
-            let matters = matters || join.kind == JoinKind::Left || join.query.limit.is_some();
-            loosen(&mut join.query, scopes, params, matters)?;
         }
         sound.then_some(())
     }
     let mut scopes = Vec::new();
     enter(map, q, &mut scopes, &mut |_, _| {});
     let mut loose = q.clone();
-    loosen(&mut loose, &scopes, params, false)?;
+    loosen(&mut loose, &scopes, params, false, &mut false)?;
     (loose.having, loose.offset, loose.limit, loose.distinct, loose.with_total) = (None, 0, None, false, false);
     loose.order_by.clear();
     loose.group_by.clear();
