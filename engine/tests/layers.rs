@@ -881,3 +881,62 @@ fn a_history_names_each_it_carries_on_and_is_read_alike_whatever_it_names() {
         assert_eq!(pages.histories.len(), 6, "{named}");
     }
 }
+
+// R-O32. A database that no server has is read where it lies: its layers, and
+// the base under them, through every history it was carried on by. It
+// answers as it did when it was let go, and nothing is written: no data
+// file, no history, nothing in the archive. A history whose log holds
+// commits after its newest pages is not read so: those are in no page.
+#[test]
+fn a_database_no_server_has_is_read_where_it_lies() {
+    use database_protocol::expr::count;
+    use database_protocol::value::Value;
+    use hoie_database_engine::asleep::Asleep;
+    let vfs = MemVfs::new();
+    let (mut rng, mut model) = (Rng::new(11), Model::new());
+    let first = server(&vfs, "/a", 0);
+    let db = create(&first);
+    for _ in 0..4 {
+        add(&db, &mut model, &mut rng, 150);
+        db.checkpoint().unwrap();
+    }
+    let history = first.detach_database(&db, false).unwrap();
+    drop(db);
+    // And carried on once, by another server, with more rows.
+    let second = server(&vfs, "/b", 0);
+    assert!(second.take_up(&history, "test").unwrap());
+    let db = second.database("test").unwrap();
+    add(&db, &mut model, &mut rng, 120);
+    let handed = second.detach_database(&db, false).unwrap();
+    drop(db);
+
+    let files = |vfs: &MemVfs| {
+        let archive = archive_of(vfs);
+        archive.histories().unwrap().into_iter().map(|h| (h.clone(), archive.list(&h).unwrap().layers.len(), archive.list(&h).unwrap().logs.len())).collect::<Vec<_>>()
+    };
+    let before = files(&vfs);
+    let asleep = Asleep::open(&archive_of(&vfs), &handed).unwrap().expect("its pages are in the archive");
+    let count = Query::table("items").whole().select("n", count());
+    let (rows, _) = asleep.query(None, &count, &[], true, None);
+    assert_eq!(rows.unwrap().rows, vec![vec![Value::Int(model.len() as i64)]]);
+    for id in [1, 300, model.len() as i64] {
+        let (rows, _) = asleep.query(None, &Query::table("items").key([id]), &[], true, None);
+        assert_eq!(rows.unwrap().rows.len(), 1, "{id}");
+    }
+    assert_eq!(files(&vfs), before, "nothing was written to the archive");
+    assert!(second.database("test").is_err() && first.database("test").is_err(), "and no server has it");
+
+    // A history whose last commits are in its log alone.
+    let db = second.take_up(&handed, "test").map(|_| second.database("test").unwrap()).unwrap();
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    txn.insert(&insert_of(100_000, &random_item(&mut rng, 100_000)), None).unwrap();
+    txn.commit().unwrap();
+    let mine = second.history_of("test").unwrap();
+    db.checkpoint_archived(WAIT).ok();
+    drop(db);
+    // Its log reaches the archive with the commit, and no layer after.
+    if let Some(asleep) = Asleep::open(&archive_of(&vfs), &mine).unwrap() {
+        let (rows, _) = asleep.query(None, &count, &[], true, None);
+        assert_eq!(rows.unwrap().rows, vec![vec![Value::Int(model.len() as i64 + 1)]], "read where it lies, it holds every commit");
+    }
+}

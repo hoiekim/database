@@ -550,6 +550,22 @@ connects to them itself, by the names above, through the same router.
   wrote on a shard are set aside: reads see them as they were, and a
   write to one of them waits for the outcome, up to the time a writer
   waits for its turn, and is then refused with `LockTimeout`.
+- **A query over shards that sleep wakes none of them.** A shard nobody
+  used for `DATABASE_IDLE_SECONDS` goes to the archive as any database
+  does. A query that reads every shard reads such a shard where it
+  lies, from its pages in the archive, without giving it to a server:
+  its record in the catalog stays as it was, and so does what each
+  server holds. In an object store each page it reads is a request of
+  the store, as the first read of it on a server would be. A shard read
+  so again within `DATABASE_IDLE_SECONDS` is taken up, as a shard in use
+  is. A server reads eight shards so at once, each with a megabyte of
+  its pages in memory while it runs.
+- **Each shard at its newest commit, or all at one moment.** A query
+  on its own over several shards reads each at its newest commit, and
+  may find a write across shards on one and not yet on another. A batch
+  of queries finds every shard at one place in the order: each such
+  batch is one more commit of `shop--order`, and writes nothing on the
+  shards and holds up no write.
 - **`database stats`** has a line for each shard the server has, before
   what it says of the shard as a database: `shard 2 of shop--2: version
   3 of the map, the order run to 5120, 0 transactions across shards
@@ -560,7 +576,9 @@ connects to them itself, by the names above, through the same router.
   server for a minute, 64 MiB of them at most; past either, the commit
   is answered `Conflict` and run again. A transaction waiting for its
   outcome keeps what it would write in the shard's log and in memory
-  until then.
+  until then; once it has committed, what its statements answered is
+  kept with its outcome until a later entry on the shard says every
+  shard has it.
 - **When a server dies**, its shards are taken over by the servers
   that keep their log ("Its log on three servers"), or wait for it as
   any database does where none keeps it ("When a server dies"). Until
@@ -1735,6 +1753,7 @@ The server's memory is the page cache plus a part in proportion to it:
 | Committed pages waiting for their checkpoint, per busy database | up to 4 MB, and as many again while a checkpoint writes them |
 | Pages of a transaction in progress, per writer | up to 8 MB; merging full-text segments beside the writers takes as much again |
 | Requests in flight | requests over 64 KiB: 4 MB of them, counted as sent, decoded at once, which take two to three times that once decoded and their texts cut into words; each connection's next request as sent while it waits; results: their size |
+| Shards that sleep, read where they lie (a cluster's server answering for a sharded database) | up to 8 MB: eight shards read at once, a megabyte of each one's pages, while the query runs |
 | Memory freed and not yet given back | with the GNU C library, 20 to 30 MB in its per-thread pools under a load of megabyte statements, and the free part of the pages' memory (below) |
 
 Pages, in the cache or outside it, are kept in memory the server maps

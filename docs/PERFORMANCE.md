@@ -3837,6 +3837,81 @@ is shaped by the order its rows were written in, eight inserts at a
 time, and so is the order its runs are added in. From one run to the
 next on the same rows, they are the same to the last bit.
 
+### A query over shards that sleep
+
+A shard nobody uses goes to the archive, and a query over the whole
+database reads it there, where it lies, without giving it to a server
+(`SCALING.md`, section 6; `DESIGN.md`, "Shards that sleep, and one
+moment across shards"). `what_reading_sleeping_shards_costs`
+(`server/tests/cluster.rs`, which says how to run it) makes a sharded
+database of 64 shards on three servers, a hundred rows in each, waits
+until every shard sleeps, and counts the rows three times in a row:
+the first count finds every shard asleep; the second comes within the
+time a server keeps a database nobody uses, and takes each shard up, as
+a query over them did before; the third finds them awake. Built with
+`cluster,objects`, the archive and the catalog are in the stand-in
+store of the tests, which counts the requests it answers; three runs on
+this branch, and three of the same test on `main` (d02458f), on one
+machine:
+
+| | this branch | `main` |
+|---|---:|---:|
+| A count over 64 shards asleep | **34.6 to 40.5 ms** | 306.3 to 329.9 ms |
+| Requests of the store for it | **785 to 789** | 3,074 |
+| Shards on a server afterwards | **0 of 64** | 64 of 64 |
+| The same count again at once: taken up | 321.8 to 371.0 ms, 3,190 to 3,194 requests | (awake) 2.0 to 5.8 ms |
+| Awake | 2.6 to 2.7 ms, 128 requests | 1.6 to 4.7 ms, 128 requests |
+
+So a count over sleeping shards takes about an eighth of the time and a
+quarter of the requests it took, and leaves every shard where it was:
+the requests are the shard's record in the catalog, the listing of its
+history and its layers, and the pages the count reads, about twelve for
+a shard of a hundred rows. The stand-in answers each request in the
+same process, so this time is what the reads cost here and not what a
+store far off would take; there each request is tens of milliseconds,
+and a server reads eight shards at once. The second count is the price
+of the rule that takes a shard up when it is read again soon after: as
+much as taking it up cost before. A count of awake shards makes 128
+requests of the store on both builds alike, two for each shard; what
+they are was not looked into here.
+
+### Queries at one moment
+
+A batch of queries over several shards reads every shard at one
+moment. It was an entry of the order like a batch that writes, with
+each shard taking its turn and casting a vote on what it read; it is
+now an entry that writes nothing, and each shard reads a version at its
+place, with no turn and no vote (`SCALING.md`, section 6, "One moment
+for the whole query"). `what_one_moment_costs` (`server/tests/cluster.rs`)
+asks, one at a time for three seconds, a sum and a count over a table
+of 64 rows split over four shards on three servers, each shard's log on
+three servers: as two queries on their own, each shard at its newest
+commit, and as a batch of the two; with nothing else running, and with
+four writers moving money between rows of different shards. Three runs
+on this branch and three on `main` (d02458f), on one machine:
+
+| | this branch | `main` |
+|---|---:|---:|
+| The two queries on their own, median | 0.35 to 0.36 ms | 0.34 to 0.37 ms |
+| The batch of the two, median | **0.89 to 1.00 ms** | 3.29 to 3.35 ms |
+| The batch, 99th percentile | 2.12 to 2.32 ms | 5.97 to 10.73 ms |
+| With the writers: the two on their own | 0.66 to 0.67 ms | 0.65 to 0.72 ms |
+| With the writers: the batch | **2.54 to 2.84 ms** | 4.91 to 5.62 ms |
+| Transfers the writers made meanwhile | 6,799 to 7,525 | 5,653 to 5,989 |
+
+A batch at one moment costs a third of what it did, and the writers
+beside it make a quarter more transfers, since its reads set nothing
+aside for them to wait on. What it costs over the two queries on their
+own, 0.5 to 0.65 ms here, is the commit of the order, which every such
+batch makes and a query on its own does not: so a query on its own
+stays at each shard's newest commit, and the batch is how a client asks
+for one moment (`SCALING.md`, section 6, "The default, outside a
+transaction"). The test `a_batch_of_queries_reads_every_shard_at_one_place_in_the_order`
+shows what the moment is for: in a debug build, while six writers moved
+money, each of its 20 batches found the total whole, and of 20 sums
+asked as a query on its own beside them, 1 to 8 in three runs found a
+transfer on one shard and not yet on the other.
+
 ## One user's account list
 
 The mail application asks for a user's accounts on every account list

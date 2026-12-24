@@ -1207,6 +1207,14 @@ impl Engine {
         Ok(())
     }
 
+    /// The archive the engine keeps its databases' histories in, if it
+    /// has one: where a database no server has is read
+    /// (`asleep::Asleep`).
+    #[cfg(feature = "cluster")]
+    pub fn shared_archive(&self) -> Option<Arc<Archive>> {
+        self.inner.options.db.archive.clone()
+    }
+
     fn archive(&self) -> Result<&Arc<Archive>> {
         self.inner.options.db.archive.as_ref().ok_or_else(|| Error::db(ErrorCode::InvalidRequest, "the server has no archive: it was started without DATABASE_ARCHIVE"))
     }

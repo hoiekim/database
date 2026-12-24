@@ -614,6 +614,10 @@ pub struct Pages {
     pub histories: Vec<String>,
     /// The log file each is read as of: `u64::MAX` for the newest.
     pub(crate) uptos: Vec<u64>,
+    /// The log files the archive holds of the first of them, as far as
+    /// what it was opened with listed them: all of them by `open`, none
+    /// by a take-up, which looks for the ones it needs by name.
+    pub logs: Vec<u64>,
 }
 
 impl Pages {
@@ -621,12 +625,15 @@ impl Pages {
     /// after log file `upto`, or of all if none is given. `None` if the
     /// archive holds neither a base nor a layer of it by then.
     pub fn open(archive: &Archive, history: &str, upto: Option<u64>) -> Result<Option<Pages>> {
-        let listing = archive.list_pages(history)?;
+        // Listed whole: whoever reads these pages where they lie asks
+        // whether the log holds commits after them (`asleep.rs`).
+        let listing = archive.list(history)?;
         Pages::open_listed(archive, history, upto, listing)
     }
 
-    /// `open`, with what the archive lists of `history` already read
-    /// (`Archive::list_pages`).
+    /// `open`, with what the archive lists of `history` already read:
+    /// in full (`Archive::list`), or as far as its log files
+    /// (`Archive::list_pages`), which then leaves `logs` empty.
     ///
     /// In an object store each listing and each file opened is a
     /// request, and requests made at once take about as long as one. So
@@ -639,6 +646,7 @@ impl Pages {
     /// names nothing more, written by an earlier build, one more for
     /// each history it carries on.
     pub fn open_listed(archive: &Archive, history: &str, upto: Option<u64>, listing: Listing) -> Result<Option<Pages>> {
+        let logs = listing.logs.clone();
         // What each history lists, from this one to the first with a
         // base: listed as they are found, or before, at what a history
         // said it carries on.
@@ -700,7 +708,7 @@ impl Pages {
                 jobs.push(Box::new(move || Opened::Base(archive.base_opened(history, generation))));
             }
         }
-        let mut pages = Pages { layers: Vec::new(), base: None, generation: 0, time: 0, pages: 0, histories: Vec::new(), uptos: Vec::new() };
+        let mut pages = Pages { layers: Vec::new(), base: None, generation: 0, time: 0, pages: 0, histories: Vec::new(), uptos: Vec::new(), logs };
         for opened in at_once(jobs) {
             match opened {
                 Opened::Layer(layer) => pages.layers.push(layer?),
@@ -741,7 +749,7 @@ impl Pages {
     /// The pages of a base alone, for a test of what reads them.
     #[cfg(test)]
     pub(crate) fn of_base(base: Arc<dyn File>, pages: u32) -> Pages {
-        Pages { layers: Vec::new(), base: Some((base, pages)), generation: 1, time: 0, pages, histories: Vec::new(), uptos: Vec::new() }
+        Pages { layers: Vec::new(), base: Some((base, pages)), generation: 1, time: 0, pages, histories: Vec::new(), uptos: Vec::new(), logs: Vec::new() }
     }
 
     /// Reads a page. False, with `buf` left as it was, for a page that
