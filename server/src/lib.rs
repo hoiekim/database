@@ -278,6 +278,13 @@ pub struct ClusterConfig {
     /// it checks does not hang on how fast the machine answers.
     #[cfg(feature = "cluster")]
     pub worth_balancing: u64,
+    /// How long a server waits, once the record gives it a database it
+    /// is to take over from the copy of its log it kept (moved to it by
+    /// its log, or its server lost), before it takes it up: none. Not an
+    /// operator's setting: a test holds that moment open, to show what is
+    /// answered meanwhile.
+    #[cfg(feature = "cluster")]
+    pub hold_take_up: Duration,
     /// The zone this server is in, as the cluster tells servers apart
     /// by what they fail with (a building, a rack, a cloud's zone): the
     /// copies of a part's log go to as many zones as there are, up to
@@ -314,6 +321,8 @@ impl ClusterConfig {
             split_commits: 5_000,
             #[cfg(feature = "cluster")]
             worth_balancing: 200,
+            #[cfg(feature = "cluster")]
+            hold_take_up: Duration::ZERO,
             #[cfg(feature = "cluster")]
             zone: String::new(),
             #[cfg(feature = "cluster")]

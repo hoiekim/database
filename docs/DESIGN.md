@@ -2351,8 +2351,12 @@ answers for the database asks the server it last found the shard on,
 if it knows one; where that server no longer has it, or it knows none,
 it reads the shard's record in the catalog. If no server has the shard
 (the record says it is not taken up, and names no server it is given
-to: one moved by its log is named so while that server takes it over,
-and the archive has none of its last commits), the server opens the shard's
+to: one moved by its log, or taken over from a server that was lost,
+is named so while the server named takes it up from the copy of the
+log it kept, and the archive need hold none of its last commits; the
+shard's map is read the same way, `asleep::map_of`; two tests hold
+that moment open, `ClusterConfig::hold_take_up`, with the archive kept
+behind, and read every answered row in it), the server opens the shard's
 newest pages in the archive (`layer::Pages`: its layers over its base,
 through every history it carries on) as a data file that is only read
 (`asleep::Asleep`), and runs the shard's part of the query on it with

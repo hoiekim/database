@@ -621,6 +621,8 @@ pub(crate) struct Cluster {
     /// Under how many requests a second it gives nothing away
     /// (`ClusterConfig::worth_balancing`).
     worth_balancing: u64,
+    /// `ClusterConfig::hold_take_up`.
+    hold_take_up: Duration,
     /// The task that looks.
     balancing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The task that finishes what is left in the orders this server
@@ -753,6 +755,7 @@ impl Cluster {
             split_bytes: config.split_bytes,
             split_commits: config.split_commits,
             worth_balancing: config.worth_balancing,
+            hold_take_up: config.hold_take_up,
             balancing: Mutex::new(None),
             sweeping: Mutex::new(None),
             peers: Default::default(),
@@ -1143,6 +1146,9 @@ async fn attach_known(state: &Arc<State>, name: &str, greeting: bool, force: boo
         // And the log after them, where this server kept a copy of it:
         // what the server that had the database committed last.
         let copy = cluster.following.copy_of(&name, &record.history);
+        if copy.is_some() && !cluster.hold_take_up.is_zero() {
+            std::thread::sleep(cluster.hold_take_up);
+        }
         let carried = !warm && !force && state.engine.take_up_with(&record.history, &name, copy.as_deref()).map_err(|e| e.into_db())?;
         if !warm && !carried {
             state.engine.recover_database(&record.history, Moment::End, &name, false).map_err(|e| e.into_db())?;
