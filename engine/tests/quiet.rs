@@ -69,6 +69,7 @@ fn asleep(vfs: &MemVfs, history: &str) -> usize {
 /// Has the history taken up by `servers` servers, one after another, each
 /// of which commits first if `commits` says so of it, and checks that
 /// each has every row. Returns the last history.
+#[allow(clippy::too_many_arguments)]
 fn through(vfs: &MemVfs, history: &str, model: &mut Model, rng: &mut Rng, pages: u64, servers: u64, commits: impl Fn(u64) -> bool, what: &str) -> String {
     let mut history = history.to_string();
     for n in 1..=servers {
