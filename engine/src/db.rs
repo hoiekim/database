@@ -2018,6 +2018,12 @@ impl Database {
             Some((here, brought, gone)) => format!("pages of {}: {here} on this server, {brought} read from the archive and {gone} let go since it was opened\n{archive}", self.name),
             None => archive,
         };
+        // The columns kept apart of tables that are scanned, if any are.
+        #[cfg(feature = "cluster")]
+        let archive = match self.columns_kept().filter(|kept| *kept != Default::default()) {
+            Some(kept) => format!("columns of {}: of {} rows, {} bytes on this server and {} in the archive\n{archive}", self.name, kept.rows, kept.here, kept.archived),
+            None => archive,
+        };
         #[cfg(feature = "cluster")]
         let archive = match &*latest.catalog.shard {
             shard if shard.is_empty() => archive,

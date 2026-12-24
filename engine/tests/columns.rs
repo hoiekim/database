@@ -15,7 +15,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use common::{options, WAIT};
@@ -31,7 +31,7 @@ use hoie_database_engine::columns::ROWS;
 use hoie_database_engine::db::Database;
 use hoie_database_engine::engine::{Engine, EngineOptions};
 use hoie_database_engine::page::PAGE_SIZE;
-use hoie_database_engine::vfs::{Fate, Fault, MemVfs, OpKind, Rng, Vfs};
+use hoie_database_engine::vfs::{Fate, Fault, File, MemVfs, OpKind, Rng, Vfs};
 
 const ARCHIVE: &str = "/archive";
 /// Room for every page and block, or little of it.
@@ -497,4 +497,158 @@ fn columns_of_a_history_its_last_server_adds_to_are_read_as_of_one_checkpoint() 
         change(&other, &mut rng, 2_500);
         alike(&other, &mut rng, "written by the second");
     }
+}
+
+// Numbers of leaves are given out again, to other leaves, and what was
+// made of the first says nothing of the second: to the server that has
+// the database, to one that takes it up, whether or not the archive took
+// the last word on which columns stand, and to one that is started
+// again and writes before it reads.
+#[test]
+fn a_leaf_s_number_given_to_another_is_not_read_as_the_first() {
+    let _alone = alone();
+    for seed in 0..4 {
+        let mut vfs = MemVfs::new();
+        let mut engine = server(&vfs, "/a", 0);
+        let mut db = engine.create_database("test").unwrap();
+        let mut rng = Rng::new(seed);
+        fill(&db, &mut rng, 6_000);
+        make(&db, &mut rng, "made");
+        db.checkpoint().unwrap();
+        // A few leaves here and there, so that each segment stands, and
+        // checkpoints between, after which their numbers are free.
+        let write = |db: &Arc<Database>, rng: &mut Rng| {
+            for _ in 0..4 {
+                for _ in 0..5 {
+                    let mut txn = db.begin_write(WAIT, false).unwrap();
+                    let id = rng.below(6_000) as i64;
+                    txn.update(&Update::table("t").key([id]).set("kind", rng.below(9) as i64).set("price", 0.75), None).unwrap();
+                    txn.commit().unwrap();
+                }
+                db.checkpoint().unwrap();
+            }
+        };
+        write(&db, &mut rng);
+        assert!(alike(&db, &mut rng, "written") > 5_000);
+        if seed % 2 == 1 {
+            // Which columns stand is said no more.
+            vfs.set_plan(Some(Box::new(|op| if op.path.to_string_lossy().contains("columns-map-") { Fault::Fail(std::io::ErrorKind::Other) } else { Fault::None })));
+            write(&db, &mut rng);
+        }
+        let history = engine.detach_database(&db, false).unwrap();
+        drop(db);
+        vfs.set_plan(None);
+        let second = server(&vfs, "/b", 0);
+        assert!(second.take_up(&history, "test").unwrap());
+        db = second.database("test").unwrap();
+        assert!(alike(&db, &mut rng, "taken up") > 5_000);
+        // Its own word on them, and then started again.
+        db.checkpoint().unwrap();
+        write(&db, &mut rng);
+        drop(db);
+        drop(second);
+        vfs = vfs.snapshot();
+        engine = server(&vfs, "/b", 0);
+        db = engine.database("test").unwrap();
+        write(&db, &mut rng);
+        for _ in 0..3 {
+            change(&db, &mut rng, 6_000);
+        }
+        assert!(alike(&db, &mut rng, "started again") > 5_000);
+    }
+}
+
+/// The archive's file system, which counts what is read of its files.
+struct Counting {
+    vfs: MemVfs,
+    reads: Arc<AtomicU64>,
+}
+
+struct Counted(Arc<dyn File>, Arc<AtomicU64>);
+
+impl File for Counted {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.1.fetch_add(1, Relaxed);
+        self.0.read_at(buf, offset)
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+        self.0.write_at(buf, offset)
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.0.sync()
+    }
+    fn len(&self) -> std::io::Result<u64> {
+        self.0.len()
+    }
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.0.set_len(len)
+    }
+}
+
+impl Vfs for Counting {
+    fn open(&self, path: &Path, create: bool) -> std::io::Result<Arc<dyn File>> {
+        Ok(Arc::new(Counted(self.vfs.open(path, create)?, self.reads.clone())))
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.vfs.remove(path)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.vfs.exists(path)
+    }
+    fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        self.vfs.list(dir)
+    }
+    fn list_dirs(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        self.vfs.list_dirs(dir)
+    }
+    fn remove_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.vfs.remove_dir(dir)
+    }
+    fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+        self.vfs.create_dir_all(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.vfs.sync_dir(dir)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.vfs.rename(from, to)
+    }
+}
+
+// A server that takes a database up reads nothing of its columns to do
+// so; and its first scan reads them from the archive, a column of many
+// leaves at a time, where it would read each leaf.
+#[test]
+fn a_scan_after_a_move_reads_a_fraction_of_what_the_rows_would_cost() {
+    let _alone = alone();
+    let vfs = MemVfs::new();
+    let engine = server(&vfs, "/a", 0);
+    let db = engine.create_database("test").unwrap();
+    let mut rng = Rng::new(34);
+    fill(&db, &mut rng, 6_000);
+    make(&db, &mut rng, "made");
+    let history = engine.detach_database(&db, false).unwrap();
+    drop(db);
+    let mut cost = Vec::new();
+    for keeps in [false, true] {
+        let image = vfs.snapshot();
+        let reads = Arc::new(AtomicU64::new(0));
+        let mut options: EngineOptions = options();
+        options.cache_bytes = CACHE;
+        options.archive = Some(PathBuf::from(ARCHIVE));
+        options.archive_vfs = Some(Arc::new(Counting { vfs: image.clone(), reads: reads.clone() }));
+        options.db.layers = Some(Arc::new(Budget::new(0)));
+        options.db.columns = keeps;
+        let second = Engine::open_with(Arc::new(image), Path::new("/b"), options, None).unwrap();
+        assert!(second.take_up(&history, "test").unwrap());
+        let db = second.database("test").unwrap();
+        let up = reads.swap(0, Relaxed);
+        let answer = format!("{:?}", db.begin_read().query(&queries(&mut Rng::new(1))[0], None).unwrap());
+        cost.push((up, reads.load(Relaxed), answer));
+    }
+    let [(up, rows, by_rows), (up_too, columns, by_columns)] = &cost[..] else { unreachable!() };
+    println!("reads of the archive: {up} and {up_too} to take it up, then {rows} by rows and {columns} by columns");
+    assert_eq!(by_rows, by_columns);
+    assert_eq!(up, up_too, "taking it up costs what it did");
+    assert!(columns * 4 < *rows, "{columns} reads where the rows take {rows}");
 }

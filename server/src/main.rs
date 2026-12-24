@@ -62,6 +62,7 @@
 //! | `DATABASE_IDLE_SECONDS` | `300` | with a cluster: how long a database may have no request before it is let go to the archive; `0` never |
 //! | `DATABASE_WARM_MB` | `1024` | with a cluster: how much of the databases it has let go a server keeps the files of, to have them back at once |
 //! | `DATABASE_PAGES_MB` | `0` | with a cluster: how much of its databases' pages a server keeps on its disk, of those the archive holds too; the rest are read from the archive when asked for. `0`: all of them |
+//! | `DATABASE_COLUMNS` | `on` | with a cluster: the columns that queries over a whole table read are kept a second time, apart from its rows, on the server's disk and in the archive; `off`: no |
 //! | `DATABASE_COPIES` | `3` | with a cluster: on how many servers the log of each part of a sharded database made by this server is kept, where the cluster has three; `1`: on its own only |
 //! | `DATABASE_ZONE` | (none) | with a cluster: the zone this server is in (a building, a rack, a cloud's zone): the three copies of a part's log go to three zones where the cluster has three |
 //! | `DATABASE_REPLACE_SECONDS` | `30` | with a cluster: how long a server that keeps a copy of the log of a part this server has goes without answering before another server is given the copy |
@@ -221,6 +222,11 @@ async fn serve() -> Result<(), String> {
             if let Some(megabytes) = env("DATABASE_PAGES_MB") {
                 cluster.pages = megabytes.parse::<u64>().map_err(|_| "DATABASE_PAGES_MB is not a number of megabytes".to_string())? << 20;
             }
+            cluster.columns = match env("DATABASE_COLUMNS").as_deref() {
+                None | Some("on") => true,
+                Some("off") => false,
+                Some(_) => return Err("DATABASE_COLUMNS is not on or off".to_string()),
+            };
             cluster.copies = match env("DATABASE_COPIES").as_deref() {
                 None | Some("3") => 3,
                 Some("1") => 1,

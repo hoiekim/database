@@ -3865,6 +3865,65 @@ fn forecast_revenue() -> Query {
     Query::table("lineitem").planned().filter(year.and(col("l_discount").ge(0.05)).and(col("l_discount").le(0.07)).and(col("l_quantity").lt(24))).select("revenue", sum(col("l_extendedprice").mul(col("l_discount"))))
 }
 
+/// How many rows of a sharded database the server at `at` keeps the
+/// columns of, by what it says of itself (`database stats`).
+async fn rows_kept_as_columns(at: &str, database: &str) -> DbResult<i64> {
+    let stats = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{at}")).await?.admin().stats().await?;
+    let of = format!("columns of {database}--");
+    Ok(stats.lines().filter_map(|line| line.strip_prefix(&of)?.split_once(": of ")?.1.split(' ').next()?.parse::<i64>().ok()).sum())
+}
+
+// R-O36: the servers of a sharded database keep the columns its queries
+// read of its tables once they have been asked twice, with nobody asking
+// for that, and a server given a shard has them of it from its first
+// query on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_that_is_scanned_is_read_by_columns_also_on_the_server_it_moves_to() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_secs(3600);
+    let nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("h", PASSWORD, 2).await?;
+    let h = Client::connect_url(&url(&router, "h")).await?;
+    let (def, names) = lineitem();
+    h.create_sharded_table(def, ["l_orderkey"]).await?;
+    const ROWS: i64 = 12_000;
+    let mut lines = Lines { state: 7, order: 0, line: 0, lines: 0, ordered: 0 };
+    for _ in 0..ROWS / 1_000 {
+        h.insert((0..1_000).fold(Insert::into("lineitem").columns(names), |insert, _| insert.values(lines.next()))).await?;
+    }
+    let first = format!("{:?}", h.query(pricing_summary()).await?);
+    let ats = nodes.each_ref().map(at);
+    let kept = || async {
+        let mut kept = 0;
+        for at in &ats {
+            kept += rows_kept_as_columns(at, "h").await?;
+        }
+        DbResult::Ok(kept)
+    };
+    assert_eq!(kept().await?, 0, "one query is no reason to keep any");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while kept().await? < ROWS {
+        assert!(std::time::Instant::now() < until, "columns are kept of {} rows", kept().await?);
+        assert_eq!(format!("{:?}", h.query(pricing_summary()).await?), first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Each shard to the other server, which has its columns when it is
+    // first asked, and answers as before.
+    let catalog = shared.catalog();
+    for shard in ["h--0", "h--1"] {
+        let from = catalog.read(shard).unwrap().unwrap().node;
+        let to = ats.iter().find(|at| **at != from).unwrap();
+        Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{from}")).await?.admin().detach(shard).await?;
+        Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{to}")).await?.admin().attach(shard, false).await?;
+    }
+    let h = Client::connect_url(&url(&router, "h")).await?;
+    assert_eq!(kept().await?, 0, "taking a shard up reads nothing of its columns");
+    assert_eq!(format!("{:?}", h.query(pricing_summary()).await?), first);
+    assert_eq!(kept().await?, ROWS);
+    Ok(())
+}
+
 /// TPC-H's first and sixth queries over a database of `rows` lines in
 /// four shards, on `servers` servers, each a process held to a core of
 /// its own (`taskset`, cores 0 to `servers - 1`) with room for all its
@@ -3933,6 +3992,26 @@ async fn analysis_over(servers: usize, pinned: bool, rows: i64) -> DbResult<([f6
     // measured: else what a checkpoint of them packs for the archive
     // takes a part of the core the query runs on.
     h.admin().checkpoint().await?;
+    // As data at rest is, too, once it has been scanned: the columns the
+    // queries read are kept of all of it, unless the servers are told
+    // not to (`DATABASE_COLUMNS=off`, for a comparison).
+    if std::env::var("DATABASE_COLUMNS").as_deref() != Ok("off") {
+        for q in [pricing_summary(), forecast_revenue(), pricing_summary(), forecast_revenue()] {
+            h.query(q).await?;
+        }
+        let until = Instant::now() + Duration::from_secs(120);
+        loop {
+            let mut kept = 0;
+            for port in &ports {
+                kept += rows_kept_as_columns(&format!("127.0.0.1:{port}"), "h").await?;
+            }
+            if kept * 50 >= rows * 49 {
+                break;
+            }
+            assert!(Instant::now() < until, "columns were made of {kept} of {rows} rows");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
     println!("{servers} servers{}: {rows} rows written in {:.1} s", if pinned { ", a core each" } else { "" }, began.elapsed().as_secs_f64());
     let held = ports.iter().map(|port| (0..SHARDS).filter(|shard| catalog.read(&format!("h--{shard}")).unwrap().is_some_and(|record| record.node == format!("127.0.0.1:{port}"))).count()).collect();
     let mut rates = [0.0; 2];

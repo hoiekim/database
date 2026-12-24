@@ -1024,6 +1024,136 @@ fn what_a_scan_costs() {
     }
 }
 
+/// The two queries in turn by rows and by columns, `runs` times each on
+/// one thread and on every core, and the least time of each: in millions
+/// of rows a second.
+fn by_rows_and_by_columns(what: &str, rows: &Arc<Database>, columns: &Arc<Database>, runs: usize, before: &dyn Fn()) {
+    let count = Query::table("lineitem").planned().select("n", count());
+    let Value::Int(n) = rows.begin_read().query(&count, None).unwrap().rows[0][0] else { panic!("a count") };
+    let mut line = format!("| {what} |");
+    let by_day = || Query::table("lineitem").planned().group_by([col("l_shipdate")]).select("day", col("l_shipdate")).select("n", sum(col("l_quantity")));
+    for (name, q) in [("Q1", pricing_summary()), ("Q6", forecast_revenue()), ("by day", by_day())] {
+        for threads in [1, 0] {
+            THREADS.store(threads, Relaxed);
+            let mut least = [f64::MAX; 2];
+            for _ in 0..runs {
+                let mut answers = Vec::new();
+                for (db, least) in [rows, columns].into_iter().zip(&mut least) {
+                    before();
+                    let txn = db.begin_read();
+                    let began = std::time::Instant::now();
+                    answers.push(txn.query(&q, None).unwrap());
+                    *least = least.min(began.elapsed().as_secs_f64());
+                }
+                assert!(same_but_for_rounding(&answers[0], &answers[1]), "{name}");
+            }
+            line += &format!(" {:.1} / {:.1} |", n as f64 / least[0] / 1e6, n as f64 / least[1] / 1e6);
+        }
+    }
+    THREADS.store(0, Relaxed);
+    println!("{line}");
+}
+
+/// What columns kept apart of a table (`columns.rs`) buy the queries of
+/// `what_a_scan_costs`, and what they cost its writes, its reads by key,
+/// the disk and the archive. Two servers' databases of the same rows in
+/// one process, one that keeps columns and one that does not, asked in
+/// turn. The figures of `docs/PERFORMANCE.md`, "Columns kept apart".
+///
+/// `cargo test --release -p hoie-database-engine --features cluster --test scan what_columns_cost -- --ignored --nocapture`
+///
+/// With `COLUMNS_DIR`, on the disk that directory is on.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn what_columns_cost() {
+    use hoie_database_engine::vfs::{DiskVfs, Vfs};
+    use std::time::Instant;
+    let _alone = alone();
+    let rows: i64 = std::env::var("SCAN_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(1_500_000);
+    let cache: usize = std::env::var("SCAN_CACHE_MB").ok().and_then(|s| s.parse().ok()).unwrap_or(2_048);
+    let place = std::env::var("COLUMNS_DIR").ok().map(|dir| std::path::PathBuf::from(dir).join(format!("columns-{}", std::process::id())));
+    let mut servers = Vec::new();
+    for keeps in [false, true] {
+        let vfs: Arc<dyn Vfs> = if place.is_some() { Arc::new(DiskVfs) } else { Arc::new(MemVfs::new()) };
+        let dir = place.clone().unwrap_or("/data".into()).join(if keeps { "columns" } else { "rows" });
+        vfs.create_dir_all(&dir).unwrap();
+        let mut options = hoie_database_engine::engine::EngineOptions { cache_bytes: cache << 20, archive: Some(dir.join("archive")), ..Default::default() };
+        options.db.layers = Some(Arc::new(hoie_database_engine::cached::Budget::new(0)));
+        options.db.columns = keeps;
+        let engine = Engine::open_with(vfs, &dir, options, None).unwrap();
+        let db = engine.create_database("h").unwrap();
+        lineitem(&db, rows);
+        db.checkpoint().unwrap();
+        servers.push((engine, db, dir));
+    }
+    let (without, with) = (servers[0].1.clone(), servers[1].1.clone());
+    println!("| Millions of rows a second, by rows / by columns | Q1, one thread | every core | Q6, one thread | every core | by day, one thread | every core |\n|---|---:|---:|---:|---:|---:|---:|");
+    for _ in 0..2 {
+        for q in [pricing_summary(), forecast_revenue()] {
+            with.begin_read().query(&q, None).unwrap();
+        }
+    }
+    let began = Instant::now();
+    while with.make_columns(&|| false).unwrap() {}
+    let kept = with.columns_kept().unwrap();
+    println!("made, and given to the archive, {:.2} s after two scans by each: {kept:?}, {:.1} bytes a row here and {:.1} in the archive", began.elapsed().as_secs_f64(), kept.here as f64 / rows as f64, kept.archived as f64 / rows as f64);
+    if place.is_some() {
+        by_rows_and_by_columns("nothing in the system's cache", &without, &with, 2, &|| std::fs::write("/proc/sys/vm/drop_caches", "3").expect("as root"));
+    }
+    by_rows_and_by_columns("as they are", &without, &with, 9, &|| {});
+
+    let keys: Vec<Vec<Value>> = with.begin_read().query(&Query::table("lineitem").whole().select("k", col("l_orderkey")).select("n", col("l_linenumber")), None).unwrap().rows.into_iter().map(|row| row.to_vec()).collect();
+    let mut rng = Rng::new(5);
+    // The middle of many rounds, each way first every other time: what
+    // the machine does beside takes its part of both.
+    let mut each = |what: &str, rounds: usize, work: &mut dyn FnMut(&Arc<Database>, u64) -> usize| {
+        let mut took = [Vec::new(), Vec::new()];
+        for round in 0..rounds {
+            let seed = rng.next();
+            for n in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let began = Instant::now();
+                let done = work([&without, &with][n], seed);
+                took[n].push(began.elapsed().as_secs_f64() / done as f64);
+            }
+        }
+        let [without, with] = took.map(|mut took| {
+            took.sort_by(f64::total_cmp);
+            1.0 / took[took.len() / 2]
+        });
+        println!("{what}: {without:.0} a second without columns, {with:.0} with, {:+.1}%", (with / without - 1.0) * 100.0);
+    };
+    let mut look = |db: &Arc<Database>, seed: u64| {
+        let mut rng = Rng::new(seed);
+        for _ in 0..2_000 {
+            db.begin_read().query(&Query::table("lineitem").key(keys[rng.below(rows as u64) as usize].clone()), None).unwrap();
+        }
+        2_000
+    };
+    each("rows read by key", 200, &mut look);
+    let mut changed = 0;
+    for (percent, upto) in [("0.1%", rows / 1_000), ("0.5%", rows / 200), ("2%", rows / 50)] {
+        let rounds = ((upto - changed) / 100) as usize;
+        each("rows changed, ten to a commit", rounds, &mut |db, seed| {
+            let mut rng = Rng::new(seed);
+            for _ in 0..10 {
+                let mut tx = db.begin_write(WAIT, false).unwrap();
+                for _ in 0..10 {
+                    tx.update(&Update::table("lineitem").key(keys[rng.below(rows as u64) as usize].clone()).set("l_quantity", 7.0), None).unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            100
+        });
+        changed = upto;
+        by_rows_and_by_columns(&format!("{percent} of the rows changed since"), &without, &with, 5, &|| {});
+    }
+    each("rows read by key", 200, &mut look);
+    drop((without, with, servers));
+    if let Some(place) = place {
+        std::fs::remove_dir_all(place).unwrap();
+    }
+}
+
 /// Not a check that runs by itself: TPC-H's first and sixth queries
 /// answered here, by the scan and by the executor, set beside DuckDB's
 /// answers over the same rows (G6 of `docs/SCALING.md`). Writes the
