@@ -307,7 +307,7 @@ fn a_power_cut_as_the_first_pages_are_let_go_loses_nothing() {
     let begun = copy_of(&vfs);
     drop((db, engine));
     for at in 0.. {
-        for seed in 0..6 {
+        for seed in 0..60 {
             let (vfs, mut model, mut rng) = (copy_of(&begun), model.clone(), Rng::new(9));
             let engine = server(&vfs, "/a", held + 40);
             let db = engine.database("test").unwrap();
@@ -327,6 +327,45 @@ fn a_power_cut_as_the_first_pages_are_let_go_loses_nothing() {
             };
             cuts += 1;
             let again = try_server(&image, "/a", held + 40).unwrap_or_else(|e| panic!("cut at operation {at}, seed {seed}: {e}"));
+            let got = read_model(&again.database("test").unwrap());
+            assert!(model.iter().all(|(id, item)| got.get(id) == Some(item)), "cut at operation {at}, seed {seed}: {} rows of {}", got.len(), model.len());
+        }
+    }
+}
+
+// R-X10, R-O23: a data file of before anything was kept beside it, a
+// server's that comes to be one of a cluster, is given that file, and it
+// is there from before a page goes.
+#[test]
+fn a_power_cut_as_a_data_file_is_first_kept_in_part_loses_nothing() {
+    let vfs = MemVfs::new();
+    let engine = server(&vfs, "/a", 0);
+    let db = create(&engine);
+    let (mut rng, mut model) = (Rng::new(3), Model::new());
+    add(&db, &mut model, &mut rng, 100).unwrap();
+    db.checkpoint().unwrap();
+    drop((db, engine));
+    vfs.remove(Path::new(SIDE)).unwrap();
+    let begun = copy_of(&vfs);
+    let mut let_go = 0;
+    for at in 0.. {
+        for seed in 0..6 {
+            let (vfs, mut model) = (copy_of(&begun), model.clone());
+            vfs.crash_after(at, at * 10 + seed);
+            let mut run = || -> Result<u64> {
+                let engine = try_server(&vfs, "/a", 4)?;
+                let db = engine.database("test")?;
+                db.checkpoint()?;
+                add(&db, &mut model, &mut Rng::new(9), 20)?;
+                Ok(db.cached_pages().unwrap().2)
+            };
+            let done = run();
+            let Some(image) = vfs.take_crash_image() else {
+                let_go += done.unwrap();
+                assert!(at > 20 && let_go > 0, "{at} operations, {let_go} let go of");
+                return;
+            };
+            let again = try_server(&image, "/a", 4).unwrap_or_else(|e| panic!("cut at operation {at}, seed {seed}: {e}"));
             let got = read_model(&again.database("test").unwrap());
             assert!(model.iter().all(|(id, item)| got.get(id) == Some(item)), "cut at operation {at}, seed {seed}: {} rows of {}", got.len(), model.len());
         }
