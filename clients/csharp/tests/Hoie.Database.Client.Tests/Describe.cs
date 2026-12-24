@@ -427,7 +427,7 @@ internal static class Describe
                 2 => new ShardRequest.CreateTable(Codec.GetTable(r), checked((uint)r.Varint()), r.Flag()),
                 6 => new ShardRequest.Begin(r.Flag() ? r.Zigzag() : null),
                 7 => new ShardRequest.Seal(),
-                13 => new ShardRequest.BeginWith(r.Flag() ? r.Zigzag() : null, GetRequest(r)),
+                13 => new ShardRequest.BeginWith(r.Flag() ? r.Zigzag() : null, r.Flag() ? GetRequest(r) : null),
                 8 => new ShardRequest.Commit(r.List(static r => (checked((uint)r.Varint()), r.Blob()))),
                 _ => throw new ProtocolException("unknown request of a sharded database"),
             }),

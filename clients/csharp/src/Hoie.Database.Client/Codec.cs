@@ -1455,7 +1455,11 @@ internal static class Codec
                 {
                     w.Zigzag(from);
                 }
-                PutRequest(w, b.Statement);
+                w.Flag(b.Statement is not null);
+                if (b.Statement is not null)
+                {
+                    PutRequest(w, b.Statement);
+                }
                 break;
             case ShardRequest.Seal:
                 w.U8(7);
