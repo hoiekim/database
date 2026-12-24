@@ -381,6 +381,78 @@ fn a_lost_server_s_commits_after_a_base_of_its_quiet_database_are_carried_on() {
     }
 }
 
+// R-O23, R-O24: a log with a file missing is not taken for one that ends
+// before it, whatever the reason: a history is not taken up without the
+// commits, nor a shard split without them.
+#[test]
+fn a_history_whose_log_has_a_gap_is_not_carried_on_as_if_it_ended_there() {
+    let vfs = MemVfs::new();
+    let (mut rng, mut model) = (Rng::new(5), Model::new());
+    let engine = server(&vfs, "/a", 0, WEEK);
+    let db = create(&engine);
+    add(&db, &mut model, &mut rng, 60);
+    let at = db.checkpoint_layered().unwrap().unwrap();
+    let history = engine.history_of("test").unwrap();
+    // The log of two checkpoints more reaches the archive, their pages
+    // do not, and the first file of it is lost there.
+    vfs.set_plan(Some(Box::new(|op: &Op| if op.path.to_string_lossy().contains("/layer-") && matches!(op.kind, OpKind::Create) { Fault::Fail(std::io::ErrorKind::StorageFull) } else { Fault::None })));
+    for _ in 0..2 {
+        add(&db, &mut model, &mut rng, 10);
+        db.checkpoint().unwrap();
+    }
+    vfs.set_plan(None);
+    let archive = archive_of(&vfs);
+    assert_eq!(archive.logs_from(&history, at).unwrap(), [at, at + 1]);
+    vfs.remove(&Path::new(ARCHIVE).join(&history).join(format!("wal-{at:010}"))).unwrap();
+    let missing = |said: String| assert!(said.contains(&format!("log file {at}")) && said.contains(&format!("log file {}", at + 1)), "{said}");
+    let next = server(&vfs, "/b", 0, WEEK);
+    missing(next.take_up(&history, "test").unwrap_err().to_string());
+    vfs.create_dir_all(Path::new("/b/followed/test")).unwrap();
+    missing(next.take_up_with(&history, "test", Some(Path::new("/b/followed/test"))).unwrap_err().to_string());
+    assert!(next.database("test").is_err());
+    missing(engine.read_log_since("test", &history, at, 0, &mut |_, _| Ok(())).unwrap_err().to_string());
+}
+
+// R-O22: commits an earlier build left out as it took a database up are
+// in the history it carried on, which is there for as long as the
+// archive keeps one after the new history has a base of its own.
+#[test]
+fn commits_an_earlier_build_left_out_are_restored_from_the_history_carried_on() {
+    let vfs = MemVfs::new();
+    let (mut rng, mut model) = (Rng::new(5), Model::new());
+    let first = server(&vfs, "/a", 0, WEEK);
+    let db = create(&first);
+    add(&db, &mut model, &mut rng, 60);
+    for _ in 0..4 {
+        db.checkpoint().unwrap();
+    }
+    let mut made = Before::new(&vfs);
+    let (_, base) = made.base(&db, "/a");
+    let history = first.history_of("test").unwrap();
+    archive_of(&vfs).remove_before(&history, base).unwrap();
+    let without = model.clone();
+    add(&db, &mut model, &mut rng, 30);
+    vfs.set_plan(Some(Box::new(|op: &Op| if op.path.to_string_lossy().contains("/layer-") && matches!(op.kind, OpKind::Create) { Fault::Fail(std::io::ErrorKind::StorageFull) } else { Fault::None })));
+    db.checkpoint().unwrap();
+    vfs.set_plan(None);
+    drop(db);
+    // Taken up without them, and given a base of its own.
+    let taken = made.carried_on(&history, None);
+    let next = server(&vfs, "/b", 0, WEEK);
+    assert!(next.take_up(&taken, "test").unwrap());
+    verify(&next.database("test").unwrap(), &without);
+    next.base_copy(&["test".to_string()]).unwrap();
+    assert!(archive_of(&vfs).ended(&history).unwrap().is_some());
+    assert_eq!(next.forget_ended_histories().unwrap(), 0);
+    next.recover_database(&history, Moment::End, "found", false).unwrap();
+    verify(&next.database("found").unwrap(), &model);
+    // Which they are, by their place in its log: from the log file on
+    // that the new history names it by.
+    assert_eq!(archive_of(&vfs).list(&taken).unwrap().from, Some((base, history.clone())));
+    let told = next.archive_report(&history, true).unwrap();
+    assert!(told.lines().any(|line| line.starts_with(&format!("{base}:"))), "{told}");
+}
+
 // R-O23: a shard is split from a checkpoint of it: also where the
 // archive holds that checkpoint as a base written since, and nothing
 // from before the base any more. What is committed after it is found in

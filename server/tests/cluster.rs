@@ -2482,7 +2482,7 @@ async fn what_growing_by_itself_costs() -> DbResult<()> {
 /// write, from a second before it moved, and whether it went by its log;
 /// every answered row is checked to be there.
 #[cfg(feature = "objects")]
-async fn moved(copies: u8, latency: u64, fourth: bool, paced: bool) -> DbResult<(Duration, bool)> {
+async fn moved(copies: u8, latency: u64, fourth: bool, paced: bool, based: bool) -> DbResult<(Duration, bool)> {
     use std::time::Instant;
     let mut shared = Shared::new();
     (shared.balance, shared.copies) = (Duration::from_millis(250), copies);
@@ -2523,6 +2523,9 @@ async fn moved(copies: u8, latency: u64, fourth: bool, paced: bool) -> DbResult<
             async move { taking.admin().attach(name, false).await }
         })
         .await?;
+    }
+    if based {
+        quiet_base(&direct(&servers[0]).await?, &["shop--0", "shop--1"]).await?;
     }
     if fourth {
         // The others' ports are from 20,000: one under that is first.
@@ -2591,13 +2594,80 @@ async fn moved(copies: u8, latency: u64, fourth: bool, paced: bool) -> DbResult<
     Ok((sorted.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or_default(), by_log))
 }
 
+/// Has the server write a base of each of `names` with no commit since
+/// its last checkpoint: a few made while nobody writes come before it.
+async fn quiet_base(server: &Client, names: &[&str]) -> DbResult<()> {
+    for _ in 0..3 {
+        server.admin().checkpoint().await?;
+    }
+    server.admin().base(names).await?;
+    Ok(())
+}
+
+// R-O23. A shard whose newest base was written with no commit since its
+// checkpoint is split, and its halves are taken up by one server after
+// another, with every row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_whose_base_was_written_while_it_was_quiet_is_split_and_taken_up_again_and_again() -> DbResult<()> {
+    let shared = Shared::new();
+    let servers = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 1).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    shop.insert((1..=400i64).fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]))).await?;
+    let answered: Answered = Arc::new(Mutex::new((1..=400).map(|id| (id, std::time::Instant::now())).collect()));
+    let mut direct = Vec::new();
+    for server in &servers {
+        direct.push(Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}", server.port)).await?);
+    }
+    let holder = |name: &str| {
+        let record = catalog.read(name).unwrap().unwrap();
+        servers.iter().position(|server| record.loaded && record.node == at(server))
+    };
+    quiet_base(&direct[holder("shop--0").expect("a server has the shard")], &["shop--0"]).await?;
+    administrator.admin().shard_database("shop", 2, &[]).await?;
+    every_answered_row(&shop, &answered).await?;
+    // Each half to the other server and back, a base written of it
+    // first, and then none: the third after it is where it once ended.
+    for name in ["shop--0", "shop--1"] {
+        for turn in 0..5 {
+            if holder(name).is_none() {
+                direct[0].admin().attach(name, false).await?;
+            }
+            let has = holder(name).expect("a server has the half");
+            if turn == 0 {
+                quiet_base(&direct[has], &[name]).await?;
+            }
+            direct[has].admin().detach(name).await?;
+            // By a client's request, perhaps, to whichever server.
+            again(false, || async { direct[1 - has].admin().attach(name, false).await.or_else(|e| if holder(name).is_some() { Ok(()) } else { Err(e) }) }).await?;
+        }
+    }
+    assert_eq!(every_answered_row(&shop, &answered).await?, 400);
+    Ok(())
+}
+
 // R-O35. A shard whose log other servers keep is given to another server
 // by its log: every answered write is there afterwards.
 #[cfg(feature = "objects")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shard_is_moved_by_its_log_with_every_answered_write() -> DbResult<()> {
     let _alone = LOAD.write().await;
-    let (_, by_log) = moved(3, 0, false, true).await?;
+    let (_, by_log) = moved(3, 0, false, true, false).await?;
+    assert!(by_log, "the shard went through the archive");
+    Ok(())
+}
+
+// R-O35, R-O23. So is one whose newest base was written with no commit
+// since its checkpoint.
+#[cfg(feature = "objects")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_whose_base_was_written_while_it_was_quiet_is_moved_by_its_log() -> DbResult<()> {
+    let _alone = LOAD.write().await;
+    let (_, by_log) = moved(3, 0, false, true, true).await?;
     assert!(by_log, "the shard went through the archive");
     Ok(())
 }
@@ -2608,7 +2678,7 @@ async fn a_shard_is_moved_by_its_log_with_every_answered_write() -> DbResult<()>
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shard_is_moved_by_its_log_to_a_server_that_kept_none_of_it() -> DbResult<()> {
     let _alone = LOAD.write().await;
-    let (_, by_log) = moved(3, 0, true, true).await?;
+    let (_, by_log) = moved(3, 0, true, true, false).await?;
     assert!(by_log, "the shard went through the archive");
     Ok(())
 }
@@ -2629,7 +2699,7 @@ async fn what_a_move_costs() -> DbResult<()> {
     for (copies, fourth, what) in [(3, false, "by its log, to a server that kept it"), (3, true, "by its log, to a server that kept none of it"), (1, false, "through the archive")] {
         let mut runs = Vec::new();
         for _ in 0..5 {
-            let (waited, by_log) = moved(copies, latency, fourth, false).await?;
+            let (waited, by_log) = moved(copies, latency, fourth, false, false).await?;
             assert_eq!(by_log, copies == 3);
             runs.push(waited);
         }

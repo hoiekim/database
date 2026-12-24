@@ -321,6 +321,15 @@ impl Archive {
         self.list_with(history, |vfs, dir| vfs.list_before(dir, "wal-"))
     }
 
+    /// The log files the archive holds of a history from `generation` on,
+    /// ascending: one request of an object store, but where there are
+    /// more than a thousand.
+    #[cfg(feature = "cluster")]
+    pub fn logs_from(&self, history: &str, generation: u64) -> Result<Vec<u64>> {
+        let Some(before) = generation.checked_sub(1) else { return Ok(self.list(history)?.logs) };
+        Ok(self.list_with(history, |vfs, dir| vfs.list_after(dir, &log_file(before)))?.logs)
+    }
+
     #[inline(always)]
     fn list_with(&self, history: &str, list: impl Fn(&dyn Vfs, &Path) -> std::io::Result<Vec<String>>) -> Result<Listing> {
         let mut listing = Listing::default();

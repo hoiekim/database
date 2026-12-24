@@ -829,6 +829,16 @@ before the base. A server that has a database whose newest base was
 written so gives its data file a later number at the next checkpoint,
 and the archive a layer that holds the header.
 
+**A log with a file missing is not one that ends there.** Whoever takes
+a database up from its pages reads the archive's log files after them
+until one is not there. The names of those from there on are listed as
+well, and where one comes after the file that is missing, the database
+is not taken up: the commits in that file would be left out, and nobody
+told. Nor is a shard split without them (`Engine::read_log_since`). The
+listing is one request more in an object store, made at the same time as
+the first two files are asked for, so a take-up waits no longer for it
+(`Archive::logs_from`).
+
 Until it has that base, the new history is its first layer and what
 follows it. Its log begins at the file after that layer
 (`Listing::next`): the file the pages were taken at, or a later one

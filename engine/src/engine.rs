@@ -873,26 +873,37 @@ impl Engine {
             // a listing of a history with many log files is several
             // requests one after another; this is one, or two where the
             // database was let go and its last file holds nothing.
+            //
+            // And the names of those from there on are listed, at the
+            // same time as the first two are read: one that is there
+            // after one that is not says commits are missing, and the
+            // database is not taken up without them.
+            let mut listed: Vec<u64> = listing.logs.clone();
             if with_log && copy.is_none() {
-                let (archive, old) = (&archive, &old);
+                let (archive, old, first) = (&archive, &old, generation);
                 'files: loop {
-                    let jobs: Vec<crate::layer::Job<Result<u64>>> = [generation, generation + 1]
-                        .into_iter()
-                        .map(|at| -> crate::layer::Job<Result<u64>> {
-                            Box::new(move || {
-                                let mut found = 0;
-                                archive.read_log(history, old, at, &mut |_| {
-                                    found += 1;
-                                    Ok(())
-                                })?;
-                                Ok(found)
-                            })
-                        })
-                        .collect();
-                    for read in crate::layer::at_once(archive.slow(), jobs) {
+                    let mut jobs: Vec<crate::layer::Job<Result<(u64, Vec<u64>)>>> = Vec::new();
+                    for at in [generation, generation + 1] {
+                        jobs.push(Box::new(move || {
+                            let mut found = 0;
+                            archive.read_log(history, old, at, &mut |_| {
+                                found += 1;
+                                Ok(())
+                            })?;
+                            Ok((found, Vec::new()))
+                        }));
+                    }
+                    if generation == first {
+                        jobs.push(Box::new(move || Ok((0, archive.logs_from(history, first)?))));
+                    }
+                    let mut read = crate::layer::at_once(archive.slow(), jobs);
+                    if generation == first {
+                        listed = read.pop().expect("the listing")?.1;
+                    }
+                    for read in read {
                         match read {
                             // Restored whole, as before.
-                            Ok(found) if found > 0 => return Ok(None),
+                            Ok((found, _)) if found > 0 => return Ok(None),
                             Ok(_) => generation += 1,
                             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => break 'files,
                             Err(e) => return Err(e),
@@ -936,6 +947,10 @@ impl Engine {
             // A copy that goes on after a file neither has leaves
             // commits in between that nobody here holds.
             let later = copy.and_then(|copy| vfs.list(copy).ok()).unwrap_or_default().iter().filter_map(|file| file.strip_prefix("wal-")?.parse::<u64>().ok()).filter(|kept| *kept > generation).min();
+            // Nor does the archive's log go on after a file it lacks.
+            if let Some(later) = listed.iter().filter(|_| with_log).find(|later| **later > generation) {
+                return Err(Error::db(ErrorCode::Unavailable, format!("the archive holds log file {later} of {history} and not log file {generation}, which the pages it holds are followed by: the commits in it would be left out")));
+            }
             if let Some(later) = later {
                 return Err(Error::db(ErrorCode::Unavailable, format!("the log of {history} is here from file {later} on and up to file {generation}: the commits between are with the server that had the database, or in an archive that has not been given them")));
             }
@@ -1059,7 +1074,13 @@ impl Engine {
             } else if archive.list(history)?.logs.binary_search(&at).is_ok() {
                 archive.read_log_from(history, &uuid, at, from, &mut on)?
             } else {
-                return Ok(());
+                // The log ends here, unless it goes on after a file that
+                // is nowhere: what that held is not passed over.
+                let later = wal::list_logs(vfs, dir, name)?.into_iter().chain(archive.logs_from(history, at)?).filter(|later| *later > at).min();
+                return match later {
+                    None => Ok(()),
+                    Some(later) => Err(Error::db(ErrorCode::Unavailable, format!("log file {at} of {history} is neither here nor in the archive, and log file {later} is: the commits in it would be left out"))),
+                };
             };
             // A file that is not sealed is the one written now, or the
             // last: nothing follows it yet. Once the next is begun,
