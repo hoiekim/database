@@ -3836,9 +3836,9 @@ reads the table into DuckDB and asks it TPC-H's own SQL of the two. At
 DuckDB's: the same groups and counts, and every sum and average within
 a part in a billion, which is what adding the same floats in another
 order changes. With one figure changed by a part in a million the
-script names it and fails. TPC-H's other twenty queries join tables
-this benchmark does not make, and are not compared. The total over
-servers is the next section's.
+script names it and fails. TPC-H's other queries, over all eight of
+its tables, are "TPC-H's other queries" below. The total over servers
+is the next section's.
 
 Where a row's 50 ns go, by the count of instructions it takes (560
 for a row of the first query: 55 to find the rows in their leaf, 380
@@ -3850,6 +3850,47 @@ asked for a leaf ahead: memory that the scan's own work then waits
 for less. Left undone, each worth a few parts in a hundred: integers
 stepped over two to a word, and reads that do not ask where the page
 ends.
+
+**Where the time went, and what changed.** The table above is of the
+scan as first built. Sampled since by the processor's clock (`perf`,
+on a machine whose counters of instructions cannot be read), one
+thread reading the first query: a fifth of the time in finding the
+rows of a leaf, and of that half on one instruction, the 128 asks for
+the next leaf's memory made at once, where a processor follows a dozen
+or so and stops at the next until one is done; a fourteenth comparing
+every row's key with the end of its run, which only the last leaf of a
+run can pass; a tenth looking a leaf up in the page cache, which is
+not changed here; and of the walk, the integers stepped over one by
+one. Three changes, each measured against the code without it in one
+process, query by query in turn, the best of fifteen (runs from one
+process to the next differed by more than they did): the end is
+compared with a leaf's last key, and with each row's only in the leaf
+that holds it, 3 to 7 parts in a hundred; the next leaf is asked for a
+part before each step of the walk, about 9, and into the processor's
+second level rather than its first, within what runs differ by; and up
+to four integers side by side are stepped over together, from 32 bytes
+looked at at once, 10 to 20 (`DESIGN.md`,
+"Counting and grouping a whole table"). Tried and left out: a group
+found with no branch among the few there are, which was slower, and
+asks for fewer of the next leaf's lines, slower too.
+
+Measured again by `what_a_scan_costs`, three times with `main`'s scan
+and three with this, in turn, on a 4-core 2.1 GHz Xeon on another day
+(rows a second, the least time of seven runs):
+
+| | One thread, `main` | One thread, now | Four, `main` | Four, now |
+|---|---:|---:|---:|---:|
+| Q1 | 12.4, 15.5, 16.8M | 16.3, 16.4, 18.5M | 52.4, 59.8, 63.1M | 57.9, 58.1, 66.7M |
+| Q6 | 12.4, 12.7, 13.1M | 13.1, 20.3, 20.4M | 59.1, 67.6, 70.0M | 66.6, 70.9, 73.3M |
+
+That machine is slower than the table's: `main`'s scan reads the
+first query there at 12.4 to 16.8M on a thread, where the table has
+18.6 to 21.0, and its runs differ by a third. On one thread the scan
+now reads the first query at 16.3 to 18.5M there and the sixth at 13.1
+to 20.4M, against 12.4 to 16.8 and 12.4 to 13.1; on four, which share
+the memory, by less. Clear of G6's 20M a core on that machine it is
+not, and on the table's machine it was not measured again. The answers are the same as before, to the last bit:
+the order rows are added in is not changed.
 
 **An idle server.** The scan and the rest of phases 1 to 5 are 1.4 MB
 of code in a cluster's server that `main`'s does not have, and an idle
@@ -3915,16 +3956,105 @@ own measure: servers of their own have memory and a bus each, which
 these share, and nothing here says how it goes past four. And for a
 core it is 9.9 to 11.9M rows a second, about half the 20M G6 asks and
 two thirds of what the engine's scan reads on one core the same day.
-Where that third goes was not measured: each shard is asked an average
-as a sum and a count, so for more sums than the query has; a server's
-shards are read side by side on its one core; and each run is a
-request through the database to the shards.
+
+**Where the third went.** Sampled by the processor's clock on every
+core (`perf -a`) while the first query was asked over and over, after
+the same load. On one server of a core: nine tenths of its core in the
+scan's own work, in the shares the engine's own scan has (above); 6
+parts in a hundred in the checkpoint of the load, still packing its
+pages for the archive while the query was measured; the rest, the
+request, the answers put together and the threads that wait, 4. With
+four servers of a core each: 88 parts in a hundred of every core in
+the scan, and 9 idle, a server whose shard is read waiting for the
+slowest to be read; no checkpoint. None of the three things this
+section first suspected shows: an average asked as a sum and a count
+shares the sum the query asks of the same column, and its count is
+the group's rows, which the scan keeps anyway; a server's shards read
+side by side on its one core and the request through the database are
+in the 4. So a core through the servers read two thirds of the
+engine's scan for three reasons: the scan's own speed, which bounds
+both; on one server, a checkpoint that was not the query's; with four,
+a machine's memory shared by four processes, which costs the engine's
+own scan on four threads a tenth too (above), and the wait for the
+slowest. `what_an_analysis_over_servers_costs` now has the load
+checkpointed before it measures, as data at rest is, and the scan is
+faster (above).
+
+Five runs of `main`'s and five of this, in turn, on the machine of the
+second table above, the same day; `main`'s measure as it was, without
+the checkpoint first:
+
+| | Q1, `main` | Q1, now | for each server, `main` | now | of linear, `main` | now |
+|---|---:|---:|---:|---:|---:|---:|
+| One server, a core | 9.5 to 13.0M | 12.6 to 17.9M | | | | |
+| Two, a core each | 22.9 to 30.8M | 27.4 to 35.8M | 11.4 to 15.4M | 13.7 to 17.9M | 0.92 to 1.23 | 0.82 to 1.09 |
+| Four, a core each | 40.6 to 58.5M | 51.4 to 67.7M | 10.2 to 14.6M | 12.9 to 16.9M | 0.88 to 1.32 | 0.72 to 1.34 |
+| One server, every core | 44.1 to 51.6M | 51.2 to 61.5M | | | | |
+
+| | Q6, `main` | Q6, now | for each server, `main` | now | of linear, `main` | now |
+|---|---:|---:|---:|---:|---:|---:|
+| One server, a core | 11.8 to 14.2M | 18.3 to 19.8M | | | | |
+| Two, a core each | 25.9 to 34.5M | 28.4 to 39.1M | 13.0 to 17.2M | 14.2 to 19.6M | 1.07 to 1.32 | 0.78 to 1.03 |
+| Four, a core each | 46.2 to 56.7M | 54.8 to 77.1M | 11.6 to 14.2M | 13.7 to 19.3M | 0.90 to 1.01 | 0.72 to 1.03 |
+| One server, every core | 47.0 to 59.2M | 54.8 to 66.8M | | | | |
+
+One server of a core now reads the first query at 17.2 to 17.9M in
+four runs of five (12.6 in the other), what the engine's own scan reads
+on a thread there, 16.3 to 18.5M: through a server, nothing of the
+third is left. Four servers read it at 12.9 to 16.9M a core, where
+`main`'s read 10.2 to 14.6M; the middle of five is 0.90 of linear,
+where `main`'s was 0.94, the ratio moving with one server's figure as
+much as with four's. That is still not G6's 20M a core, and not on
+servers of their own. What is left between a core and 20M is the scan:
+half its time is the walk along each row to its eleventh column, past
+the columns the query does not read, and near a fifth is waiting for
+memory, the next leaf's and the page cache's to find it, which with
+columns stored apart would be the query's columns alone (`SCALING.md`, "Open questions", "A row format for scans").
 
 The answers are one answer over one server, two, four and every core,
 but for the rounding of their sums: each shard's tree
 is shaped by the order its rows were written in, eight inserts at a
 time, and so is the order its runs are added in. From one run to the
 next on the same rows, they are the same to the last bit.
+
+### TPC-H's other queries
+
+G6 asks every TPC-H answer to be DuckDB's; seventeen of the twenty-two
+queries are now asked and compared, and the other five are not
+answered yet (`SCALING.md`, section 6, "TPC-H's queries").
+`bench/tpch_tables.py
+generate` writes the benchmark's eight tables as its own generator
+draws them (TPC-H 3.0.1, section 4.2.3: the same keys, domains and
+relations between columns, from a generator of the script's own with a
+fixed seed; money as floats, as above). `tpch_over_servers`
+(`server/tests/cluster.rs`, which says how to run it) loads them into a
+sharded database of four shards on two servers, `orders` and
+`lineitem` split by the order's key and the other six reference tables,
+and asks the seventeen queries section 1's rules allow
+(`SCALING.md`, section 6, "TPC-H's queries"), with the parameters of
+the benchmark's validation run; `bench/tpch_tables.py compare` asks
+DuckDB 2.0.1 the benchmark's SQL of the same tables and compares. At
+scale factor 0.1, 599,562 lines: all seventeen are DuckDB's answers,
+the same rows in the same order, every text, date and integer the
+same, and every float within a part in a billion. With one figure
+changed by a part in a million the script names it and fails. Where
+the benchmark orders by keys two rows may share, both are given one
+more key (`c_custkey` in Q10, `ps_partkey` in Q11, `o_orderkey` in
+Q18), so that there is one order to compare.
+
+Each took 0.01 to 0.6 s there, but Q18, 3.6 s, on the 2.1 GHz machine
+above: the executor's, all but the first and
+sixth, which are the scan's, joining by a lookup for each row. Q11 as
+the benchmark writes it did not finish within the client's minute for
+a statement: the executor works the subquery in its `having` out again
+for each group, though it reads nothing of the group. It is asked in
+two statements, its subquery first. Q16's `not in` a subquery's list
+is asked as a join that leaves those suppliers out; and Q18's `in` the orders of
+large quantities as a `having` over its own groups, each one order,
+where a subquery for each order took 21 s once and more than a minute
+once. Both give the same rows (`SCALING.md`, section 6).
+Q17's and Q22's subqueries, which read rows by a key their table is not
+split by, are each refused.
 
 ### A query over shards that sleep
 

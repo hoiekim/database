@@ -1218,9 +1218,16 @@ to more, the scan answers nothing and the executor adds the rows.
 
 **A leaf at a time, a column at a time.** `Scan::rest_of_leaf` gives
 where each remaining row of the cursor's leaf lies in its page, and
-moves to the next leaf, asking the processor for the one after that:
-a leaf is some hundred lines of memory nothing has touched lately, and
-what is asked for a leaf ahead has arrived when it is read. Leaves are
+moves to the next leaf, finding the one after that (`Cursor::ahead`).
+A row's key is compared with the end of its run only in the leaf that
+holds the end: where a leaf's last key is before it, so is every
+other. A leaf is some hundred lines of memory nothing has touched
+lately, so the scan asks the processor for the leaf ahead while it
+reads the one before, a part before each step of the walk below and
+not all at once: a processor follows only so many such asks, and one
+past them waits until one is done, with nothing else done meanwhile.
+They are asked into the second level of its cache, and the first is
+left to the batch. Leaves are
 read past what a thread keeps at hand for its next lookup
 (`Pages::page_once`; `near.rs`), which a reader of every leaf would
 only fill and empty. The walk along a row, from its first column to
@@ -1231,7 +1238,13 @@ taken for every row of the leaf before the next step, so a column is
 read in a loop that does nothing else, by what it is known to be, and
 by what a row holds there only where that is something else. Numbers
 of several bytes are read eight bytes at once, with no loop
-(`number`). A row's end is asked once, after the last step: every
+(`number`), and up to four integers, dates or timestamps side by side
+that the query steps over are stepped over together, from 32 bytes
+looked at at once (`past_numbers`, on x86-64): a tag and a number's
+last byte are the bytes without their high bit, so four columns end
+at the eighth of those, and the first, third, fifth and seventh must
+each be the column's tag, or those columns are walked one at a time. A
+row's end is asked once, after the last step: every
 column takes a byte at least, so a walk along more columns than a row
 has ends past it.
 

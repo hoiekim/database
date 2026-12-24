@@ -1002,6 +1002,31 @@ key ranges uses every core of one database as well as data split into
   a shard only for a query that matches no row anywhere. Kept per page
   or per layer within a shard, such bounds could spare a scan its
   pages: that is open ("Open questions", "Bounds within a shard").
+- **TPC-H's queries.** With `orders` and `lineitem` split by the
+  order's key and the other six tables reference tables, seventeen of
+  the benchmark's twenty-two queries are within section 1's rules:
+  every join is on the order's key or to a reference table, and each
+  is answered as DuckDB answers it (`PERFORMANCE.md`, "TPC-H's other
+  queries"). Q11 is asked in two statements, its subquery first,
+  because the executor works an uncorrelated subquery in a `having` out
+  again for each group; Q16's `not in` a list of suppliers is a join to
+  the supplier that leaves them out, and Q18's `in` the orders of large
+  quantities a `having` of its own groups, which are each one order:
+  the same rows. The other five are not answered yet, so G6's last
+  part is not met:
+  - **Q17 and Q20** compare a line with the lines of its part, and
+    **Q22** a customer with its orders, in a subquery: rows of every
+    shard by a key the table is not split by. Sent between servers as
+    rows, that would be a shuffle ("Not goals"); answered from what
+    each shard works out for each key, put together where the query
+    was asked, it would not be. Not built: the database refuses such a
+    subquery.
+  - **Q13 and Q15** group the rows that a grouping gave: a table in
+    `from` that is a query, and a view. No query of the protocol does
+    that yet, on one database or on many. Q15's inner query, the
+    revenue of each supplier, a sharded database answers; Q13's joins
+    each customer to its orders, which are on every shard, by a key
+    `orders` is not split by, as Q22 does.
 - **Shards that sleep are read where they are,** from their layers in
   the object store, without being taken up. A query across 10,000
   sleeping tenants does not wake 10,000 shards. Built
@@ -1434,16 +1459,29 @@ under TPC-C then hold 0.94 of CockroachDB's bytes for the same
 warehouses, where they held 1.43 times (`PERFORMANCE.md`, "A sharded
 database on three servers"), which is G5's disk. Shards are skipped
 by the shard key (section 6), not by each column's bounds. TPC-H's
-first and sixth queries are answered as DuckDB answers them; the other
-twenty join tables the benchmark does not make, and are not compared.
-The total over servers, as far as one machine of four cores shows it,
-four servers each held to a core of its own (`PERFORMANCE.md`, "A query
-over the servers of a sharded database"): 39.7 to 47.7M rows a second
-on the first query, 0.72 to 1.06 of four times one such server, 0.86 in
-the middle of five runs, where G6 asks 0.8; but 9.9 to 11.9M for each
-core, about half of G6's 20M, the engine's own scan reading 15.6M on a
-core that day. And shards that sleep are read where they lie, from
-their pages in the archive, and taken up only when read again within
+eight tables are made, `orders` and `lineitem` split by the order's
+key, and seventeen of its twenty-two queries, those within section
+1's rules, are answered as DuckDB answers them; the other five are not
+answered yet (section 6, "TPC-H's queries"; `PERFORMANCE.md`, "TPC-H's
+other queries"). Through the servers a core
+read two thirds of what the engine's scan reads; measured, that was
+not the fan-out but a checkpoint of the load measured beside it, a
+machine's memory shared by every server and the wait for the slowest
+shard, and above all the scan's own speed. The scan is faster: on a
+slower machine than the one above, the first query at 16.3 to 18.5M
+rows a second on a thread, against `main`'s 12.4 to 16.8M; and there
+four servers each held to a core of its own read the first
+query at 51.4 to 67.7M rows a second, 12.9 to 16.9M a core, against
+`main`'s 10.2 to 14.6M; one server of a core reads it at what the
+engine's own scan reads on a thread, 17.2 to 17.9M in four runs of
+five; 0.90 of linear in the middle of five runs, where G6 asks 0.8
+(`PERFORMANCE.md`, "A query over the servers of a sharded database").
+So G6's 20M a core is not met through the servers on that machine, and
+was not measured on servers of their own. What is left is the scan's:
+half of it the walk along each row past the columns a query does not
+read, which is the open question of a row format for scans. And
+shards that sleep are read where they lie, from their pages in the
+archive, and taken up only when read again within
 the time a server keeps a database nobody uses (section 6): a count
 over 64 sleeping shards in 35 to 41 ms and about 790 requests of the
 stand-in store, with none taken up, against 306 to 330 ms and 3,074
@@ -1623,7 +1661,14 @@ What they say now stays true until the phase that changes it:
   file that is not pages at their places.
 - **A row format for scans**: columns stored apart, for data no longer
   written, against the measured gap to Parquet (848 MB against 146 MB
-  with zstd).
+  with zstd). Measured for G6: half of what a core spends on TPC-H's
+  first query is the walk along each row past the columns the query
+  does not read, and near a fifth waiting for memory, a leaf's and the
+  page cache's; a core reads the first query at 12.6 to 17.9M rows a
+  second through the servers on a 2.1 GHz machine, where G6 asks 20M
+  (`PERFORMANCE.md`, "A query over the servers of a sharded
+  database"). Columns apart would leave the walk and most of that
+  memory out.
 - **Bounds within a shard:** the least and greatest value of each
   column, per page or per layer, so that a scan under a filter leaves
   out pages that cannot match. They skip nothing across shards, which

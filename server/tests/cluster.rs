@@ -3929,6 +3929,10 @@ async fn analysis_over(servers: usize, pinned: bool, rows: i64) -> DbResult<([f6
     while let Some(sent) = sending.join_next().await {
         sent.expect("it ran")?;
     }
+    // The rows are on disk and in the archive before anything is
+    // measured: else what a checkpoint of them packs for the archive
+    // takes a part of the core the query runs on.
+    h.admin().checkpoint().await?;
     println!("{servers} servers{}: {rows} rows written in {:.1} s", if pinned { ", a core each" } else { "" }, began.elapsed().as_secs_f64());
     let held = ports.iter().map(|port| (0..SHARDS).filter(|shard| catalog.read(&format!("h--{shard}")).unwrap().is_some_and(|record| record.node == format!("127.0.0.1:{port}"))).count()).collect();
     let mut rates = [0.0; 2];
@@ -3990,6 +3994,479 @@ async fn what_an_analysis_over_servers_costs() -> DbResult<()> {
     let (rates, held, theirs) = analysis_over(1, false, rows).await?;
     assert!(same_but_for_rounding(&theirs, &answers), "the same answers on every core");
     println!("| 1, every core | {held:?} | {:.1}M | | | {:.1}M | | |", rates[0] / 1e6, rates[1] / 1e6);
+    Ok(())
+}
+
+// ------------------------------------------------- TPC-H, every table
+
+/// TPC-H's tables as `bench/tpch_tables.py` writes them: each with its
+/// columns, its primary key and its shard key. `orders` and `lineitem`
+/// are split by the order's key, and the rest are reference tables,
+/// copied to every shard (`docs/SCALING.md`, section 1).
+fn tpch_tables() -> Vec<(TableDef, Vec<&'static str>)> {
+    use Type::*;
+    // A table's name, its columns, its primary key and its shard key.
+    type Shape = (&'static str, &'static [(&'static str, Type)], &'static [&'static str], &'static [&'static str]);
+    let tables: [Shape; 8] = [
+        ("region", &[("r_regionkey", Int), ("r_name", Text), ("r_comment", Text)], &["r_regionkey"], &[]),
+        ("nation", &[("n_nationkey", Int), ("n_name", Text), ("n_regionkey", Int), ("n_comment", Text)], &["n_nationkey"], &[]),
+        ("supplier", &[("s_suppkey", Int), ("s_name", Text), ("s_address", Text), ("s_nationkey", Int), ("s_phone", Text), ("s_acctbal", Float), ("s_comment", Text)], &["s_suppkey"], &[]),
+        ("part", &[("p_partkey", Int), ("p_name", Text), ("p_mfgr", Text), ("p_brand", Text), ("p_type", Text), ("p_size", Int), ("p_container", Text), ("p_retailprice", Float), ("p_comment", Text)], &["p_partkey"], &[]),
+        ("partsupp", &[("ps_partkey", Int), ("ps_suppkey", Int), ("ps_availqty", Int), ("ps_supplycost", Float), ("ps_comment", Text)], &["ps_partkey", "ps_suppkey"], &[]),
+        ("customer", &[("c_custkey", Int), ("c_name", Text), ("c_address", Text), ("c_nationkey", Int), ("c_phone", Text), ("c_acctbal", Float), ("c_mktsegment", Text), ("c_comment", Text)], &["c_custkey"], &[]),
+        ("orders", &[("o_orderkey", Int), ("o_custkey", Int), ("o_orderstatus", Text), ("o_totalprice", Float), ("o_orderdate", Date), ("o_orderpriority", Text), ("o_clerk", Text), ("o_shippriority", Int), ("o_comment", Text)], &["o_orderkey"], &["o_orderkey"]),
+        (
+            "lineitem",
+            &[
+                ("l_orderkey", Int),
+                ("l_partkey", Int),
+                ("l_suppkey", Int),
+                ("l_linenumber", Int),
+                ("l_quantity", Float),
+                ("l_extendedprice", Float),
+                ("l_discount", Float),
+                ("l_tax", Float),
+                ("l_returnflag", Text),
+                ("l_linestatus", Text),
+                ("l_shipdate", Date),
+                ("l_commitdate", Date),
+                ("l_receiptdate", Date),
+                ("l_shipinstruct", Text),
+                ("l_shipmode", Text),
+                ("l_comment", Text),
+            ],
+            &["l_orderkey", "l_linenumber"],
+            &["l_orderkey"],
+        ),
+    ];
+    tables
+        .into_iter()
+        .map(|(name, columns, key, shard)| (columns.iter().fold(TableDef::new(name), |def, (column, ty)| def.column(ColumnDef::new(column, ty.clone()))).primary_key(key.iter().copied()), shard.to_vec()))
+        .collect()
+}
+
+/// A day as the engine keeps it: days since 1970, from `yyyy-mm-dd`.
+fn day(text: &str) -> i32 {
+    let mut parts = text.split('-').map(|part| part.parse::<i64>().expect("a date's numbers"));
+    let (y, m, d) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+    // Days from civil, counting years from March.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let of_era = y - era * 400;
+    let of_year = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    (era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468) as i32
+}
+
+fn date(text: &str) -> Value {
+    Value::Date(day(text))
+}
+
+/// `date_part('year', e)`.
+fn year(e: Expr) -> Expr {
+    call(Func::DatePart, [val("year"), e])
+}
+
+/// What a line came to after its discount.
+fn revenue() -> Expr {
+    col("l_extendedprice").mul(val(1).sub(col("l_discount")))
+}
+
+/// A table, joined by its key from columns read so far.
+fn by_key(table: &str, key: &[&str]) -> Query {
+    Query::table(table).key(key.iter().map(|column| col(column)))
+}
+
+/// A nation and its region, from a column of nation keys, the region
+/// named: the joins of Q2, Q5 and Q8.
+fn in_region(q: Query, nation: &str, of: &str, region: &str) -> Query {
+    let alias = format!("{of}_region");
+    q.join(Query::table("nation").alias(of).key([col(nation)])).join(Query::table("region").alias(&alias).key([col(&format!("{of}.n_regionkey"))]).filter(col(&format!("{alias}.r_name")).eq(region)))
+}
+
+/// What German suppliers hold of each part: Q11's rows.
+fn german_parts() -> Query {
+    Query::table("partsupp").alias("ps").planned().join(Query::table("supplier").alias("s").key([col("ps.ps_suppkey")])).join(Query::table("nation").alias("n").key([col("s.s_nationkey")]).filter(col("n.n_name").eq("GERMANY")))
+}
+
+fn stock_value() -> Expr {
+    col("ps.ps_supplycost").mul(col("ps.ps_availqty"))
+}
+
+/// TPC-H's queries with the substitution parameters of its validation
+/// run, as `bench/tpch_tables.py` asks DuckDB them: those a sharded
+/// database answers, each with the same columns in the same order.
+/// Where the benchmark orders by keys that two rows may share, a last
+/// key is added to both, so that the order is one.
+///
+/// Q11 is given what its subquery comes to, `german_stock`: the
+/// executor works a subquery out again for each group it tests, though
+/// it reads nothing of the group, and so it took longer than a
+/// statement may. Its answer is the same.
+fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
+    let lines_of = |order: &str| Query::table("lineitem").range(KeyRange::eq([col(order)]));
+    vec![
+        (1, pricing_summary()),
+        (
+            2,
+            in_region(
+                Query::table("part").alias("p").planned().join(Query::table("partsupp").alias("ps").range(KeyRange::eq([col("p.p_partkey")]))).join(by_key("supplier", &["ps.ps_suppkey"]).alias("s")),
+                "s.s_nationkey",
+                "n",
+                "EUROPE",
+            )
+            .filter(col("p.p_size").eq(15).and(col("p.p_type").like("%BRASS")).and(col("ps.ps_supplycost").eq(scalar(
+                in_region(Query::table("partsupp").alias("x").range(KeyRange::eq([col("p.p_partkey")])).join(by_key("supplier", &["x.ps_suppkey"]).alias("xs")), "xs.s_nationkey", "xn", "EUROPE").select("least", min(col("x.ps_supplycost"))),
+            ))))
+            .select("s_acctbal", col("s.s_acctbal"))
+            .select("s_name", col("s.s_name"))
+            .select("n_name", col("n.n_name"))
+            .select("p_partkey", col("p.p_partkey"))
+            .select("p_mfgr", col("p.p_mfgr"))
+            .select("s_address", col("s.s_address"))
+            .select("s_phone", col("s.s_phone"))
+            .select("s_comment", col("s.s_comment"))
+            .order_by(col("s_acctbal").desc())
+            .order_by(col("n_name"))
+            .order_by(col("s_name"))
+            .order_by(col("p_partkey"))
+            .limit(100),
+        ),
+        (
+            3,
+            Query::table("orders")
+                .planned()
+                .filter(col("o_orderdate").lt(date("1995-03-15")))
+                .join(by_key("customer", &["o_custkey"]).filter(col("c_mktsegment").eq("BUILDING")))
+                .join(lines_of("o_orderkey").filter(col("l_shipdate").gt(date("1995-03-15"))))
+                .group_by([col("l_orderkey"), col("o_orderdate"), col("o_shippriority")])
+                .select("l_orderkey", col("l_orderkey"))
+                .select("revenue", sum(revenue()))
+                .select("o_orderdate", col("o_orderdate"))
+                .select("o_shippriority", col("o_shippriority"))
+                .order_by(col("revenue").desc())
+                .order_by(col("o_orderdate"))
+                .limit(10),
+        ),
+        (
+            4,
+            Query::table("orders")
+                .planned()
+                .filter(col("o_orderdate").ge(date("1993-07-01")).and(col("o_orderdate").lt(date("1993-10-01"))).and(exists(lines_of("o_orderkey").filter(col("l_commitdate").lt(col("l_receiptdate"))))))
+                .group_by([col("o_orderpriority")])
+                .select("o_orderpriority", col("o_orderpriority"))
+                .select("order_count", count())
+                .order_by(col("o_orderpriority")),
+        ),
+        (
+            5,
+            in_region(
+                Query::table("orders")
+                    .planned()
+                    .filter(col("o_orderdate").ge(date("1994-01-01")).and(col("o_orderdate").lt(date("1995-01-01"))))
+                    .join(by_key("customer", &["o_custkey"]))
+                    .join(lines_of("o_orderkey"))
+                    .join(by_key("supplier", &["l_suppkey"]).filter(col("s_nationkey").eq(col("c_nationkey")))),
+                "s_nationkey",
+                "n",
+                "ASIA",
+            )
+            .group_by([col("n.n_name")])
+            .select("n_name", col("n.n_name"))
+            .select("revenue", sum(revenue()))
+            .order_by(col("revenue").desc()),
+        ),
+        (6, forecast_revenue()),
+        (
+            7,
+            Query::table("lineitem")
+                .planned()
+                .filter(col("l_shipdate").between(date("1995-01-01"), date("1996-12-31")))
+                .join(by_key("supplier", &["l_suppkey"]))
+                .join(Query::table("nation").alias("n1").key([col("s_nationkey")]).filter(col("n1.n_name").in_list(list([val("FRANCE"), val("GERMANY")]))))
+                .join(by_key("orders", &["l_orderkey"]))
+                .join(by_key("customer", &["o_custkey"]))
+                .join(Query::table("nation").alias("n2").key([col("c_nationkey")]))
+                .filter(any([col("n1.n_name").eq("FRANCE").and(col("n2.n_name").eq("GERMANY")), col("n1.n_name").eq("GERMANY").and(col("n2.n_name").eq("FRANCE"))]))
+                .group_by([col("n1.n_name"), col("n2.n_name"), year(col("l_shipdate"))])
+                .select("supp_nation", col("n1.n_name"))
+                .select("cust_nation", col("n2.n_name"))
+                .select("l_year", year(col("l_shipdate")))
+                .select("revenue", sum(revenue()))
+                .order_by(col("supp_nation"))
+                .order_by(col("cust_nation"))
+                .order_by(col("l_year")),
+        ),
+        (
+            8,
+            in_region(
+                Query::table("lineitem")
+                    .planned()
+                    .join(by_key("part", &["l_partkey"]).filter(col("p_type").eq("ECONOMY ANODIZED STEEL")))
+                    .join(by_key("orders", &["l_orderkey"]).filter(col("o_orderdate").between(date("1995-01-01"), date("1996-12-31"))))
+                    .join(by_key("customer", &["o_custkey"])),
+                "c_nationkey",
+                "n1",
+                "AMERICA",
+            )
+            .join(by_key("supplier", &["l_suppkey"]))
+            .join(Query::table("nation").alias("n2").key([col("s_nationkey")]))
+            .group_by([year(col("o_orderdate"))])
+            .select("o_year", year(col("o_orderdate")))
+            .select("mkt_share", sum(when(col("n2.n_name").eq("BRAZIL"), revenue(), val(0))).div(sum(revenue())))
+            .order_by(col("o_year")),
+        ),
+        (
+            9,
+            Query::table("lineitem")
+                .planned()
+                .join(by_key("part", &["l_partkey"]).filter(col("p_name").like("%green%")))
+                .join(by_key("supplier", &["l_suppkey"]))
+                .join(by_key("partsupp", &["l_partkey", "l_suppkey"]))
+                .join(by_key("orders", &["l_orderkey"]))
+                .join(by_key("nation", &["s_nationkey"]))
+                .group_by([col("n_name"), year(col("o_orderdate"))])
+                .select("nation", col("n_name"))
+                .select("o_year", year(col("o_orderdate")))
+                .select("sum_profit", sum(revenue().sub(col("ps_supplycost").mul(col("l_quantity")))))
+                .order_by(col("nation"))
+                .order_by(col("o_year").desc()),
+        ),
+        (
+            10,
+            Query::table("orders")
+                .planned()
+                .filter(col("o_orderdate").ge(date("1993-10-01")).and(col("o_orderdate").lt(date("1994-01-01"))))
+                .join(by_key("customer", &["o_custkey"]))
+                .join(lines_of("o_orderkey").filter(col("l_returnflag").eq("R")))
+                .join(by_key("nation", &["c_nationkey"]))
+                .group_by([col("c_custkey"), col("c_name"), col("c_acctbal"), col("c_phone"), col("n_name"), col("c_address"), col("c_comment")])
+                .select("c_custkey", col("c_custkey"))
+                .select("c_name", col("c_name"))
+                .select("revenue", sum(revenue()))
+                .select("c_acctbal", col("c_acctbal"))
+                .select("n_name", col("n_name"))
+                .select("c_address", col("c_address"))
+                .select("c_phone", col("c_phone"))
+                .select("c_comment", col("c_comment"))
+                .order_by(col("revenue").desc())
+                .order_by(col("c_custkey"))
+                .limit(20),
+        ),
+        (11, german_parts().group_by([col("ps.ps_partkey")]).having(sum(stock_value()).gt(german_stock * 0.0001)).select("ps_partkey", col("ps.ps_partkey")).select("value", sum(stock_value())).order_by(col("value").desc()).order_by(col("ps_partkey"))),
+        (
+            12,
+            Query::table("lineitem")
+                .planned()
+                .filter(col("l_shipmode").in_list(list([val("MAIL"), val("SHIP")])).and(col("l_commitdate").lt(col("l_receiptdate"))).and(col("l_shipdate").lt(col("l_commitdate"))).and(col("l_receiptdate").ge(date("1994-01-01"))).and(col("l_receiptdate").lt(date("1995-01-01"))))
+                .join(by_key("orders", &["l_orderkey"]))
+                .group_by([col("l_shipmode")])
+                .select("l_shipmode", col("l_shipmode"))
+                .select("high_line_count", sum(when(col("o_orderpriority").in_list(list([val("1-URGENT"), val("2-HIGH")])), val(1), val(0))))
+                .select("low_line_count", sum(when(col("o_orderpriority").not_in_list(list([val("1-URGENT"), val("2-HIGH")])), val(1), val(0))))
+                .order_by(col("l_shipmode")),
+        ),
+        (
+            14,
+            Query::table("lineitem")
+                .planned()
+                .filter(col("l_shipdate").ge(date("1995-09-01")).and(col("l_shipdate").lt(date("1995-10-01"))))
+                .join(by_key("part", &["l_partkey"]))
+                .select("promo_revenue", val(100.0).mul(sum(when(col("p_type").like("PROMO%"), revenue(), val(0)))).div(sum(revenue()))),
+        ),
+        (
+            16,
+            Query::table("partsupp")
+                .planned()
+                .join(by_key("part", &["ps_partkey"]).filter(col("p_brand").ne("Brand#45").and(col("p_type").not_like("MEDIUM POLISHED%")).and(col("p_size").in_list(list([49, 14, 23, 45, 19, 3, 36, 9].map(val))))))
+                // `ps_suppkey not in` the suppliers with complaints: each
+                // is a supplier, so the same rows as a join that leaves
+                // those out.
+                .join(by_key("supplier", &["ps_suppkey"]).filter(col("s_comment").not_like("%Customer%Complaints%")))
+                .group_by([col("p_brand"), col("p_type"), col("p_size")])
+                .select("p_brand", col("p_brand"))
+                .select("p_type", col("p_type"))
+                .select("p_size", col("p_size"))
+                .select("supplier_cnt", Expr::Agg { func: AggFunc::Count, arg: Some(Box::new(col("ps_suppkey"))), filter: None, distinct: true })
+                .order_by(col("supplier_cnt").desc())
+                .order_by(col("p_brand"))
+                .order_by(col("p_type"))
+                .order_by(col("p_size")),
+        ),
+        (
+            18,
+            Query::table("orders")
+                .planned()
+                .join(by_key("customer", &["o_custkey"]))
+                .join(lines_of("o_orderkey"))
+                .group_by([col("c_name"), col("c_custkey"), col("o_orderkey"), col("o_orderdate"), col("o_totalprice")])
+                // `o_orderkey in` the orders whose lines' quantities come
+                // to more than 300: a group is one order's lines, so the
+                // same orders as this.
+                .having(sum(col("l_quantity")).gt(300))
+                .select("c_name", col("c_name"))
+                .select("c_custkey", col("c_custkey"))
+                .select("o_orderkey", col("o_orderkey"))
+                .select("o_orderdate", col("o_orderdate"))
+                .select("o_totalprice", col("o_totalprice"))
+                .select("quantity", sum(col("l_quantity")))
+                .order_by(col("o_totalprice").desc())
+                .order_by(col("o_orderdate"))
+                .order_by(col("o_orderkey"))
+                .limit(100),
+        ),
+        (
+            19,
+            Query::table("lineitem")
+                .planned()
+                .filter(col("l_shipmode").in_list(list([val("AIR"), val("AIR REG")])).and(col("l_shipinstruct").eq("DELIVER IN PERSON")))
+                .join(by_key("part", &["l_partkey"]))
+                .filter(any([("Brand#12", "SM", 1, 5), ("Brand#23", "MED", 10, 10), ("Brand#34", "LG", 20, 15)].map(|(brand, size, least, most)| {
+                    let containers = match size {
+                        "MED" => ["BAG", "BOX", "PKG", "PACK"],
+                        _ => ["CASE", "BOX", "PACK", "PKG"],
+                    };
+                    col("p_brand")
+                        .eq(brand)
+                        .and(col("p_container").in_list(list(containers.map(|c| val(format!("{size} {c}"))))))
+                        .and(col("l_quantity").ge(least))
+                        .and(col("l_quantity").le(least + 10))
+                        .and(col("p_size").between(1, most))
+                })))
+                .select("revenue", sum(revenue())),
+        ),
+        (
+            21,
+            Query::table("lineitem")
+                .alias("l1")
+                .planned()
+                .filter(col("l1.l_receiptdate").gt(col("l1.l_commitdate")))
+                .join(by_key("supplier", &["l1.l_suppkey"]))
+                .join(by_key("nation", &["s_nationkey"]).filter(col("n_name").eq("SAUDI ARABIA")))
+                .join(by_key("orders", &["l1.l_orderkey"]).filter(col("o_orderstatus").eq("F")))
+                .filter(
+                    exists(Query::table("lineitem").alias("l2").range(KeyRange::eq([col("l1.l_orderkey")])).filter(col("l2.l_suppkey").ne(col("l1.l_suppkey"))))
+                        .and(exists(Query::table("lineitem").alias("l3").range(KeyRange::eq([col("l1.l_orderkey")])).filter(col("l3.l_suppkey").ne(col("l1.l_suppkey")).and(col("l3.l_receiptdate").gt(col("l3.l_commitdate"))))).not()),
+                )
+                .group_by([col("s_name")])
+                .select("s_name", col("s_name"))
+                .select("numwait", count())
+                .order_by(col("numwait").desc())
+                .order_by(col("s_name"))
+                .limit(100),
+        ),
+    ]
+}
+
+/// Not a check that runs by itself: TPC-H's queries over its eight
+/// tables, as `bench/tpch_tables.py generate` wrote them to `TPCH_DIR`,
+/// in a sharded database of four shards on two servers, `orders` and
+/// `lineitem` split by the order's key and the rest reference tables.
+/// Writes each answer to `TPCH_DIR/answers/qN.tsv`, which `bench/
+/// tpch_tables.py compare` compares with DuckDB's (G6 of
+/// `docs/SCALING.md`):
+///
+/// `python3 bench/tpch_tables.py generate /tmp/tpch 0.1`
+/// `TPCH_DIR=/tmp/tpch cargo test --release -p hoie-database --features cluster --test cluster tpch_over_servers -- --ignored --nocapture`
+/// `python3 bench/tpch_tables.py compare /tmp/tpch`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "reads tables written for a comparison with DuckDB, run by hand"]
+async fn tpch_over_servers() -> DbResult<()> {
+    use std::time::Instant;
+    const SHARDS: u32 = 4;
+    let dir = std::path::PathBuf::from(std::env::var("TPCH_DIR").expect("TPCH_DIR: where bench/tpch_tables.py wrote the tables"));
+    let shared = Shared::new();
+    let dirs: Vec<TempDir> = (0..2).map(|_| TempDir::new()).collect();
+    let mut running = Vec::new();
+    for dir in &dirs {
+        running.push(Process::pinned(&shared, dir.path(), free_port(), None).await);
+    }
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("h", PASSWORD, SHARDS).await?;
+    let h = Client::connect_url(&format!("{}?pool={}", url(&router, "h"), SHARDS * 4)).await?;
+    let began = Instant::now();
+    for (def, shard) in tpch_tables() {
+        let (name, columns) = (def.name.clone(), def.columns.clone());
+        if shard.is_empty() {
+            h.create_reference_table(def).await?;
+        } else {
+            h.create_sharded_table(def, shard.iter().copied()).await?;
+        }
+        let text = std::fs::read_to_string(dir.join(format!("{name}.tbl"))).expect("a table bench/tpch_tables.py wrote");
+        let rows = text.lines().map(|line| {
+            line.split('|')
+                .zip(&columns)
+                .map(|(field, column)| match column.ty {
+                    Type::Int => Value::Int(field.parse().expect("an integer")),
+                    Type::Float => Value::Float(field.parse().expect("a number")),
+                    Type::Date => date(field),
+                    _ => Value::Text(field.to_string()),
+                })
+                .collect::<Vec<Value>>()
+        });
+        let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+        // A split table's rows in inserts of their own shard, which go
+        // straight to it; a reference table's to every shard at once.
+        let mut each: Vec<Vec<Vec<Value>>> = vec![Vec::new(); SHARDS as usize];
+        let mut sending = tokio::task::JoinSet::new();
+        let mut rows = rows.peekable();
+        while let Some(row) = rows.next() {
+            let at = if shard.is_empty() { 0 } else { hoie_database::shard_of(&row[..1], SHARDS) as usize };
+            each[at].push(row);
+            let last = rows.peek().is_none();
+            for pending in each.iter_mut().filter(|pending| pending.len() == 2_000 || (last && !pending.is_empty())) {
+                let insert = std::mem::take(pending).into_iter().fold(Insert::into(&name).columns(&names), |insert, row| insert.values(row));
+                let h = h.clone();
+                sending.spawn(async move { h.insert(insert).await.map(|_| ()) });
+                while sending.len() >= if shard.is_empty() { 1 } else { 8 } {
+                    sending.join_next().await.expect("one is sent").expect("it ran")?;
+                }
+            }
+        }
+        while let Some(sent) = sending.join_next().await {
+            sent.expect("it ran")?;
+        }
+    }
+    h.admin().checkpoint().await?;
+    println!("TPC-H's tables written in {:.1} s", began.elapsed().as_secs_f64());
+    let answers = dir.join("answers");
+    std::fs::create_dir_all(&answers).unwrap();
+    let text = |value: &Value| match value {
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => format!("{f:?}"),
+        Value::Date(d) => d.to_string(),
+        Value::Text(t) => t.to_string(),
+        Value::Null => String::new(),
+        other => panic!("no text for {other:?}"),
+    };
+    let german_stock = match h.query(german_parts().select("all", sum(stock_value()))).await?.iter().next().map(|row| row.values()[0].clone()) {
+        Some(Value::Float(all)) => all,
+        other => panic!("Q11's subquery came to {other:?}"),
+    };
+    for (n, q) in tpch_queries(german_stock) {
+        let began = Instant::now();
+        let answer = h.query(q).await.map_err(|e| DbError::new(e.code, format!("Q{n}: {}", e.message)))?;
+        let mut out = answer.columns().join("\t") + "\n";
+        for row in answer.iter() {
+            out += &row.values().iter().map(text).collect::<Vec<_>>().join("\t");
+            out.push('\n');
+        }
+        std::fs::write(answers.join(format!("q{n}.tsv")), out).unwrap();
+        println!("Q{n}: {} rows in {:.2} s", answer.len(), began.elapsed().as_secs_f64());
+    }
+    // Q17 and Q20 read the lines of a part, and Q22 the orders of a
+    // customer, in a subquery: rows of every shard, by a key the table
+    // is not split by. Each is refused, as section 1 says.
+    let small_quantity = Query::table("lineitem")
+        .alias("l")
+        .planned()
+        .join(by_key("part", &["l.l_partkey"]).filter(col("p_brand").eq("Brand#23").and(col("p_container").eq("MED BOX"))))
+        .filter(col("l.l_quantity").lt(scalar(Query::table("lineitem").alias("x").planned().filter(col("x.l_partkey").eq(col("l.l_partkey"))).select("q", val(0.2).mul(avg(col("x.l_quantity")))))))
+        .select("avg_yearly", sum(col("l.l_extendedprice")).div(7.0));
+    let no_orders = Query::table("customer").alias("c").planned().filter(exists(Query::table("orders").planned().filter(col("o_custkey").eq(col("c.c_custkey")))).not()).select("numcust", count());
+    for (n, q) in [(17, small_quantity), (22, no_orders)] {
+        let refused = h.query(q).await.expect_err("a subquery by a key the table is not split by");
+        assert_eq!(refused.code, ErrorCode::InvalidRequest, "Q{n}: {refused:?}");
+    }
     Ok(())
 }
 
