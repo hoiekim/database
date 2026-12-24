@@ -2275,6 +2275,14 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
             break by_server;
         }
     };
+    // The sooner the servers have got here, the fewer rows were written
+    // on the way: the rest, for the check of them all below, are waited
+    // for.
+    let began = std::time::Instant::now();
+    while answered.lock().unwrap().len() <= 1_000 {
+        assert!(began.elapsed() < Duration::from_secs(60), "nine writers were answered {} rows, a minute after the shards were spread", answered.lock().unwrap().len());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     stop.store(true, Ordering::Relaxed);
     for writer in writing {
         writer.await.unwrap();
