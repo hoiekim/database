@@ -2387,7 +2387,6 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     assert_eq!(column::<i64>(&read, "price"), [7]);
     // Over every shard a query may join a reference table, or a table
     // split by the same key on that key: each shard has what it needs.
-    // What would read another shard's rows is refused, not half read.
     let priced = shop.query(Query::table("orders").planned().join(Query::table("items").alias("i").key([col("item")])).select("customer", col("customer")).select("price", Expr::Column(Some("i".into()), "price".into())).order_by(col("customer").desc()).order_by(col("n")).limit(3)).await?;
     assert_eq!((column::<i64>(&priced, "customer"), column::<i64>(&priced, "price")), (vec![40, 39, 38], vec![7, 7, 7]));
     let first = |column: &str| Expr::Column(Some("a".into()), column.into());
@@ -2402,11 +2401,13 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     let counted = shop.batch(Batch::new().add(Query::table("orders").planned().select("n", count())).add(Query::table("orders").key([7, 1]))).await?;
     assert_eq!((column::<i64>(&counted[0], "n"), counted[1].len()), (vec![60], 1));
     let others = scalar(Query::table("orders").key([7, 1]).columns(["item"]));
-    for refused in [shop.query(Query::table("orders").planned().filter(col("item").eq(others.clone()))).await.map(|_| ()), shop.update(Update::table("orders").planned().filter(col("n").eq(1)).set("item", others)).await.map(|_| ())] {
-        let refused = refused.unwrap_err();
-        assert_eq!(refused.code, ErrorCode::InvalidRequest);
-        assert!(refused.message.contains("another shard"), "{refused}");
-    }
+    // A query's own inner query is answered first; a write's is not.
+    let item = column::<i64>(&shop.query(Query::table("orders").key([7, 1])).await?, "item")[0];
+    let same = shop.query(Query::table("orders").planned().filter(col("item").eq(item))).await?.len();
+    assert_eq!(shop.query(Query::table("orders").planned().filter(col("item").eq(others.clone()))).await?.len(), same);
+    let refused = shop.update(Update::table("orders").planned().filter(col("n").eq(1)).set("item", others)).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("another shard"), "{refused}");
 
     // A write that names no key is made on every shard, at once.
     let dearer = shop.update(Update::table("orders").planned().filter(col("n").eq(2)).set("quantity", col("quantity") + 1)).await?;
