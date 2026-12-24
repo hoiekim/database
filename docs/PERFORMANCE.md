@@ -3450,31 +3450,33 @@ machine, not the number of writers, sets that rate.
 ### A transaction across shards in each client
 
 Every client runs a transaction of a sharded database on its shards
-itself, as the Rust client did first: it begins the transaction on each
+itself, as the Rust client did first. It begins the transaction on each
 shard a statement comes to, with that statement in the same round trip
-(`Shard::BeginWith`, protocol version 12), sends each later statement
-straight there, and commits on one shard there or, on several, seals
-every part at once (`Shard::Seal`) and asks the database to commit them
-(`Shard::Commit`). Before, the TypeScript, Python, Go, Java, C# and C++
-clients sent every statement of a transaction to the server they were
-connected to, which did all that on their behalf over connections of
-its own; the Rust client began each shard in a round trip of its own
-and sealed the shards one after another.
+(`Shard::BeginWith`, protocol version 12), and the shard's answer gives
+it the ticket its part will be sealed under. It sends each later
+statement straight there. It commits on one shard there or, on several,
+sends the seals (`Shard::Seal`) and the commit that names their tickets
+(`Shard::Commit`) at once: a shard brought the commit before its seal
+waits for the seal. Before, the TypeScript, Python, Go, Java, C# and
+C++ clients sent every statement of a transaction to the server they
+were connected to, which did all that on their behalf over connections
+of its own; the Rust client began each shard in a round trip of its
+own, and sealed the shards one after another before the commit.
 
-`bench/clients/across.py` measured it: each client of `main`, against a
-server built from `main`, and the same client with this change, against
-a server built with it; one connection, 2,000 transactions one after
-another after 300 to warm up, five rounds taken in turn and the middle
+`bench/clients/across.py` measured it: each client of `main` against a
+server built from `main`, and the same client with this change against
+a server built with it. One connection, 2,000 transactions one after
+another after 300 to warm up, nine rounds taken in turn and the middle
 given. Two shapes: one that reads two accounts in two shards and writes
 both, and one that reads and writes one account. Swift was not measured
 (no toolchain on the machine); it sends the same requests. The machine
-is the 4-core one of "Against rqlite", with the servers, the router and
-the client on its cores, release builds, `DATABASE_BALANCE_SECONDS=0` so
-that no shard moved during a round.
+is a 4-core one with the servers, the router and the client on its
+cores, release builds, `DATABASE_BALANCE_SECONDS=0` so that no shard
+moved during a round.
 
 ```sh
-python3 bench/clients/across.py --server target/release/database --server-of before=<main's server> --checkout before=<main> --checkout after=. --rounds 5
-python3 bench/clients/across.py --server target/release/database --server-of before=<main's server> --checkout before=<main> --checkout after=. --rounds 5 --servers 2
+python3 bench/clients/across.py --server target/release/database --server-of before=<main's server> --checkout before=<main> --checkout after=. --rounds 9
+python3 bench/clients/across.py --server target/release/database --server-of before=<main's server> --checkout before=<main> --checkout after=. --rounds 9 --servers 2
 ```
 
 One server with all four shards, the client connected to it: the median
@@ -3482,13 +3484,13 @@ of a transaction, before → after, and the CPU the server spent on one.
 
 | Client | two shards | its server | one shard | its server |
 |---|---:|---:|---:|---:|
-| Rust | 1,486 → 1,396 µs (0.94) | 1,313 → 1,335 µs | 230 → 200 µs | 117 → 109 µs |
-| TypeScript | 1,811 → 1,924 µs (1.06) | 1,543 → 1,504 µs | 381 → 371 µs | 191 → 143 µs |
-| Python | 1,887 → 2,092 µs (1.11) | 1,522 → 1,543 µs | 412 → 369 µs | 183 → 122 µs |
-| Go | 1,792 → 1,887 µs (1.05) | 1,617 → 1,609 µs | 328 → 257 µs | 183 → 122 µs |
-| Java | 1,490 → 1,490 µs (1.00) | 1,378 → 1,352 µs | 307 → 274 µs | 183 → 135 µs |
-| C# | 1,712 → 1,704 µs (1.00) | 1,400 → 1,365 µs | 450 → 416 µs | 196 → 139 µs |
-| C++ | 1,499 → 1,538 µs (1.03) | 1,422 → 1,430 µs | 280 → 216 µs | 174 → 113 µs |
+| Rust | 3,099 → 2,831 µs (0.91) | 2,404 → 2,404 µs | 451 → 374 µs (0.83) | 213 → 191 µs |
+| TypeScript | 3,652 → 3,482 µs (0.95) | 2,600 → 2,461 µs | 822 → 798 µs (0.97) | 339 → 252 µs |
+| Python | 3,427 → 3,510 µs (1.02) | 2,409 → 2,326 µs | 752 → 882 µs (1.17) | 304 → 265 µs |
+| Go | 2,838 → 2,843 µs (1.00) | 2,257 → 2,209 µs | 576 → 504 µs (0.88) | 304 → 217 µs |
+| Java | 3,178 → 3,087 µs (0.97) | 2,474 → 2,487 µs | 655 → 552 µs (0.84) | 352 → 235 µs |
+| C# | 3,734 → 2,931 µs (0.78) | 2,487 → 2,148 µs | 646 → 549 µs (0.85) | 283 → 200 µs |
+| C++ | 2,207 → 2,303 µs (1.04) | 1,896 → 1,952 µs | 352 → 258 µs (0.73) | 196 → 130 µs |
 
 Two servers behind a router, the shards spread over them, the client
 connected through the router: the same, the CPU that of both servers
@@ -3496,45 +3498,42 @@ and the router.
 
 | Client | two shards | the servers | one shard | the servers |
 |---|---:|---:|---:|---:|
-| Rust | 2,084 → 1,922 µs (0.92) | 1,874 → 1,813 µs | 396 → 317 µs | 274 → 222 µs |
-| TypeScript | 2,025 → 2,158 µs (1.07) | 1,752 → 1,778 µs | 620 → 483 µs | 457 → 265 µs |
-| Python | 2,043 → 2,110 µs (1.03) | 1,670 → 1,643 µs | 497 → 456 µs | 278 → 226 µs |
-| Go | 2,134 → 1,915 µs (0.90) | 1,930 → 1,700 µs | 436 → 382 µs | 317 → 226 µs |
-| Java | 1,756 → 1,699 µs (0.97) | 1,665 → 1,561 µs | 549 → 404 µs | 457 → 248 µs |
-| C# | 1,989 → 1,906 µs (0.96) | 1,613 → 1,552 µs | 656 → 512 µs | 417 → 222 µs |
-| C++ | 1,679 → 1,671 µs (1.00) | 1,574 → 1,596 µs | 392 → 326 µs | 278 → 217 µs |
+| Rust | 3,130 → 2,602 µs (0.83) | 2,513 → 2,300 µs | 517 → 410 µs (0.79) | 317 → 278 µs |
+| TypeScript | 4,944 → 3,917 µs (0.79) | 3,391 → 2,778 µs | 1,908 → 1,695 µs (0.89) | 809 → 574 µs |
+| Python | 5,035 → 4,544 µs (0.90) | 3,330 → 2,991 µs | 1,882 → 1,735 µs (0.92) | 878 → 596 µs |
+| Go | 4,300 → 3,326 µs (0.77) | 3,270 → 2,600 µs | 1,006 → 685 µs (0.68) | 652 → 378 µs |
+| Java | 4,727 → 3,692 µs (0.78) | 3,657 → 3,013 µs | 1,412 → 1,172 µs (0.83) | 852 → 539 µs |
+| C# | 5,278 → 4,192 µs (0.79) | 3,609 → 2,991 µs | 1,450 → 1,142 µs (0.79) | 761 → 457 µs |
+| C++ | 4,552 → 3,418 µs (0.75) | 3,565 → 2,874 µs | 1,228 → 659 µs (0.54) | 787 → 396 µs |
 
-**On one shard** a transaction now costs what it costs on any
-database, in one round trip less than before: the begin goes with its
-first statement. Its server spends a quarter to a third less on it with
-one server (Rust, which began a shard in its own round trip before,
-0.93 of it), and the servers a fifth to a half less with two; it takes
-0.74 to 0.97 of the time.
+**These figures move from run to run.** The machine is shared, and its
+speed changed by up to a half between runs; within a run the two sides
+take turns, and their ratio is what to read. Two copies of this change
+in one run, the Python client with one server, took 4,934 and 4,672 µs
+on two shards: a twentieth apart for the same code. Over the other runs
+of this change on the same machine, nine rounds or five, the two-shard
+ratio with one server was 0.90 to 0.98 for Rust, 0.89 to 0.96 for
+TypeScript, 0.92 to 1.09 for Python, 0.95 to 1.04 for Go, 0.96 to 0.97
+for Java, 0.89 to 0.92 for C# and 0.85 to 1.04 for C++; Python's one
+shard 0.87 to 1.00, against 1.17 above.
 
-**On two shards** the client makes six round trips one after another,
-where the server that carried the transaction made five for it: the
-two statements on each shard, the first of each with its shard's
-begin, the seals of both at once, and the commit. Before this change it
-made nine. The servers spend about what they did (0.94 to 1.02 of it,
-0.88 for Go with two servers). Where a client's own round trip is cheap
-the transaction now takes no longer than it did: Rust 0.92 to 0.94,
-Java, C# and C++ 0.96 to 1.03, and Go 0.90 with two servers. The sixth
-round trip, the seals, must come back before the commit can go, since
-the commit names their tickets; it is the one the server used to make
-inside its own process, and a client that spends more of its own time on
-each round trip pays it: Python 1.11 with one server and 1.03 with two,
-TypeScript 1.06 and 1.07, Go 1.05 with one. These figures move by about
-a twentieth from run to run: other runs on the same machine gave
-TypeScript 0.99 and 1.01 with one server, Go 1.03, and Python 1.05 to
-1.13, the last before its client read each answer in as few reads as
-the socket allowed (two a frame before, one an answer or less after).
-Python stays above 1.00 with one server in every run.
+**On one shard** a transaction is that shard's, in one round trip less
+than before: the begin goes with its first statement. Its server spends
+a tenth to a third less on it with one server, and the servers an
+eighth to a half less with two.
 
-What would take every client below the old path is the seals sent with
-the commit, in the same round trip: a ticket given out when the shard
-begins, and a shard that waits, while the transaction is still open on
-its connection, for a seal that is on its way. That is a change to how
-a shard runs its part of the order's entry, and is not built.
+**On two shards** the client makes five round trips one after another,
+as the server that carried the transaction made for it before: the two
+statements on each shard, the first of each with its shard's begin, and
+the seals and the commit together. With two servers every client takes
+0.75 to 0.90 of the time, at 0.80 to 0.92 of the servers' CPU: the hop
+through the server the client was connected to is gone. With one server
+that hop cost little, and the client now does what that server did:
+reads the map, sends to three connections where it sent to one, and
+reads three answers where it read one. Where the client's own work on a
+request is cheap that comes to at most what it was, and less; for
+Python, whose own work on a request is the most, it is about even (0.92
+to 1.09 over the runs, 1.02 above).
 
 ### A server added under load
 
