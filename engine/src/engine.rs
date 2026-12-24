@@ -847,8 +847,15 @@ impl Engine {
             let (from, of, upto) = (archive.clone(), history.to_string(), pages.generation);
             cached.read_from_opened(Box::new(move || Pages::open(&from, &of, Some(upto))), pages.clone());
             cached.forget_all(u64::from(pages.pages))?;
-            // The header is the first of it here.
+            // The header is the first of it here. Its checkpoint may have
+            // an earlier number than the pages: they are then a base that
+            // an earlier build wrote later, with no commit in between, and
+            // the archive may hold no log file from before the base any
+            // more. The log goes on from the base, and so does this.
             let mut meta = Store::peek(&*cached)?;
+            if meta.wal_gen < pages.generation {
+                meta = Store::renumber(&*cached, pages.generation)?;
+            }
             // The log from there on, file by file: the archive's, where
             // it has the file whole, and else the copy's. With a copy,
             // the archive is listed again now: the server that had the
