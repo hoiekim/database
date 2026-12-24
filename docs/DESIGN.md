@@ -2530,7 +2530,13 @@ looks in a row it was past what splits a shard (`DATABASE_SPLIT_MB`,
   quiet for twelve looks, waits two looks of its own (the first counts
   no commits), and the sibling is counted as come too from when the
   last begins to arrive (from a store, that can take longer than a
-  look), so that placement does not give it away meanwhile. Nothing is merged within
+  look), so that placement does not give it away meanwhile. And either
+  of two to be merged, quiet for twelve looks, is left by placement
+  wherever it is (`Cluster::to_be_merged`): its pair is about to be
+  given to it, or it to its pair's server, and a server given one of
+  them, having both, would give the other to the giver that now has
+  nothing, and the two go back and forth. A quiet shard is little
+  load to place. Nothing is merged within
   `WAIT_MOST` of the database's map changing, or of the server first
   seeing it (`Growing::maps`): shards just split are quiet while their
   writers wait on another's split or move, and a merge then would undo

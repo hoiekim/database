@@ -612,7 +612,8 @@ or less and commit a quarter of `DATABASE_SPLIT_COMMITS` or less, the
 last for twelve looks in a row, and no sooner than a minute after the
 server saw the database's map change (a split, a merge, or its first
 look at the database); where they are on two servers, the last is given
-to the other's first. `database where` shows the count of
+to the other's first. Two shards that are to be merged, quiet, are not
+moved by placement meanwhile. `database where` shows the count of
 shards and the map's version as they change, and each server's log
 says each split and merge:
 

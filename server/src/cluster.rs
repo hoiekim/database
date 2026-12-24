@@ -570,6 +570,9 @@ pub(crate) struct Cluster {
     /// so that what the servers say they answer, which lags, does not
     /// have a database given back.
     came: Mutex<HashMap<String, std::time::Instant>>,
+    /// The shards here that are one of two to be merged, quiet for long
+    /// enough: placement leaves them, as a merge is to come (`grow`).
+    to_be_merged: Mutex<std::collections::HashSet<String>>,
     stopping: AtomicBool,
     /// Told when this server has one database more or fewer: what it
     /// says of itself in the catalog is then written again (`begin`).
@@ -710,6 +713,7 @@ impl Cluster {
             arriving: Mutex::default(),
             uses: Mutex::new(HashMap::new()),
             came: Mutex::new(HashMap::new()),
+            to_be_merged: Mutex::new(std::collections::HashSet::new()),
             stopping: AtomicBool::new(false),
             changed: Arc::new(tokio::sync::Notify::new()),
             orders: Arc::new(tokio::sync::Notify::new()),
@@ -1431,7 +1435,8 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
             let movable = {
                 let mut came = cluster.came.lock().unwrap();
                 came.retain(|_, at| at.elapsed() < WAIT_MOST);
-                staying(mine, &came)
+                let merging = cluster.to_be_merged.lock().unwrap();
+                staying(mine, &came).into_iter().filter(|(name, _)| !merging.contains(name)).collect::<Vec<_>>()
             };
             gave.retain(|_, (_, _, at)| at.elapsed() < WAIT_MOST);
             let asked: HashMap<String, u64> = movable.iter().cloned().collect();
@@ -1571,9 +1576,19 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
     // placement would otherwise give away for this server having both.
     // From when the last begins to arrive, which from a store can take
     // longer than a look.
+    // And either of two to be merged, quiet here for `QUIET_LOOKS`, is
+    // not given away by placement: its pair is given to its server, or
+    // it to the pair's, to be merged, and a server given the one would
+    // otherwise give away the other it had, for the giver having none.
+    let mut to_be_merged = std::collections::HashSet::new();
     for (database, (_, _, bits)) in &growing.maps {
         let Some((last, sibling, _)) = to_merge(bits) else { continue };
         let (last, sibling) = (database_engine::engine::shard_name(database, last), database_engine::engine::shard_name(database, sibling));
+        for name in [&last, &sibling] {
+            if growing.quiet.get(name).is_some_and(|looks| *looks >= QUIET_LOOKS) {
+                to_be_merged.insert(name.clone());
+            }
+        }
         let mut came = cluster.came.lock().unwrap();
         let coming = cluster.is_arriving(&last) || came.get(&last).is_some_and(|at| at.elapsed() < WAIT_MOST);
         if coming && figures.iter().any(|said| said.name == sibling) {
@@ -1581,6 +1596,7 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
             came.entry(sibling).or_insert(at);
         }
     }
+    *cluster.to_be_merged.lock().unwrap() = to_be_merged;
     for said in &figures {
         let (hot, quiet) = (past(said.bytes, said.commits, split_bytes, split_commits), under(said.bytes, said.commits, split_bytes, split_commits));
         *growing.hot.entry(said.name.clone()).or_default() = if hot { growing.hot.get(&said.name).copied().unwrap_or(0) + 1 } else { 0 };
