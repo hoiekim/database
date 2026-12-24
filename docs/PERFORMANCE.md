@@ -3875,6 +3875,20 @@ much as taking it up cost before. A count of awake shards makes 128
 requests of the store on both builds alike, two for each shard; what
 they are was not looked into here.
 
+Since then a take-up asks the store what it can at once ("In an object
+store"), and a read in place opens a history's layers the same way.
+Three runs of the same test after that change, on the same machine:
+counted where they lie in 42.9 to 49.7 ms with 806 to 816 requests;
+taken up in 295.7 to 332.3 ms with 2,547 to 2,564; awake in 1.4 to 2.1
+ms with 128. So taking the shards up asks a fifth fewer requests and
+takes a little less time, and reading them where they lie asks 2 to 4%
+more and takes a fifth longer here: each history taken up names, in a
+file of its own, the histories under it, and the read asks for that
+file too; and what it opens at once it opens on threads of its own,
+which cost more than they save where the stand-in answers each request
+in the same process. Where each request takes tens of milliseconds the
+opening at once is the faster, which was not measured for this read.
+
 ### Queries at one moment
 
 A batch of queries over several shards reads every shard at one
