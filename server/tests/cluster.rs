@@ -2049,6 +2049,9 @@ static LOAD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 /// step of a split, a merge or a move makes a write wait.
 const ANSWERED_WITHIN: Duration = Duration::from_secs(30);
 
+/// The rows a writer was answered for, each with when.
+type Answered = Arc<Mutex<Vec<(i64, std::time::Instant)>>>;
+
 /// The rows whose insert `noting` was not answered within
 /// `ANSWERED_WITHIN`.
 static UNANSWERED: Mutex<Vec<i64>> = Mutex::new(Vec::new());
@@ -2386,21 +2389,26 @@ async fn what_growing_by_itself_costs() -> DbResult<()> {
 /// catalog in the stand-in store, which answers each request `latency`
 /// late: the server gives one shard to another for its load. With
 /// `copies` 3, by the shard's log (`cluster::hand_over`); with 1,
-/// through the archive. Returns the longest the shard that moved went
-/// without an answered write, from when it moved, and whether it went
-/// by its log; every answered row is checked to be there.
+/// through the archive. With `fourth`, a fourth server is started once
+/// the shards are on the first, under an address before the others', so
+/// that it is the one given a shard, and keeps none of its log yet.
+/// Returns the longest the shard that moved went without an answered
+/// write, from a second before it moved, and whether it went by its log;
+/// every answered row is checked to be there.
 #[cfg(feature = "objects")]
-async fn moved(copies: u8, latency: u64) -> DbResult<(Duration, bool)> {
+async fn moved(copies: u8, latency: u64, fourth: bool) -> DbResult<(Duration, bool)> {
     use std::time::Instant;
     let mut shared = Shared::new();
     (shared.balance, shared.copies) = (Duration::from_millis(250), copies);
-    let servers = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let mut servers = vec![shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
     let router = shared.router().await;
     let catalog = shared.catalog();
     admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
     let shop = Client::connect_url(&format!("{}?pool=8", url(&router, "shop"))).await?;
     shop.create_sharded_table(notes(), ["id"]).await?;
-    // Both on the first server.
+    // Both on the first server, which then gives neither away for a
+    // minute: a database is not given away by the server it was given
+    // to a moment ago.
     let direct = |server: &TestServer| {
         let url = format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}", server.port);
         async move { Client::connect_url(&url).await }
@@ -2419,11 +2427,16 @@ async fn moved(copies: u8, latency: u64) -> DbResult<(Duration, bool)> {
         })
         .await?;
     }
+    if fourth {
+        // The others' ports are from 20,000: one under that is first.
+        let port = (10_000..20_000).find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok()).expect("a free port");
+        servers.push(shared.node_on(TempDir::new(), port, Duration::ZERO).await);
+    }
     if let Some(faults) = &shared.store.faults {
         faults.latency.store(latency, Ordering::Relaxed);
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let answered: Vec<Arc<Mutex<Vec<(i64, Instant)>>>> = (0..2).map(|_| Arc::default()).collect();
+    let answered: Vec<Answered> = (0..2).map(|_| Arc::default()).collect();
     let mut writing = Vec::new();
     for shard in 0..2u32 {
         for writer in 0..2i64 {
@@ -2454,6 +2467,9 @@ async fn moved(copies: u8, latency: u64) -> DbResult<(Duration, bool)> {
     // Handed by its log, the record that gives it away names the first
     // server as a follower; through the archive, as no server's to keep.
     let by_log = record.followers.contains(&first);
+    if fourth {
+        assert_eq!(record.node, at(&servers[3]), "the shard was given to a server that kept its log already");
+    }
     tokio::time::sleep(Duration::from_secs(3)).await;
     stop.store(true, Ordering::Relaxed);
     for writer in writing {
@@ -2480,7 +2496,18 @@ async fn moved(copies: u8, latency: u64) -> DbResult<(Duration, bool)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shard_is_moved_by_its_log_with_every_answered_write() -> DbResult<()> {
     let _alone = LOAD.write().await;
-    let (_, by_log) = moved(3, 0).await?;
+    let (_, by_log) = moved(3, 0, false).await?;
+    assert!(by_log, "the shard went through the archive");
+    Ok(())
+}
+
+// R-O33. Given to a server that keeps none of its log, the shard has its
+// log kept there first, and then moves by it.
+#[cfg(feature = "objects")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_is_moved_by_its_log_to_a_server_that_kept_none_of_it() -> DbResult<()> {
+    let _alone = LOAD.write().await;
+    let (_, by_log) = moved(3, 0, true).await?;
     assert!(by_log, "the shard went through the archive");
     Ok(())
 }
@@ -2498,10 +2525,10 @@ async fn a_shard_is_moved_by_its_log_with_every_answered_write() -> DbResult<()>
 #[ignore = "a measurement, run by hand"]
 async fn what_a_move_costs() -> DbResult<()> {
     let latency: u64 = std::env::var("CLUSTER_LATENCY_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(20);
-    for (copies, what) in [(3, "by its log"), (1, "through the archive")] {
+    for (copies, fourth, what) in [(3, false, "by its log, to a server that kept it"), (3, true, "by its log, to a server that kept none of it"), (1, false, "through the archive")] {
         let mut runs = Vec::new();
         for _ in 0..5 {
-            let (waited, by_log) = moved(copies, latency).await?;
+            let (waited, by_log) = moved(copies, latency, fourth).await?;
             assert_eq!(by_log, copies == 3);
             runs.push(waited);
         }

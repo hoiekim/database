@@ -2082,6 +2082,28 @@ server it is given to is asked for it at once. A writer in the middle
 of a transaction is waited for 200 ms and no longer: the database
 stays, and is looked at again.
 
+**A database whose log other servers keep is given by its log**
+(`cluster::hand_over`), not through the archive. If the server it is
+given to keeps none of its log, it is made a follower first, in place
+of one, while the database answers (`Following::replace`, which waits
+until it has the log). Then the database is held, its last commits
+synced, and the server it goes to waited for until it says it has the
+log as far as this server's disk does (`Following::until_kept_by`, two
+seconds at most); one swap of the record gives it the database in the
+next term, with this server among the followers in its place. From
+there this server is deposed for it: nobody is answered from its copy,
+and its commits wait for no follower (`hand_over`, as for one taken
+over). The server it went to is asked for it at once, and takes it up
+as a server that takes a database over does, from the archive's pages
+and the copy of the log it kept (`Engine::take_up_with`), as a history
+of its own; the old one's file is handed to the archive after the
+record is written, under the history the new one carries on. Nothing
+of the log goes to the archive while writes wait, which in an object
+store were requests one after another. An error before the record is
+written releases the database where it is, and it is given through the
+archive instead; a writer in the middle of a transaction is waited for
+200 ms as above, and the database stays.
+
 What is measured is requests, not processor: a server's own count,
 with nothing to read from the system. A request that costs much more
 than another counts the same, and a server that clients are slow to

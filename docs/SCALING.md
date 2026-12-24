@@ -1053,22 +1053,31 @@ measure, room is how far a server is below the average, which is what
 is built. A shard's primary and followers are on different servers, in
 three zones where the cluster has servers in three (section 4).
 
-**Moving a shard.** As built, a shard that is given is let go to the
-archive and taken up by the server it is given to, as any database
-that changes servers is (section 3), which copies no page: its pages
-go to the archive while it answers; then it is held (`Database::hold`),
+**Moving a shard.** As first written, a follower was to be added on
+the server a shard moves to, and to take over as in section 4 without
+waiting for a timeout: no archive in the way. As built, a shard whose
+log other servers keep moves so (`cluster::hand_over`). The server it
+goes to is made a follower, in place of one, if it is not (section 4's
+replacement of a copy), while the shard answers; then the shard is
+held (`Database::hold`), that server is waited for until it has the
+last commit, and one write of the record gives it the shard in the next
+term, with the old server among the followers. It takes the shard up as
+a server that takes one over does, from the archive's pages and the
+log it kept, and the old one's copy goes to the archive after the
+record is written. Nothing of the log goes to the archive while writes
+wait. A shard with no copies of its log (a cluster of fewer than three
+servers, or `DATABASE_COPIES=1`) moves through the archive as any
+database does: its pages go there while it answers, then it is held,
 what was written meanwhile goes too, and the record gives it to the
-other server in the same write that frees it, so a client that greets
-the old server in between is sent on and nothing takes it up there
-again. Measured on one machine with the archive a local directory, it
-refuses writes for 24 to 42 ms (`PERFORMANCE.md`, "A server added under
-load"), where G7 asks for under a second. In an object store the
-taking up is a few dozen requests made one after another ("What a
-cluster costs"), so at 20 ms a request a move would take about a
-second: not shown against a store. As first written a follower was to
-be added on the server it moves to, which already has the log, and to
-take over as in section 4 without waiting for a timeout: no archive in
-the way, and still the way to take a move in a store under a second.
+other server, which takes it up from there; 24 to 42 ms with the
+archive a local directory (`PERFORMANCE.md`, "A server added under
+load"). With the archive in the stand-in store holding each request
+20 ms, on `main` before the take-up from a store was made faster, a
+move by the log refuses writes for 862 to 986 ms, where through the
+archive it does for 1.14 to 1.27 s (`PERFORMANCE.md`, "A move by the
+log"): under G7's second, narrowly. What is left is the other server
+taking the shard up from the archive's pages, requests one after
+another, which is the take-up of section 3 and gets faster with it.
 
 **Splitting a shard.** A shard with *d* bits splits into two with
 *d* + 1, on the server that has it (`server/src/split.rs`):
@@ -1400,8 +1409,10 @@ database of eight shards is given its first shard 0.1 to 5.0 s after
 it starts, answers a fifth of the rows in 9.9 to 14.7 s, which is
 G7's share within a minute, and ends with two of the eight; each of
 the two shards that move refuses writes for 24 to 42 ms, where G7
-asks under a second, and no shard moves more than once. In an object
-store a move is not shown under a second (section 7). And growing in
+asks under a second, and no shard moves more than once (measured when
+every move went through the archive, a local directory). In an object
+store, a move by the log is shown under a second, narrowly (section
+7). And growing in
 place (section 7): a server on its own joins a cluster with its
 directory as it is (R-O28), and a database of the cluster is made
 sharded where it is and its shards split (R-O29), with every answered
@@ -1425,8 +1436,11 @@ a statement for one shard straight to it by the same rules, each ported
 with the same cases as tests and shown against a cluster to reach that
 shard alone; their transactions still go through the server they are
 connected to. A read so sent is the request the Rust client sends, and
-costs the shard's server what it does (G8). Not built: moves by a
-follower that takes over.
+costs the shard's server what it does (G8). And moves by a follower
+that takes over (section 7; R-O33): measured against the stand-in
+store holding each request 20 ms, before the take-up from a store was
+made faster, writes are refused for 862 to 986 ms, against 1.14 to
+1.27 s through the archive.
 
 What the first figures say for the phases after:
 

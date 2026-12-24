@@ -3483,12 +3483,47 @@ that taking up is a few dozen requests made one after another ("What a
 cluster costs"), which at 20 ms a request is about a second; that was
 not run.
 
+These moves all went through the archive, as every move did then; a
+shard whose log other servers keep now moves by its log ("A move by
+the log").
+
 Before the fourth server starts, the three move shards among
 themselves, the busiest one at a time, each waiting for the server it
 gave to to say what it answers: they have stopped 40 to 50 s after the
 load begins, the last twenty of them with no shard moving. They end
 where no server answers a tenth more than the average, with three,
 three and two of the eight in every run.
+
+### A move by the log
+
+How long a shard refuses writes while it moves to another server, with
+the archive and the catalog in the stand-in store (`server/tests/common/store.rs`)
+holding each request 20 ms, as a store on another network does:
+`what_a_move_costs` in `server/tests/cluster.rs`, which says how to run
+it. A release build with `objects` on the 4-core machine of "Against
+rqlite", on `main` as of the log copies replaced and zones (283e264),
+before the take-up from a store was made faster. A sharded database of
+two shards on one server of three (four, where the shard goes to a
+server that kept none of its log), each shard written to by two clients
+with no pause; the server gives one shard to another for its load. The
+time is the longest the shard that moved went without an answered
+write. Five runs each:
+
+| How it moved | Longest without a write |
+|---|---:|
+| By its log, to a server that kept it | 929 to 967 ms |
+| By its log, to a server that kept none of it, made a follower first | 862 to 986 ms |
+| Through the archive (its log on one server, `DATABASE_COPIES=1`) | 1.14 to 1.27 s |
+
+Every answered write was there afterwards, in every run. By its log, a
+move writes nothing to the store while writes wait: the hold, the last
+commits sent to a server that has the rest, and one write of the
+record, which is a request. What is left is the server it goes to
+taking the shard up from the archive's pages, requests one after
+another (section 3 of `SCALING.md`; "What a cluster costs"), which is
+most of the second. Under G7's second, then, but narrowly; a faster
+take-up from a store makes a move by the log faster by as much, and was
+not measured with it.
 
 ### Growing in place
 

@@ -613,8 +613,23 @@ database: cluster: "shop--3" is merged into "shop--1", both holding and committi
   stops it, and it is made at a later look; and not while a transaction
   across shards that touched either shard is in the order.
 
-What is not built yet: shards that move by a follower that takes over,
-rather than through the archive.
+**A shard moves by its log.** A shard whose log is on three servers
+(`DATABASE_COPIES`) is given to another server by its log rather than
+through the archive: that server is made one that keeps the log, if it
+is not, while the shard answers; then the shard is held while that
+server is sent the last commits, and the record gives it the shard,
+the old server keeping its log in its place. The log says so:
+
+```text
+database: cluster: the log of "shop--0" is kept on 10.0.0.7:5432 in place of 10.0.0.6:5432
+database: cluster: "shop--0" is handed to 10.0.0.7:5432 by its log
+```
+
+With the archive in an object store a move by the log refuses writes
+for under a second where one through the archive took over one
+(`PERFORMANCE.md`, "A move by the log"). One that cannot be made so (the
+other server did not have the last commits within two seconds, or the
+record changed) is made through the archive, and the log says why.
 
 ### Its log on three servers
 
