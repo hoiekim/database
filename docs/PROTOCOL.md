@@ -1481,7 +1481,7 @@ The shard's **word**, the answer to `Run`, is a `u8` tag and:
 |---:|---|---|---|
 | 0 | No | `step varint, error bytes` | The part cannot commit here: the statement at `step` was refused with this `Error` response |
 | 1 | Yes | `list(list(bytes))` | It can, and the shard has set aside what it touched: for each statement, its answers as responses |
-| 2 | Committed | | The entry has committed here already |
+| 2 | Committed | | The entry has committed here already, and the shard keeps nothing of what its part answered: one that keeps it answers `Yes` with it instead, kept with the outcome |
 | 3 | Aborted | | It was undone here already |
 | 4 | Behind | `ran varint` | The shard has not run the entry at `prev`: it has run up to `ran` |
 | 5 | Settled | | The entry is at or before a position the shard was told is settled, and it keeps no record of it |

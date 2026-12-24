@@ -559,7 +559,9 @@ connects to them itself, by the names above, through the same router.
   server for a minute, 64 MiB of them at most; past either, the commit
   is answered `Conflict` and run again. A transaction waiting for its
   outcome keeps what it would write in the shard's log and in memory
-  until then.
+  until then; once it has committed, what its statements answered is
+  kept with its outcome until a later entry on the shard says every
+  shard has it.
 - **When a server dies**, its shards are taken over by the servers
   that keep their log ("Its log on three servers"), or wait for it as
   any database does where none keeps it ("When a server dies"). Until
