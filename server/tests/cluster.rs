@@ -1148,6 +1148,14 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     Ok(())
 }
 
+/// Held for reading by the tests of how databases are given for the load
+/// on the servers, and of how soon a silent server stops answering,
+/// which depend on how fast the machine answers (for writing by the one
+/// that counts what is given to the database), and for
+/// writing by a test that loads the machine all it can: the two do not
+/// run at once.
+static LOAD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 // R-O27. A server that is asked far more than another gives it
 // databases until the two are asked about as much, and none is given
 // back: also where the other is slow to say what it answers once it
@@ -1155,6 +1163,9 @@ async fn what_a_cluster_costs() -> DbResult<()> {
 // wherever its database was when it was made.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<()> {
+    // Counted to the database, as fast as the servers answer: alone
+    // among the tests that load the machine or are timed by it.
+    let _measuring = LOAD.write().await;
     let mut shared = Shared::new();
     shared.balance = Duration::from_millis(250);
     let first = shared.node(Duration::ZERO).await;
@@ -1309,6 +1320,9 @@ async fn a_server_silent_in_the_middle_of_a_commit_serves_nothing_of_what_was_ta
 
 async fn silent_for_a_while(committing: bool) -> DbResult<()> {
     use std::time::Instant;
+    // Bounded by seconds for what a silent server still answers: not
+    // beside a test that loads the machine all it can.
+    let _measuring = LOAD.read().await;
     let shared = Shared::new();
     let dirs = [TempDir::new(), TempDir::new(), TempDir::new()];
     let ports = [free_port(), free_port(), free_port()];
@@ -1455,6 +1469,7 @@ async fn what_a_takeover_costs() -> DbResult<()> {
 // of them, none asked anything, before one that has fewer and is asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_is_given_to_the_server_that_answers_the_fewest() -> DbResult<()> {
+    let _measuring = LOAD.read().await;
     let mut shared = Shared::new();
     shared.balance = Duration::from_millis(250);
     let servers = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
@@ -2738,6 +2753,8 @@ async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_datab
 // split, is answered from the shards as they are.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_steps_of_a_query_find_each_shard_at_one_version_wherever_it_is() -> DbResult<()> {
+    // Written to without a pause: not beside a test of placement's timing.
+    let _alone = LOAD.write().await;
     let shared = Shared::new();
     let idle = Duration::from_secs(600);
     let nodes = [shared.node(idle).await, shared.node(idle).await];
@@ -2808,6 +2825,8 @@ async fn the_steps_of_a_query_find_each_shard_at_one_version_wherever_it_is() ->
 // the query after them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_of_queries_answered_in_steps_finds_every_shard_at_one_moment() -> DbResult<()> {
+    // Written to without a pause: not beside a test of placement's timing.
+    let _alone = LOAD.write().await;
     let shared = Shared::new();
     let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
     let router = shared.router().await;
