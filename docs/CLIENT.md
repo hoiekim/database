@@ -1136,7 +1136,11 @@ admin.admin().shard_database("shop", 4, &[("orders", &["customer"]), ("items", &
   update or delete that names no shard key, an insert whose rows fall
   in several shards, a batch, and every write to a reference table. A
   batch's `expect` counts the rows of all shards together, and the
-  queries of one batch read every shard as of one moment.
+  queries of one batch read every shard as of one moment, holding up no
+  write: a batch of queries, of one query if need be, is how to read a
+  sharded database at one moment. A query on its own reads each shard
+  as of its newest commit, and may find a write across shards on one
+  shard and not yet on another.
 - **Transactions are the same requests.** `transaction` may read and
   write on several shards, and commits on all of them or on none, with
   a `Conflict` to run it again if what it read on any of them has

@@ -455,6 +455,8 @@ pub struct Pages {
     pub pages: u32,
     /// The histories whose files these are, this one first.
     pub histories: Vec<String>,
+    /// The log files the archive holds of the first of them.
+    pub logs: Vec<u64>,
 }
 
 impl Pages {
@@ -462,10 +464,13 @@ impl Pages {
     /// after log file `upto`, or of all if none is given. `None` if the
     /// archive holds neither a base nor a layer of it by then.
     pub fn open(archive: &Archive, history: &str, upto: Option<u64>) -> Result<Option<Pages>> {
-        let mut pages = Pages { layers: Vec::new(), base: None, generation: 0, time: 0, pages: 0, histories: Vec::new() };
+        let mut pages = Pages { layers: Vec::new(), base: None, generation: 0, time: 0, pages: 0, histories: Vec::new(), logs: Vec::new() };
         let (mut history, mut upto) = (history.to_string(), upto.unwrap_or(u64::MAX));
         loop {
             let listing = archive.list(&history)?;
+            if pages.histories.is_empty() {
+                pages.logs = listing.logs.clone();
+            }
             pages.histories.push(history.clone());
             let base = listing.bases.iter().rev().find(|generation| **generation <= upto).copied();
             let after = base.unwrap_or(0);
@@ -496,7 +501,7 @@ impl Pages {
     /// The pages of a base alone, for a test of what reads them.
     #[cfg(test)]
     pub(crate) fn of_base(base: Arc<dyn File>, pages: u32) -> Pages {
-        Pages { layers: Vec::new(), base: Some((base, pages)), generation: 1, time: 0, pages, histories: Vec::new() }
+        Pages { layers: Vec::new(), base: Some((base, pages)), generation: 1, time: 0, pages, histories: Vec::new(), logs: Vec::new() }
     }
 
     /// Reads a page. False, with `buf` left as it was, for a page that

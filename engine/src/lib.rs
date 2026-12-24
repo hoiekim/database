@@ -6,6 +6,8 @@
 
 #[cfg(feature = "cluster")]
 pub mod aside;
+#[cfg(feature = "cluster")]
+pub mod asleep;
 pub mod archive;
 pub mod blob;
 pub mod btree;

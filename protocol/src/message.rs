@@ -243,6 +243,14 @@ pub enum Shard {
     /// still; if it holds more, it was split already, and is not split
     /// again (section 7).
     Split { number: u32, bits: u8 },
+    /// To a shard, from a server of its cluster: answer the queries of
+    /// this part, a batch of queries across shards, as of the place of
+    /// the order's entry at `position`,
+    /// with every earlier entry's outcome and no later one's, at the
+    /// entry's `time` and as `role`. `prev` is the position of the last
+    /// entry before it that touched this shard. Nothing is written,
+    /// and the shard gives no vote.
+    Read { position: u64, prev: u64, time: i64, role: String, part: Vec<u8> },
 }
 
 /// What a server that keeps a copy of a database's log is asked.
@@ -671,6 +679,14 @@ fn put_request(w: &mut Writer, request: &Request) {
                     w.varint(u64::from(*number));
                     w.u8(*bits);
                 }
+                Shard::Read { position, prev, time, role, part } => {
+                    w.u8(12);
+                    w.varint(*position);
+                    w.varint(*prev);
+                    w.zigzag(*time);
+                    w.str(role);
+                    w.bytes(part);
+                }
                 Shard::BeginWith { at, statement } => {
                     w.u8(13);
                     match at {
@@ -787,6 +803,7 @@ fn get_request(r: &mut Reader, depth: u32) -> DbResult<Request> {
             },
             10 => Shard::Make { tables: get_keys(r)? },
             11 => Shard::Split { number: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a shard numbered past what a u32 counts"))?, bits: r.u8()? },
+            12 => Shard::Read { position: r.varint()?, prev: r.varint()?, time: r.zigzag()?, role: r.str()?, part: r.bytes()?.to_vec() },
             13 => Shard::BeginWith {
                 at: if r.bool()? { Some(r.zigzag()?) } else { None },
                 statement: if r.bool()? { Some(Box::new(get_request(r, depth + 1)?)) } else { None },
@@ -1399,6 +1416,7 @@ mod tests {
                 Request::Admin(Admin::Shard { name: "shop".into(), shards: u32::MAX, tables: Vec::new() }),
                 Request::Shard(Shard::Make { tables: vec![("orders".into(), vec!["customer".into(), "n".into()])] }),
                 Request::Shard(Shard::Split { number: 1023, bits: 9 }),
+                Request::Shard(Shard::Read { position: 9, prev: 4, time: -3, role: "reader".into(), part: vec![1, 0] }),
             ])
             .collect();
         for request in requests {
