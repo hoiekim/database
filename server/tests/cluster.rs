@@ -2334,6 +2334,7 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     // Rows in both, by a client that knows the map of two shards, and
     // more written all the while.
     shop.insert((1..=400i64).fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]))).await?;
+    let loading = LOAD.write().await;
     // And a table that is scanned, read by columns on both servers when
     // they are merged (R-O36).
     shop.create_sharded_table(TableDef::new("readings").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("kind", Type::Int)).column(ColumnDef::new("filler", Type::Text)).primary_key(["id"]), ["id"]).await?;
@@ -2348,6 +2349,7 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
         assert_eq!(format!("{:?}", shop.query(by_kind()).await?), readings);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    drop(loading);
     let stop = Arc::new(AtomicBool::new(false));
     let answered: Answered = Arc::new(Mutex::new((1..=400).map(|id| (id, std::time::Instant::now())).collect()));
     let writing = noting(&shop, 2, 1_000, &stop, &answered, Duration::from_millis(5));
@@ -4612,6 +4614,8 @@ async fn rows_kept_as_columns(at: &str, database: &str) -> DbResult<i64> {
 // query on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shard_that_is_scanned_is_read_by_columns_also_on_the_server_it_moves_to() -> DbResult<()> {
+    // Not beside a test that the machine's speed decides.
+    let _loading = LOAD.write().await;
     let mut shared = Shared::new();
     shared.balance = Duration::from_secs(3600);
     let nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
