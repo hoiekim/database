@@ -1424,7 +1424,7 @@ sharded where it is and its shards split (R-O29), with every answered
 commit kept, also with a server killed in the middle. Writes wait 13
 to 27 ms for the join and at most 103 to 221 ms for each split, at 10
 MB as at 1 GB (`PERFORMANCE.md`, "Growing in place"). And shards split
-and merged by themselves (section 7; R-O32): a server says what each
+and merged by themselves (section 7; R-O34): a server says what each
 shard it has holds and commits, a shard is split past 1 GB or 5,000
 commits a second, and two small, quiet ones are merged. Measured
 (`PERFORMANCE.md`, "Shards split and merged by themselves"): a database
@@ -1442,7 +1442,7 @@ with the same cases as tests and shown against a cluster to reach that
 shard alone; their transactions still go through the server they are
 connected to. A read so sent is the request the Rust client sends, and
 costs the shard's server what it does (G8). And moves by a follower
-that takes over (section 7; R-O33): measured against the stand-in
+that takes over (section 7; R-O35): measured against the stand-in
 store holding each request 20 ms, before the take-up from a store was
 made faster, writes are refused for 862 to 986 ms, against 1.14 to
 1.27 s through the archive.

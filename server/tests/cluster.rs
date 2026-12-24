@@ -2110,7 +2110,7 @@ async fn every_answered_row(shop: &Client, answered: &Arc<Mutex<Vec<(i64, std::t
     Ok(answered.len())
 }
 
-// R-O32. A sharded database made with one shard, under a load that
+// R-O34. A sharded database made with one shard, under a load that
 // grows, is split by its server: its shards' commits are what split
 // them, with nobody asking. Servers added afterwards are each given
 // shards, and answer a share of the writes, with every answered row kept.
@@ -2212,7 +2212,7 @@ fn database_protocol_shard_of(bits: &[u8], id: i64) -> u32 {
     (0..bits.len() as u32).find(|n| hash & ((1u32 << bits[*n as usize]) - 1) == *n & ((1u32 << bits[*n as usize]) - 1)).unwrap()
 }
 
-// R-O32. Two shards that hold and commit little are merged into one by
+// R-O34. Two shards that hold and commit little are merged into one by
 // themselves, the one on another server given to the server of the
 // other first, while rows are written to both: every answered row is
 // there, a client whose map is from before the merge carries on, and
@@ -2490,7 +2490,7 @@ async fn moved(copies: u8, latency: u64, fourth: bool) -> DbResult<(Duration, bo
     Ok((sorted.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or_default(), by_log))
 }
 
-// R-O33. A shard whose log other servers keep is given to another server
+// R-O35. A shard whose log other servers keep is given to another server
 // by its log: every answered write is there afterwards.
 #[cfg(feature = "objects")]
 #[tokio::test(flavor = "multi_thread")]
@@ -2501,7 +2501,7 @@ async fn a_shard_is_moved_by_its_log_with_every_answered_write() -> DbResult<()>
     Ok(())
 }
 
-// R-O33. Given to a server that keeps none of its log, the shard has its
+// R-O35. Given to a server that keeps none of its log, the shard has its
 // log kept there first, and then moves by it.
 #[cfg(feature = "objects")]
 #[tokio::test(flavor = "multi_thread")]
@@ -2630,7 +2630,7 @@ async fn what_a_merge_costs() -> DbResult<()> {
     Ok(())
 }
 
-// R-O32. A server that answers for a sharded database with a map from
+// R-O34. A server that answers for a sharded database with a map from
 // before a split reads and writes every shard as the map is now: a
 // statement for every shard is not run on half of its rows.
 #[tokio::test(flavor = "multi_thread")]
