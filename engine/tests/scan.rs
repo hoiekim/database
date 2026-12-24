@@ -1098,7 +1098,11 @@ fn what_columns_cost() {
     let kept = with.columns_kept().unwrap();
     println!("made, and given to the archive, {:.2} s after two scans by each: {kept:?}, {:.1} bytes a row here and {:.1} in the archive", began.elapsed().as_secs_f64(), kept.here as f64 / rows as f64, kept.archived as f64 / rows as f64);
     if place.is_some() {
-        by_rows_and_by_columns("nothing in the system's cache", &without, &with, 2, &|| std::fs::write("/proc/sys/vm/drop_caches", "3").expect("as root"));
+        by_rows_and_by_columns("nothing in the system's cache", &without, &with, 2, &|| {
+            // What was not yet written to the disk would stay.
+            assert!(std::process::Command::new("sync").status().unwrap().success());
+            std::fs::write("/proc/sys/vm/drop_caches", "3").expect("as root");
+        });
     }
     by_rows_and_by_columns("as they are", &without, &with, 9, &|| {});
 

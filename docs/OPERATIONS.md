@@ -314,6 +314,7 @@ database detach <name>               let a database go from this server
 | `DATABASE_IDLE_SECONDS` | `300` | how long a database may have no request before it goes back to the archive; `0`: never by itself. Not under 30: see "What an application sees" |
 | `DATABASE_WARM_MB` | `1024` | how much of the databases it has let go a server keeps the files of, on its own volume, to have them back at once; `0`: none |
 | `DATABASE_PAGES_MB` | `0` | how much of its databases' pages a server keeps on its own volume, of those the archive holds too: past that, the pages not read lately are let go, and read from the archive when next asked for (see "A database larger than its server"); `0`: all of them |
+| `DATABASE_COLUMNS` | `on` | whether the columns that queries over a whole table read are kept a second time, apart from its rows (see "Tables that are analysed"); `off`: they are not, and what the archive holds of them is not read |
 | `DATABASE_BALANCE_SECONDS` | `5` | how often a server counts the requests it answers, says so in the catalog, and gives some of its databases to the server that answers the fewest where it answers far more than the others ("Servers spread what they are asked by themselves"); `0`: never, and nothing is given to it for answering few |
 | `DATABASE_COPIES` | `3` | on how many servers the log of each part of a sharded database is kept, where the cluster has three or more when the database is made: the server that has the part and two others ("Its log on three servers"). `1`: on its own only, as any database's. It is read by the server that makes the database, and holds for that database from then on |
 | `DATABASE_ZONE` | (none) | the zone this server is in: whatever its servers fail together with, a building, a rack, a cloud's zone. The three copies of a part's log go to three zones where the cluster has servers in three ("Its log on three servers") |
@@ -779,6 +780,33 @@ volume is only there to be read fast.
 A database that was restored from the archive whole (`database
 recover`, `attach --force`, or a history whose server died with
 commits the archive has only in its log) is copied as before.
+
+### Tables that are analysed
+
+A query that counts or adds up a table is read by columns once the
+table has been asked twice: the server keeps the columns such queries
+read a second time, apart from the rows, and gives them to the archive.
+It does so by itself, on a thread that runs behind the ones that answer
+requests, and only for tables that are read so (`DESIGN.md`, "Columns
+kept apart"). What to know of it:
+
+- **They take room**: on the server's volume about a tenth of the
+  table for a handful of numbers of a wide row, a fifth for all the
+  columns that can be kept, and up to twice that where the table is
+  written all over; in the archive somewhat less. The room on the volume
+  is in a file without a name, which `ls` and `du` do not show and `df`
+  does: it goes when the server stops. `DATABASE_PAGES_MB` counts it,
+  and gives columns a quarter at most.
+- **`database stats`** says of each database that has any how many rows
+  are read by columns, and the bytes of them on the server and in the
+  archive.
+- **A table written all over between two queries** is mostly read as
+  rows, as fast as without. One that is appended to, or whose older
+  rows are left alone, is read by columns but for its newest rows.
+- **Nothing depends on them.** A volume that is full, or an archive
+  that refuses, leaves the rows to be read, and the server says so once.
+  Where the volume has little room left, bound them with
+  `DATABASE_PAGES_MB`, or turn them off: `DATABASE_COLUMNS=off`.
 
 ### What an application sees
 

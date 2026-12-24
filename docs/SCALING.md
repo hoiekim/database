@@ -1,11 +1,12 @@
 # A cluster for big data: the design
 
-**Status: phases 0 to 4 built, and of phase 5 its fan-out and its
-scan, on every core of a server, and its reading of shards where they
-sleep; the rest proposed.** What is built is said under
+**Status: phases 0 to 4 built, and of phase 5 its fan-out, its
+scan, on every core of a server and by columns kept apart, and its
+reading of shards where they sleep; the rest proposed.** What is built is said under
 "Phases", phase by phase, with what it measured, and is described as
 the code has it in `DESIGN.md` ("A sharded database", "Pages in the
-archive", "Copies of a log", "Counting and grouping a whole table"),
+archive", "Copies of a log", "Counting and grouping a whole table", "Columns
+kept apart"),
 `OPERATIONS.md` and `PROTOCOL.md`. Section 6 says of each of its parts
 whether it is built; section 7 describes what is not built yet.
 
@@ -966,6 +967,27 @@ key ranges uses every core of one database as well as data split into
   system's scheduler gives those the cores first. On Linux; elsewhere
   they run as any thread. Not measured: what a point lookup waits
   while a scan runs.
+- **Columns kept apart** of the rows of a table that is scanned. Built
+  (`engine/src/columns.rs`; `DESIGN.md`, "Columns kept apart"). It was
+  an open question here, as columns *in place* of rows for data no
+  longer written. What was built is a second copy, made of the leaves
+  that two scans have found unchanged and of the columns they asked
+  for, and found by the leaves' page numbers, which name the same bytes
+  for as long as anything can reach them. So the data file, the log,
+  its copies and a take-up are what they were, and a row that changes
+  is read from its leaf from then on. It costs a copy of what is
+  scanned: 9 parts in a hundred of the rows' bytes for the columns of
+  TPC-H's first and sixth queries. They are on the server, and in the
+  archive beside the layers, so that a shard that moves, or sleeps, is
+  scanned by them as well. A core reads the first query through four
+  servers at 45.7 to 47.0M rows a second, where it read 19.0 to 19.1M
+  (`PERFORMANCE.md`, "Columns kept apart").
+
+  *What else was tried.* Where each row's first column that is read
+  begins, kept for each leaf, with the rows as they are: the first query
+  at 20.1 and 21.5M a core through four servers against 17.2 and 17.4M,
+  at the edge of what G6 asks and no further, since the rows' memory is
+  still waited for.
 - **Fan-out across shards,** by the coordinator (section 2), with
   these merge rules. Built, but for the join's refusal, which is
   wider than the table says (`PROTOCOL.md`, "A sharded database"):
@@ -1443,7 +1465,7 @@ taken up from it only when an operator says so (`database last-copy`),
 which says what it risks first; and a shard's copies go to three zones
 where there are three (R-O30, R-O31; section 4).
 
-**Phase 5, as built so far.** Two of section 6's parts. A query that
+**Phase 5, as built so far.** Of section 6's parts: A query that
 counts or groups over a sharded database reads every shard and
 answers as one database does (section 6's table of merge rules;
 R-O25). And a query that counts or groups reads its rows where they
@@ -1476,10 +1498,14 @@ query at 51.4 to 67.7M rows a second, 12.9 to 16.9M a core, against
 engine's own scan reads on a thread, 17.2 to 17.9M in four runs of
 five; 0.90 of linear in the middle of five runs, where G6 asks 0.8
 (`PERFORMANCE.md`, "A query over the servers of a sharded database").
-So G6's 20M a core is not met through the servers on that machine, and
-was not measured on servers of their own. What is left is the scan's:
-half of it the walk along each row past the columns a query does not
-read, which is the open question of a row format for scans. And
+What was left was the scan's: half of it the walk along each row past
+the columns a query does not read. So the columns that scans read are
+kept a second time, apart (section 6, "Columns kept apart"; R-O36):
+from them a core reads the first query through one server, two and
+four at 45.7 to 50.2M rows a second, against `main`'s 18.4 to 20.0M in
+the same minutes, and four servers at 0.91 of linear or better. G6's
+20M a core is met so on one machine, for a table that two queries have
+found as it is; on servers of their own it was not measured. And
 shards that sleep are read where they lie, from their pages in the
 archive, and taken up only when read again within
 the time a server keeps a database nobody uses (section 6): a count
@@ -1659,16 +1685,11 @@ What they say now stays true until the phase that changes it:
   on the same pages, against 1.7, is worth a library in a cluster
   build; and pages packed on a server's own disk, which needs a data
   file that is not pages at their places.
-- **A row format for scans**: columns stored apart, for data no longer
-  written, against the measured gap to Parquet (848 MB against 146 MB
-  with zstd). Measured for G6: half of what a core spends on TPC-H's
-  first query is the walk along each row past the columns the query
-  does not read, and near a fifth waiting for memory, a leaf's and the
-  page cache's; a core reads the first query at 12.6 to 17.9M rows a
-  second through the servers on a 2.1 GHz machine, where G6 asks 20M
-  (`PERFORMANCE.md`, "A query over the servers of a sharded
-  database"). Columns apart would leave the walk and most of that
-  memory out.
+- **Columns in place of rows**, for data no longer written: a copy
+  apart is built (section 6), and rows are what is stored, at 848 MB
+  against Parquet's 146 with zstd in the analytics study. Rows that are
+  columns alone would save that, at the cost of a second format under
+  every read by key, recovery and a restore.
 - **Bounds within a shard:** the least and greatest value of each
   column, per page or per layer, so that a scan under a filter leaves
   out pages that cannot match. They skip nothing across shards, which
