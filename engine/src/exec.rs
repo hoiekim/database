@@ -1289,9 +1289,16 @@ fn groups_out(ctx: &Ctx, q: &Query, outer: &Scope, agg_nodes: &[&Expr], groups: 
     Ok(RowSet { columns, rows, affected, total: q.with_total.then_some(total) })
 }
 
+/// Which key of a grouping query a part of it is, where the part is a
+/// column that the query groups by: a shard says it once, as the key.
+#[cfg(feature = "cluster")]
+fn key_of(q: &Query, part: &Expr) -> Option<usize> {
+    q.group_by.iter().position(|key| matches!(key, Expr::Column(..)) && key == part)
+}
+
 /// A query that groups or aggregates, as each shard of a sharded
 /// database is asked it when it reads several: the shard's groups,
-/// each with its group keys, the parts of the query that hold no
+/// each with its group keys, the other parts of the query that hold no
 /// aggregate, how many rows the shard had of it, and what each
 /// aggregate came to there. An average is asked for as its sum and its
 /// count. `of_shards` makes the query's answer of what they give
@@ -1304,7 +1311,7 @@ pub fn asked_of_each_shard(q: &Query) -> Result<Query> {
     each.order_by.clear();
     let item = |name: String, expr: Expr| Select { name, expr };
     each.select = q.group_by.iter().enumerate().map(|(n, e)| item(format!("key {n}"), e.clone())).collect();
-    each.select.extend(plain.iter().enumerate().map(|(n, e)| item(format!("part {n}"), (*e).clone())));
+    each.select.extend(plain.iter().enumerate().filter(|(_, e)| key_of(q, e).is_none()).map(|(n, e)| item(format!("part {n}"), (*e).clone())));
     each.select.push(item("rows".to_string(), database_protocol::expr::count()));
     for (n, node) in agg_nodes.iter().enumerate() {
         let Expr::Agg { func, arg, filter, distinct } = node else { unreachable!() };
@@ -1351,10 +1358,16 @@ pub fn of_shards(q: &Query, params: &[Value], now: i64, shards: Vec<RowSet>) -> 
         for row in set.rows {
             let mut cells = row.into_iter();
             let keys: Vec<Value> = cells.by_ref().take(q.group_by.len()).collect();
-            let parts: Vec<Value> = cells.by_ref().take(plain.len()).collect();
-            if keys.len() < q.group_by.len() || parts.len() < plain.len() {
+            if keys.len() < q.group_by.len() {
                 return Err(short());
             }
+            let parts = plain
+                .iter()
+                .map(|e| match key_of(q, e) {
+                    Some(key) => Ok(keys[key].clone()),
+                    None => cells.next().ok_or_else(short),
+                })
+                .collect::<Result<Vec<Value>>>()?;
             let rows = counted(cells.next())?;
             let key = row_key(&keys);
             let g = *index.entry(key).or_insert_with(|| {
