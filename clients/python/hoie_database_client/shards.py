@@ -597,30 +597,35 @@ def _in_expr(expr: ast.ExprNode, f: Callable[[ast.QuerySpec], None]) -> None:
     _visit(expr, found)
 
 
+#: The expressions directly inside one, by its type: one look-up where a
+#: chain of ``isinstance`` would be several, for every node of every
+#: statement routed.
+_PARTS: Dict[type, Callable[[Any], Sequence[Optional[ast.ExprNode]]]] = {
+    ast.Not: lambda e: (e.expr,),
+    ast.IsNull: lambda e: (e.expr,),
+    ast.Neg: lambda e: (e.expr,),
+    ast.Cast: lambda e: (e.expr,),
+    ast.And: lambda e: e.parts,
+    ast.Or: lambda e: e.parts,
+    ast.ListOf: lambda e: e.items,
+    ast.Call: lambda e: e.args,
+    ast.Cmp: lambda e: (e.left, e.right),
+    ast.Arith: lambda e: (e.left, e.right),
+    ast.In: lambda e: (e.expr, e.list),
+    ast.Like: lambda e: (e.expr, e.pattern),
+    ast.Case: lambda e: (*(part for branch in e.branches for part in branch), e.otherwise),
+    ast.Agg: lambda e: (e.arg, e.filter),
+}
+
+
 def _visit(e: ast.ExprNode, g: Callable[[ast.ExprNode], None]) -> None:
     """Calls ``g`` with an expression and every expression in it, but not
     those of a query inside it."""
     g(e)
-    inside: Sequence[Optional[ast.ExprNode]] = ()
-    if isinstance(e, (ast.Not, ast.IsNull, ast.Neg, ast.Cast)):
-        inside = (e.expr,)
-    elif isinstance(e, (ast.And, ast.Or)):
-        inside = e.parts
-    elif isinstance(e, ast.ListOf):
-        inside = e.items
-    elif isinstance(e, ast.Call):
-        inside = e.args
-    elif isinstance(e, (ast.Cmp, ast.Arith)):
-        inside = (e.left, e.right)
-    elif isinstance(e, ast.In):
-        inside = (e.expr, e.list)
-    elif isinstance(e, ast.Like):
-        inside = (e.expr, e.pattern)
-    elif isinstance(e, ast.Case):
-        inside = (*(part for branch in e.branches for part in branch), e.otherwise)
-    elif isinstance(e, ast.Agg):
-        inside = (e.arg, e.filter)
-    for part in inside:
+    parts = _PARTS.get(type(e))
+    if parts is None:
+        return
+    for part in parts(e):
         if part is not None:
             _visit(part, g)
 
