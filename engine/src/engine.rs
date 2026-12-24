@@ -732,7 +732,7 @@ impl Engine {
             let kept = format!("{name}{ASLEEP}");
             crate::cached::rename_side(vfs, dir, name, Some(&kept))?;
             vfs.rename(&data_path(dir, name), &data_path(dir, &kept))?;
-            let ((newest, end), _) = db.log_kept();
+            let (newest, end) = db.log_kept();
             for generation in wal::list_logs(vfs, dir, name)? {
                 let path = wal::wal_path(dir, name, generation);
                 // The file being written was begun with the room of the
