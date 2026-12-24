@@ -53,6 +53,8 @@ enum Names<'k> {
     Item(&'k str),
     /// The selected items, to `having` and the sort keys.
     Outputs(&'k [Select]),
+    /// How a row of a walk or of a search was come to.
+    Reached,
 }
 
 impl Names<'_> {
@@ -61,6 +63,7 @@ impl Names<'_> {
             Names::Table(alias, columns) => table.is_none_or(|table| table == *alias) && columns.iter().any(|(column, _)| column == name),
             Names::Item(item) => table.is_none() && *item == name,
             Names::Outputs(selects) => table.is_none() && selects.iter().any(|select| select.name == name),
+            Names::Reached => false,
         }
     }
 }
@@ -74,8 +77,9 @@ type Told<'t> = &'t mut dyn FnMut(&Expr, bool);
 fn names_of<'k>(map: &'k Map, e: &'k Expr, scopes: &mut Scopes<'k>, told: Told) {
     match e {
         Expr::Column(table, name) => told(e, scopes.iter().any(|names| names.has(table.as_deref(), name))),
-        // Of a walk, a search or a write: never one that is moved.
-        Expr::Excluded(_) | Expr::Old(_) | Expr::Depth | Expr::Rank => told(e, false),
+        Expr::Depth | Expr::Rank => told(e, scopes.iter().any(|names| matches!(names, Names::Reached))),
+        // Of a write: never one that is taken apart.
+        Expr::Excluded(_) | Expr::Old(_) => told(e, false),
         Expr::Subquery(q, _) => names_of_query(map, q, scopes, told),
         _ => children(e).into_iter().for_each(|child| names_of(map, child, scopes, told)),
     }
@@ -97,6 +101,9 @@ fn enter<'k>(map: &'k Map, q: &'k Query, scopes: &mut Scopes<'k>, told: Told) {
     }
     if let Some(split) = map.tables.get(&q.table) {
         scopes.push(Names::Table(q.alias.as_ref().unwrap_or(&q.table), &split.columns));
+    }
+    if matches!(q.access, Access::Walk { .. } | Access::Search { .. }) {
+        scopes.push(Names::Reached);
     }
     inner.into_iter().for_each(|e| names_of(map, e, scopes, told));
     q.joins.iter().for_each(|join| enter(map, &join.query, scopes, told));
@@ -372,6 +379,13 @@ struct Keyed {
 /// Takes a query apart into its keys and what is left. `None` if it
 /// reads its outer query in any other way.
 fn keyed(known: &Sharded, map: &Map, q: &Query) -> Option<Keyed> {
+    // The rows of a summary index are its groups, whose columns the map
+    // does not have: which names are theirs is not known here.
+    let mut groups = reads_groups(known, q);
+    inside(q, &mut |q| groups |= reads_groups(known, q));
+    if groups {
+        return None;
+    }
     let (mut keys, mut places, mut rest) = (Vec::new(), Vec::new(), q.clone());
     let alone = |e: &Expr| {
         let mut alone = true;
@@ -425,6 +439,11 @@ fn keyed(known: &Sharded, map: &Map, q: &Query) -> Option<Keyed> {
     (!keys.is_empty() && stands_alone(map, &rest)).then_some(Keyed { keys, places, rest, at })
 }
 
+fn reads_groups(known: &Sharded, q: &Query) -> bool {
+    let Access::Index { index, .. } = &q.access else { return false };
+    known.tables.iter().any(|table| table.name == q.table && table.indexes.iter().any(|def| def.name == *index && matches!(def.kind, IndexKind::Summary { .. })))
+}
+
 /// `names_of`, in scopes of another query's life.
 fn names_in(map: &Map, e: &Expr, scopes: &Scopes, told: &mut dyn FnMut(bool)) {
     let mut within: Scopes = scopes
@@ -433,6 +452,7 @@ fn names_in(map: &Map, e: &Expr, scopes: &Scopes, told: &mut dyn FnMut(bool)) {
             Names::Table(alias, columns) => Names::Table(alias, columns),
             Names::Item(item) => Names::Item(item),
             Names::Outputs(selects) => Names::Outputs(selects),
+            Names::Reached => Names::Reached,
         })
         .collect();
     names_of(map, e, &mut within, &mut |_, here| told(here));
@@ -501,6 +521,8 @@ struct Steps {
     open: HashMap<u32, Kept>,
     /// The shard asked for what every shard has.
     any: u32,
+    /// When the statement must give up, whatever step it is at.
+    deadline: Option<Instant>,
 }
 
 /// Whether an error says that a shard was not where it was looked for.
@@ -511,7 +533,7 @@ fn went_away(e: &DbError) -> bool {
 impl Session {
     /// Answers a query that a shard cannot, for a query inside it reads
     /// rows of every shard.
-    pub(super) async fn in_steps(&self, known: &Arc<Sharded>, q: &Query, params: &[Value]) -> DbResult<Vec<Response>> {
+    pub(super) async fn in_steps(&self, known: &Arc<Sharded>, q: &Query, params: &[Value], deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let mut tries = 0;
         loop {
             let mut steps = Steps {
@@ -525,6 +547,7 @@ impl Session {
                 named: 0,
                 open: HashMap::new(),
                 any: self.id as u32 % known.map.bits.len() as u32,
+                deadline,
             };
             let answer = steps.answer(q.clone(), 0).await;
             tries += 1;
@@ -805,7 +828,13 @@ impl Steps {
             });
         }
         let mut sets: Vec<Option<RowSet>> = (0..count).map(|_| None).collect();
-        while let Some(joined) = asking.join_next().await {
+        loop {
+            let next = asking.join_next();
+            let joined = match self.deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline.into(), next).await.map_err(|_| DbError::new(ErrorCode::Timeout, "the statement ran past its deadline"))?,
+                None => next.await,
+            };
+            let Some(joined) = joined else { break };
             let (n, shard, kept, answer) = joined.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))??;
             self.open.insert(shard, kept);
             match answer {
@@ -853,5 +882,64 @@ fn each_run(access: &mut Access, places: &[usize], wanted: &[Vec<Value>]) {
             }
         }
         ranges.push(run);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use database_protocol::expr::{col, param, val};
+
+    fn map() -> Map {
+        let split = |key: Vec<(String, Type)>, columns: &[(&str, Type)]| Split { key, leading: Vec::new(), columns: columns.iter().map(|(name, ty)| (name.to_string(), ty.clone())).collect() };
+        let tables = [("a", split(Vec::new(), &[("id", Type::Int), ("name", Type::Text)])), ("b", split(vec![("n".to_string(), Type::Int)], &[("n", Type::Int), ("of", Type::Int), ("body", Type::Text)]))];
+        Map { version: 1, bits: vec![1, 1], tables: tables.into_iter().map(|(name, split)| (name.to_string(), split)).collect() }
+    }
+
+    #[test]
+    fn a_query_stands_alone_if_every_name_in_it_is_its_own() {
+        let (map, b) = (map(), || Query::table("b").planned());
+        let alone = |q: Query| stands_alone(&map, &q);
+        assert!(alone(b().filter(col("of").eq(3)).select("n", col("b.n"))));
+        assert!(!alone(b().filter(col("of").eq(col("id")))));
+        assert!(!alone(b().filter(col("of").eq(col("a.id")))));
+        assert!(alone(b().join(Query::table("a").key([col("of")])).filter(col("name").eq("x"))));
+        // A join's way in is read before the joined table's row is.
+        assert!(!alone(b().join(Query::table("a").key([col("name")]))));
+        // A name of a selected item is one for the order, not the filter.
+        assert!(alone(b().select("twice", col("n")).order_by(col("twice"))));
+        assert!(!alone(b().filter(col("twice").gt(1)).select("twice", col("n"))));
+        // What a query inside it names is its own if it has it.
+        assert!(alone(b().filter(exists(Query::table("a").planned().filter(col("id").eq(col("of")))))));
+        assert!(!alone(b().filter(exists(Query::table("a").planned().filter(col("id").eq(col("c.of")))))));
+        assert!(alone(Query::row().each("item", val(Value::List(Vec::new()))).select("most", col("item"))));
+        // The rank of a search is that search's.
+        let search = Query::table("b").search("b_body", Vec::<Expr>::new(), "word");
+        assert!(alone(search.order_by(Expr::Rank.desc())));
+        assert!(!alone(b().order_by(Expr::Rank.desc())));
+    }
+
+    #[test]
+    fn keys_are_asked_for_without_a_condition_that_could_fail_after_one_left_out() {
+        let map = map();
+        let open = || hole(0).gt(1);
+        let left = |filter: Expr| loosened(&map, &Query::table("a").planned().filter(filter), &[Value::Int(4), Value::Text("x".into())]).unwrap().filter;
+        let (sound, fails) = (col("id").lt(5), (val(1) / col("id")).gt(0));
+        assert_eq!(left(open()), None);
+        assert_eq!(left(fails.clone().and(open()).and(sound.clone())), Some(fails.clone().and(sound.clone())), "tested before it");
+        assert_eq!(left(open().and(fails.clone()).and(sound.clone())), Some(sound.clone()));
+        assert_eq!(left(open().and(col("id").eq("text"))), None, "an int compared with a text is an error");
+        assert_eq!(left(open().and(col("id").eq(param(0)))), Some(col("id").eq(param(0))));
+        assert_eq!(left(open().and(col("id").eq(param(1)))), None);
+        assert_eq!(left(open().and(col("name").like("a%"))), Some(col("name").like("a%")));
+        // In a joined table's condition, which is tested before the
+        // query's own.
+        let join = |filter: Expr| Query::table("b").planned().join(Query::table("a").key([col("of")]).filter(filter)).filter(fails.clone());
+        assert_eq!(loosened(&map, &join(open()), &[]).unwrap().filter, None);
+        assert_eq!(loosened(&map, &join(sound), &[]).unwrap().filter, Some(fails.clone()));
+        // Which rows are joined to none would change.
+        assert!(loosened(&map, &Query::table("b").planned().left_join(Query::table("a").key([col("of")]).filter(open())), &[]).is_none());
+        assert!(loosened(&map, &Query::table("b").planned().join(Query::table("a").key([col("of")]).filter(open()).limit(1)), &[]).is_none());
+        assert!(loosened(&map, &Query::table("b").planned().join(Query::table("a").key([open()])), &[]).is_none());
     }
 }

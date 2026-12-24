@@ -2364,7 +2364,7 @@ the last step, and asks the shard which keys it holds: a shard split
 since the map was read says other bits, and the map is read again. If a
 shard moves or its server goes away in between, the transaction is
 gone, and the query is begun again from its first step, four times at
-the most.
+the most. The statement's deadline holds over all of the steps.
 
 **What `each` does with a long list** is in a cluster's build told by
 the items' bytes and not by comparing each with every other

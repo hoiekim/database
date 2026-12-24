@@ -2594,6 +2594,7 @@ async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_datab
             .column(ColumnDef::new("day", Type::Date))
             .primary_key(["sale"])
             .index(IndexDef::new("sales_by_person").on(["person", "day"]))
+            .index(IndexDef::new("sales_totals").on(["person"]).summary(["person"], [("kind", count())]))
     };
     shop.create_reference_table(people()).await?;
     shop.create_reference_table(goods()).await?;
@@ -2679,7 +2680,9 @@ async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_datab
     // Left out of a left join, a condition would change which rows are
     // joined to none, and so which keys are asked for.
     let joined = named(every().left_join(Query::table("people").alias("f").key([col("p.friend")]).filter(exists(Query::table("sales").alias("s").planned().filter(col("s.person").eq(col("f.id")))))));
-    for refused in [other, compared, listed, joined] {
+    // `kind` is the index's own total, and not the goods' column.
+    let of_groups = Query::table("goods").planned().filter(exists(Query::table("sales").index("sales_totals", KeyRange::all()).filter(col("person").eq(col("kind"))))).select("code", col("code"));
+    for refused in [other, compared, listed, joined, of_groups] {
         let refused = shop.query(refused.clone()).await.expect_err("a query that needs rows moved");
         assert_eq!(refused.code, ErrorCode::InvalidRequest, "{refused}");
         assert!(refused.message.contains("another shard"), "{refused}");

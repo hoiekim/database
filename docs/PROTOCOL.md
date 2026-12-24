@@ -1299,7 +1299,7 @@ a transaction:
   every shard before that one, by these same rules;
 - one of kind `Exists` that does not group, or of kind `Scalar` that
   aggregates without `group_by` or `having`, with no `offset`, that
-  names columns of the query it is in only in conditions of its
+  reads no summary index and names columns of the query it is in only in conditions of its
   filter's outermost `and`, each `=` between an expression of its own
   rows and one of those columns, or in the leading values, the same in
   both bounds, of the one range of its primary key or index. The

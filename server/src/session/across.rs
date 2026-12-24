@@ -285,7 +285,7 @@ impl Session {
         }
     }
 
-    async fn across_once(&mut self, request: Box<Request>, _deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+    async fn across_once(&mut self, request: Box<Request>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         // A transaction of the connection's own, or one it begins or
         // ends here.
         if self.spanning.is_some() || matches!(*request, Request::Begin { .. } | Request::BeginWith { .. } | Request::Commit | Request::Rollback) {
@@ -349,7 +349,7 @@ impl Session {
             Request::Hello { .. } => Err(DbError::invalid("already greeted")),
             statement => {
                 let statement = self.whole(statement)?;
-                self.statement_across(statement).await
+                self.statement_across(statement, deadline).await
             }
         }
     }
@@ -369,7 +369,7 @@ impl Session {
         }
     }
 
-    async fn statement_across(&mut self, statement: Request) -> DbResult<Vec<Response>> {
+    async fn statement_across(&mut self, statement: Request, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let known = self.map_for(&[&statement]).await?;
         let (inner, params) = bare(&statement);
         if !matches!(inner, Request::Query(_) | Request::Insert(_) | Request::Update(_) | Request::Delete(_)) {
@@ -389,7 +389,7 @@ impl Session {
             return match inner {
                 // Behind a pointer: what every other statement's task
                 // keeps room for is not to grow by this one's.
-                Request::Query(q) => Box::pin(self.in_steps(&known, q, params)).await,
+                Request::Query(q) => Box::pin(self.in_steps(&known, q, params, deadline)).await,
                 _ => Err(reads_another_shard()),
             };
         }
