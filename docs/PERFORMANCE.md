@@ -2761,9 +2761,9 @@ store takes:
 | A request to a database that is awake | 0 | none |
 | A database let go | 9 or 10 | the last of its log written |
 | Woken from the file its server kept | 17 or 18 | none, at any size |
-| Woken from the archive, 1 MB | 33 | the pages its first request reads |
-| Woken from the archive, 98 MB | 54 | the same |
-| Woken from the archive, 980 MB | 57 | the same |
+| Woken from the archive, 1 MB | 29 | the pages its first request reads |
+| Woken from the archive, 98 MB | 51 | the same |
+| Woken from the archive, 980 MB | 53 | the same |
 
 What a wake costs is how many of its requests wait on one another, not
 how many there are. Each request of the stand-in was held 20 ms here
@@ -2775,9 +2775,9 @@ the most:
 
 | Woken, and a row read, each request held 20 ms | Before | Now |
 |---|---:|---:|
-| From the archive, 1 MB | 832 ms (625 to 997) | 357 ms (315 to 360) |
-| From the archive, 98 MB | 1,293 ms (1,084 to 1,460) | 361 ms (317 to 363) |
-| From the archive, 980 MB | 1,433 ms (1,276 to 1,603) | 362 ms (318 to 368) |
+| From the archive, 1 MB | 832 ms (625 to 997) | 354 ms (313 to 355) |
+| From the archive, 98 MB | 1,293 ms (1,084 to 1,460) | 357 ms (316 to 358) |
+| From the archive, 980 MB | 1,433 ms (1,276 to 1,603) | 359 ms (317 to 363) |
 | From the file its server kept, 1 MB or 98 MB | 355 ms | 315 ms |
 | Let go, a database whose server keeps none of it | 129 to 131 ms | 128 to 130 ms |
 
@@ -2802,7 +2802,7 @@ What is read after the wake, with each request held 20 ms, at 980 MB:
 
 | | Before | Now |
 |---|---:|---:|
-| 2,000 rows by their keys, from all over it, the first time | 0.09 ms each | 0.21 ms each |
+| 2,000 rows by their keys, from all over it, the first time | 0.09 ms each | 0.19 ms each |
 | The same rows again | 0.06 ms each | 0.05 ms each |
 | Every row counted | 1.1 s | 1.1 s |
 
@@ -2819,10 +2819,10 @@ measured against a store here.
 
 The wake from the archive copies nothing, so its requests do not grow
 with the database; they grow with what there is to open, a request for
-each layer and two for one larger than 128 KiB, made at once. Each of
-the five wakes measured carries on the one before, and the larger
-databases have more layers from their load: that is why the 980 MB
-takes 57 requests where the megabyte takes 33. Before the archive held
+each layer and two for one that may be larger than 128 KiB, made at
+once. Each of the five wakes measured carries on the one before, and
+the larger databases have more layers from their load: that is why the
+980 MB takes 53 requests where the megabyte takes 29. Before the archive held
 pages, a database was copied when it woke: 25 requests for the
 megabyte and 55 for the 98, one for every 8 MB read and one for every
 8 MB written, and more with every megabyte.
