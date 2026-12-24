@@ -1009,9 +1009,16 @@ class Across:
         # the transaction when it began there, and the database is asked to
         # commit the parts, at one place in its order or none of them: all
         # at once. A shard brought the commit before the seal waits for it.
-        parts = [(shard, self._tickets[shard]) for shard, _ in open_]
-        with self._whole.acquire() as whole:
-            answers = call_each([*((_conn(lease), codec.request(codec.SHARD, codec.SHARD_SEAL)) for _, lease in open_), (whole, codec.request(codec.SHARD, codec.SHARD_COMMIT, parts))])
+        try:
+            parts = [(shard, self._tickets[shard]) for shard, _ in open_]
+            whole = self._whole.acquire()
+        except BaseException:
+            # Where nothing can be asked, each shard's part is rolled back
+            # and its connection given back.
+            end([lease for _, lease in open_], codec.ROLLBACK)
+            raise
+        with whole as conn:
+            answers = call_each([*((_conn(lease), codec.request(codec.SHARD, codec.SHARD_SEAL)) for _, lease in open_), (conn, codec.request(codec.SHARD, codec.SHARD_COMMIT, parts))])
         committed = answers.pop()
         failed: Optional[DbError] = None
         unsealed: List[Lease] = []

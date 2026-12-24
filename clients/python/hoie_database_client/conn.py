@@ -1048,6 +1048,10 @@ def _with_statements(request: ast.Request, change: Callable[[int, Optional[ast.R
         return ast.Request(kind, (tuple((_with_statements(statement, change), expect) for statement, expect in items),))
     if kind == codec.EXPLAIN:
         return ast.Request(kind, (_with_statements(args[0], change),))
+    if kind == codec.SHARD and args[0] == codec.SHARD_BEGIN_WITH and args[2] is not None:
+        # A shard begun with the transaction's first statement.
+        sub, at, statement = args
+        return ast.Request(kind, (sub, at, _with_statements(statement, change)))
     return request
 
 

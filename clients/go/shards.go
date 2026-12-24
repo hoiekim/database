@@ -1431,17 +1431,23 @@ func (a *across) finish(ctx context.Context, commit bool) error {
 	// the transaction when it began there, and the database is asked to
 	// commit the parts, at one place in its order or none of them: all at
 	// once. A shard brought the commit before the seal waits for it.
+	// Where nothing can be asked, each shard's part is rolled back and its
+	// connection given back.
+	abandon := func(err error) error {
+		each(open, func(_ int, o openShard) error { return end(ctx, o.lease, reqRollback) })
+		return err
+	}
 	parts := make([]sealed, len(open))
 	for i, o := range open {
 		ticket, given := a.tickets[o.shard]
 		if !given {
-			return unexpectedOfShard("the beginning of a transaction")
+			return abandon(unexpectedOfShard("the beginning of a transaction"))
 		}
 		parts[i] = sealed{o.shard, ticket}
 	}
 	l, err := a.whole.acquire(ctx)
 	if err != nil {
-		return err
+		return abandon(err)
 	}
 	defer l.release()
 	var committed error

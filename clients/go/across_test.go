@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // A transaction of a sharded database, on its shards, against a server
@@ -540,5 +541,63 @@ func TestTheRequestsOfATransactionAcrossShardsAreTheDocumentsBytes(t *testing.T)
 	putRequest(w, shardBeginWithRequest(nil, nil))
 	if got := hex.EncodeToString(w.buf); got != "170d0000" {
 		t.Errorf("begun with no statement: %s", got)
+	}
+}
+
+// A transaction across shards whose database cannot be reached at its
+// commit (here, its connections all taken until the wait is over) ends
+// its part on each shard and gives their connections back: the next
+// transaction has them.
+func TestATransactionWhoseDatabaseCannotBeReachedAtItsCommitRollsBackOnEachShard(t *testing.T) {
+	ctx := context.Background()
+	s := newAcrossServer(t)
+	// One connection to each shard: one not given back would be waited
+	// for by the next transaction until its context is over.
+	db := s.client(t, func(c *Config) { c.PoolSize = 1 })
+	both := func(tx *Transaction) {
+		t.Helper()
+		for _, customer := range []int{inOne, inTwo} {
+			if _, err := tx.Query(ctx, QueryTable("orders").Key(customer, 1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tx, err := db.BeginOptimistic(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	both(tx)
+	s.noted()
+	for range cap(db.pool.slots) {
+		db.pool.slots <- struct{}{}
+	}
+	waiting, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := tx.Commit(waiting); err == nil {
+		t.Fatal("committed with no connection to the database")
+	}
+	for range cap(db.pool.slots) {
+		<-db.pool.slots
+	}
+	// Its context over, each shard's part is ended by its connection
+	// closing, which rolls it back there: nothing was sealed or committed.
+	for _, line := range s.noted() {
+		if strings.Contains(line, "seal") || strings.Contains(line, "commit") {
+			t.Errorf("sent %q", line)
+		}
+	}
+	next, cancelNext := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelNext()
+	tx, err = db.BeginOptimistic(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, customer := range []int{inOne, inTwo} {
+		if _, err := tx.Query(next, QueryTable("orders").Key(customer, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(next); err != nil {
+		t.Fatal(err)
 	}
 }

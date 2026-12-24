@@ -749,14 +749,17 @@ export class Conn {
  */
 const REMEMBERED_STATEMENTS = 4 * 256;
 
-/** Calls `f` with each prepared statement a request holds: itself, a transaction's first statement, an explained one, the statements of a batch. */
-function forEachPrepared(request: ast.Request, f: (id: bigint, statement: ast.Request | null) => void): void {
+/** Calls `f` with each prepared statement a request holds: itself, a transaction's first statement (on a shard too), an explained one, the statements of a batch. */
+export function forEachPrepared(request: ast.Request, f: (id: bigint, statement: ast.Request | null) => void): void {
   switch (request.kind) {
     case "prepared":
       return f(request.id, request.statement);
     case "begin_with":
     case "explain":
       return forEachPrepared(request.statement, f);
+    case "shard":
+      if (request.shard.kind === "begin_with" && request.shard.statement !== null) forEachPrepared(request.shard.statement, f);
+      return;
     case "batch":
       for (const item of request.items) forEachPrepared(item.statement, f);
       return;
@@ -766,13 +769,17 @@ function forEachPrepared(request: ast.Request, f: (id: bigint, statement: ast.Re
 }
 
 /** The request with the prepared statements the server keeps for the connection named by their numbers alone. */
-function withoutKept(request: ast.Request, kept: ReadonlySet<bigint>): ast.Request {
+export function withoutKept(request: ast.Request, kept: ReadonlySet<bigint>): ast.Request {
   switch (request.kind) {
     case "prepared":
       return request.statement !== null && kept.has(request.id) ? { ...request, statement: null } : request;
     case "begin_with":
     case "explain":
       return { ...request, statement: withoutKept(request.statement, kept) };
+    case "shard":
+      return request.shard.kind === "begin_with" && request.shard.statement !== null
+        ? { ...request, shard: { ...request.shard, statement: withoutKept(request.shard.statement, kept) } }
+        : request;
     case "batch":
       return { ...request, items: request.items.map((item) => ({ ...item, statement: withoutKept(item.statement, kept) })) };
     default:

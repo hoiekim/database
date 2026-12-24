@@ -425,3 +425,23 @@ class RefusedBeforeSending(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShardBegunWithAPreparedStatement(unittest.TestCase):
+    def test_a_prepared_statement_a_shard_is_begun_with_is_kept_and_goes_by_its_number_once_kept(self) -> None:
+        from hoie_database_client.conn import _with_statements
+
+        statement = codec.request(codec.PING)
+        begun = codec.request(codec.SHARD, codec.SHARD_BEGIN_WITH, None, codec.request(codec.PREPARED, 7, statement, ()))
+        seen: List[Any] = []
+
+        def note(id_: int, inner: Any) -> Any:
+            seen.append((id_, inner is not None))
+            return None
+
+        short = _with_statements(begun, note)
+        self.assertEqual(seen, [(7, True)])
+        self.assertEqual(short.args[2].args, (7, None, ()))
+        # Begun alone, it holds none.
+        alone = codec.request(codec.SHARD, codec.SHARD_BEGIN_WITH, None, None)
+        self.assertIs(_with_statements(alone, lambda *_: self.fail("no statement")), alone)

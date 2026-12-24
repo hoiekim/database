@@ -329,3 +329,18 @@ test("over a Transport, a database in the process, each request brings its prepa
   assert.equal(hex(written[4]!), hex(encodeRequest({ kind: "batch", items: [{ statement: run(prepared, [5]), expect: null }] }, 60_000n)));
   db.close();
 });
+
+test("a prepared statement a shard is begun with is one a connection keeps, and goes by its number once kept", async () => {
+  const { forEachPrepared, withoutKept } = await import("../src/conn.js");
+  const statement: ast.Request = { kind: "ping" };
+  const begun: ast.Request = { kind: "shard", shard: { kind: "begin_with", at: null, statement: { kind: "prepared", id: 7n, statement, params: [] } } };
+  const found: [bigint, boolean][] = [];
+  forEachPrepared(begun, (id, s) => found.push([id, s !== null]));
+  assert.deepEqual(found, [[7n, true]]);
+  const short = withoutKept(begun, new Set([7n]));
+  assert.deepEqual(short, { kind: "shard", shard: { kind: "begin_with", at: null, statement: { kind: "prepared", id: 7n, statement: null, params: [] } } });
+  // Begun alone, it holds none.
+  const alone: ast.Request = { kind: "shard", shard: { kind: "begin_with", at: null, statement: null } };
+  forEachPrepared(alone, () => assert.fail("no statement"));
+  assert.equal(withoutKept(alone, new Set([7n])), alone);
+});

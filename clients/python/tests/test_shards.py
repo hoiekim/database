@@ -395,6 +395,33 @@ class Across(unittest.TestCase):
         if pattern:
             self.assertRegex(str(caught.exception), pattern)
 
+    def test_a_transaction_whose_database_cannot_be_reached_at_its_commit_rolls_back_on_each_shard(self) -> None:
+        from unittest import mock
+
+        from hoie_database_client import conn as connections
+
+        log: List[str] = []
+        db = self.connect(log, {})
+        tx = db.begin_optimistic()
+        tx.get("orders", [1, 1])
+        tx.get("orders", [2, 1])
+        del log[:]
+        acquire = connections.Pool.acquire
+
+        def unreachable(pool: connections.Pool) -> connections.Lease:
+            if pool.config.database == "shop":
+                raise DbError(ErrorCode.CONNECTION, "cannot reach the database")
+            return acquire(pool)
+
+        with mock.patch.object(connections.Pool, "acquire", unreachable):
+            self.refused(ErrorCode.CONNECTION, tx.commit)
+        # Nothing was sealed or committed; each shard rolled back, and its
+        # connection given back for the next transaction.
+        self.assertEqual(sorted(log), ["shop--1 rollback", "shop--2 rollback"])
+        tx = db.begin_optimistic()
+        tx.get("orders", [1, 1])
+        tx.commit()
+
     def test_a_transaction_begins_on_each_shard_it_comes_to_and_commits_on_one_there_and_on_several_through_the_database(self) -> None:
         log: List[str] = []
         errors: Dict[str, str] = {}

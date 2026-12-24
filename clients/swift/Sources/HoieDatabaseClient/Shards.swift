@@ -1203,13 +1203,21 @@ final class Across {
         // commit the parts, at one place in its order or none of them: all
         // at once. A shard brought the commit before the seal waits for it.
         var parts: [SealedPart] = []
-        for part in ending {
-            guard let ticket = tickets[part.shard] else {
-                throw Across.unexpectedOfShard("the beginning of a transaction")
+        let lease: Lease
+        do {
+            for part in ending {
+                guard let ticket = tickets[part.shard] else {
+                    throw Across.unexpectedOfShard("the beginning of a transaction")
+                }
+                parts.append(SealedPart(shard: part.shard, ticket: ticket))
             }
-            parts.append(SealedPart(shard: part.shard, ticket: ticket))
+            lease = try whole.acquire()
+        } catch {
+            // Where nothing can be asked, each shard's part is rolled back
+            // and its connection given back.
+            _ = Across.end(ending, .rollback)
+            throw error
         }
-        let lease = try whole.acquire()
         defer {
             lease.release()
         }

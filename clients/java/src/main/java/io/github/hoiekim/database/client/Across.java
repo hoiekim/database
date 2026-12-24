@@ -333,15 +333,24 @@ final class Across {
         // commit the parts, at one place in its order or none of them: all at
         // once. A shard brought the commit before the seal waits for it.
         List<Object[]> parts = new ArrayList<>();
-        for (Open o : ending) {
-            byte[] ticket = tickets.get(o.shard());
-            if (ticket == null) {
-                throw unexpected("the beginning of a transaction");
+        Lease whole;
+        try {
+            for (Open o : ending) {
+                byte[] ticket = tickets.get(o.shard());
+                if (ticket == null) {
+                    throw unexpected("the beginning of a transaction");
+                }
+                parts.add(new Object[] {o.shard(), ticket});
             }
-            parts.add(new Object[] {o.shard(), ticket});
+            whole = this.whole.acquire();
+        } catch (RuntimeException | Error e) {
+            // Where nothing can be asked, each shard's part is rolled back
+            // and its connection given back.
+            end(ending, Codec.ROLLBACK);
+            throw e;
         }
         List<Object> answers;
-        try (Lease whole = this.whole.acquire()) {
+        try (whole) {
             List<Conn> conns = new ArrayList<>(conns(ending));
             List<Request> requests = new ArrayList<>(ending.stream().map(o -> new Request(Codec.SHARD, Codec.SHARD_SEAL)).toList());
             conns.add(whole.conn());
