@@ -723,6 +723,8 @@ mod role;
 #[cfg(feature = "cluster")]
 mod shard;
 #[cfg(feature = "cluster")]
+mod steps;
+#[cfg(feature = "cluster")]
 pub(crate) use shard::KeptSealed;
 
 fn rows(set: RowSet) -> Vec<Response> {

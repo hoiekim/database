@@ -451,6 +451,8 @@ impl Tx {
             watch: self.watch.as_deref(),
             #[cfg(feature = "cluster")]
             held: self.held(),
+            #[cfg(feature = "cluster")]
+            given: &[],
         }
     }
 

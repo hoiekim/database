@@ -51,6 +51,9 @@ pub struct Ctx<'a> {
     /// decided: what those have set aside, which it may not write.
     #[cfg(feature = "cluster")]
     pub held: Option<&'a crate::aside::Shard>,
+    /// The tables the statement brought with it (`given.rs`).
+    #[cfg(feature = "cluster")]
+    pub given: &'a [crate::given::Given],
 }
 
 #[cfg(feature = "cluster")]
@@ -1752,7 +1755,7 @@ mod tests {
             let frames = [Frame { alias: "throttle", table: &table, row: Some(&row) }];
             let scope = Scope { frames: &frames, excluded: Some(&excluded_values), ..Scope::default() };
             for now in [0, 60_000_000, 160_000_000] {
-                let ctx = Ctx { pages: &p, catalog: &catalog, now, deadline: None, tape: Some(&tape), params: &[], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
+                let ctx = Ctx { pages: &p, catalog: &catalog, now, deadline: None, tape: Some(&tape), params: &[], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] };
                 for exprs in &statements {
                     let mut assignments = Assignments::new();
                     let shared: Result<Vec<Value>> = exprs.iter().map(|e| assignments.eval(&ctx, &scope, e)).collect();
@@ -1825,7 +1828,7 @@ mod tests {
             col("body").lower(),
         ];
         let (catalog, cost) = (Catalog::default(), Cost::default());
-        let ctx = Ctx { pages: &p, catalog: &catalog, now: 0, deadline: None, tape: None, params: &[Value::Int(5)], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
+        let ctx = Ctx { pages: &p, catalog: &catalog, now: 0, deadline: None, tape: None, params: &[Value::Int(5)], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] };
         let names = ["outside".to_string()];
         let values = [Value::Int(1)];
         let outer = Scope { named: Some((&names, &values)), ..Scope::default() };

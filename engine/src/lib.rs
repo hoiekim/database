@@ -24,6 +24,8 @@ pub mod exec;
 #[cfg(feature = "cluster")]
 pub mod fast;
 pub mod fts;
+#[cfg(feature = "cluster")]
+pub mod given;
 pub mod keys;
 #[cfg(feature = "cluster")]
 pub mod layer;

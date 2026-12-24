@@ -2566,6 +2566,135 @@ async fn a_query_that_counts_or_groups_answers_over_every_shard_as_over_one_data
     Ok(())
 }
 
+// R-O36. A query whose inner queries read rows of every shard answers as over
+// one database: an inner query that stands alone, one that finds its
+// rows by a key its table is not split by, a query over the rows of
+// another, and these inside one another. The same queries are asked of
+// a sharded database and of a database with the same rows, and the
+// answers compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_database() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    administrator.admin().create_database("one", PASSWORD).await?;
+    let (shop, one) = (Client::connect_url(&url(&router, "shop")).await?, Client::connect_url(&url(&router, "one")).await?);
+    // People and goods on every shard; sales split by their own number,
+    // so that a person's, and an item's, are on all of them.
+    let people = || TableDef::new("people").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("name", Type::Text)).column(ColumnDef::new("friend", Type::Int).nullable()).column(ColumnDef::new("limit", Type::Float)).primary_key(["id"]);
+    let goods = || TableDef::new("goods").column(ColumnDef::new("code", Type::Text)).column(ColumnDef::new("kind", Type::Int)).primary_key(["code"]);
+    let sales = || {
+        TableDef::new("sales")
+            .column(ColumnDef::new("sale", Type::Int))
+            .column(ColumnDef::new("person", Type::Int).nullable())
+            .column(ColumnDef::new("code", Type::Text))
+            .column(ColumnDef::new("amount", Type::Int))
+            .column(ColumnDef::new("day", Type::Date))
+            .primary_key(["sale"])
+            .index(IndexDef::new("sales_by_person").on(["person", "day"]))
+    };
+    shop.create_reference_table(people()).await?;
+    shop.create_reference_table(goods()).await?;
+    shop.create_sharded_table(sales(), ["sale"]).await?;
+    for def in [people(), goods(), sales()] {
+        one.create_table(def).await?;
+    }
+    let mut rows = Insert::into("people").columns(["id", "name", "friend", "limit"]);
+    for id in 0..40i64 {
+        let friend = if id % 6 == 0 { Value::Null } else { Value::Int((id * 7) % 45) };
+        rows = rows.values([Value::Int(id), Value::Text(format!("person {id}")), friend, Value::Float((id % 9) as f64 * 40.5)]);
+    }
+    let kinds = (0..12i64).fold(Insert::into("goods").columns(["code", "kind"]), |insert, n| insert.values([Value::Text(format!("g{n}")), Value::Int(n % 4)]));
+    // Some of nobody, some of people there are none of, and nobody's
+    // from 30 on but one.
+    let sold = (0..400i64).fold(Insert::into("sales").columns(["sale", "person", "code", "amount", "day"]), |insert, n| {
+        let person = match n {
+            7 => Value::Int(35),
+            _ if n % 13 == 0 => Value::Null,
+            _ if n % 29 == 0 => Value::Int(77),
+            _ => Value::Int(n * n % 30),
+        };
+        insert.values([Value::Int(n), person, Value::Text(format!("g{}", n * 5 % 14)), Value::Int(n * 37 % 101 - 10), Value::Date((n % 50) as i32)])
+    });
+    for db in [&shop, &one] {
+        for insert in [rows.clone(), kinds.clone(), sold.clone()] {
+            db.insert(insert).await?;
+        }
+    }
+    let every = || Query::table("people").alias("p").planned();
+    let theirs = || Query::table("sales").alias("s").planned().filter(col("s.person").eq(col("p.id")));
+    let how_many = || scalar(theirs().select("n", count()));
+    let average = || scalar(Query::table("sales").alias("x").planned().filter(col("x.code").eq(col("s.code"))).select("mean", avg(col("x.amount"))));
+    let by_code = || Query::table("sales").planned().group_by([col("code")]).select("total", sum(col("amount")));
+    let named = |q: Query| q.select("id", col("p.id")).order_by(col("id"));
+    let of_sales = |q: Query| q.select("sale", col("s.sale")).order_by(col("sale"));
+    let queries: Vec<(&str, Query)> = vec![
+        ("an average of the row's kind, of the table itself", of_sales(Query::table("sales").alias("s").planned().filter(col("s.amount").gt(average())))),
+        ("the same, counted and joined", Query::table("sales").alias("s").planned().join(Query::table("goods").alias("g").key([col("s.code")])).filter(col("g.kind").eq(1).and(col("s.amount").lt(average()))).group_by([col("g.code")]).select("code", col("g.code")).select("n", count()).select("total", sum(col("s.amount"))).order_by(col("code"))),
+        ("who has some", named(every().filter(exists(theirs())))),
+        ("who has none", named(every().filter(exists(theirs()).not()))),
+        ("who has one of a kind", named(every().filter(exists(theirs().join(Query::table("goods").alias("g").key([col("s.code")]).filter(col("g.kind").eq(2))).filter(col("s.amount").gt(60)))))),
+        ("how many each has, those with none too", named(every().select("n", how_many()))),
+        ("how many have how many", every().group_by([how_many()]).select("n", how_many()).select("people", count()).order_by(col("people").desc()).order_by(col("n").desc())),
+        ("ordered and cut by it", every().select("id", col("p.id")).order_by(how_many().desc()).order_by(col("id")).limit(7).offset(2)),
+        ("what holds an aggregate of no row", named(every().select("n", scalar(theirs().select("t", coalesce([sum(col("s.amount")), val(-1)]) + count() * 2))))),
+        ("by a run of an index", named(every().select("last", scalar(Query::table("sales").alias("s").index("sales_by_person", KeyRange::eq([col("p.id")])).select("last", max(col("s.day"))))))),
+        ("by a run of an index within bounds", named(every().select("n", scalar(Query::table("sales").alias("s").index("sales_by_person", KeyRange::within([col("p.id")], Bound::included([Value::Date(5)]), Bound::excluded([Value::Date(31)]))).filter(col("s.amount").gt(0)).select("n", count()))))),
+        ("by a run of an index and a condition", named(every().filter(exists(Query::table("sales").alias("s").index("sales_by_person", KeyRange::eq([col("p.id")])).filter(col("s.sale").eq(col("p.friend"))))))),
+        ("by a key that may be NULL", named(every().select("n", scalar(Query::table("sales").alias("s").planned().filter(col("s.person").eq(col("p.friend"))).select("n", count()))))),
+        ("by two keys, one worked out", named(every().select("n", scalar(theirs().filter((col("s.amount") % 5).eq(col("p.id") % 5)).select("n", count()))))),
+        ("by a key of another type", named(every().select("n", scalar(Query::table("sales").alias("s").planned().filter(col("s.amount").eq(col("p.limit"))).select("n", count()))))),
+        ("in a joined table's condition", Query::table("goods").alias("g").planned().join(Query::table("people").alias("p").planned().filter(exists(theirs().filter(col("s.code").eq(col("g.code"))))).filter(col("p.id").lt(9))).select("code", col("g.code")).select("id", col("p.id")).order_by(col("code")).order_by(col("id"))),
+        ("either of two", named(every().filter(col("p.id").lt(3).or(exists(theirs().filter(col("s.amount").gt(80))))))),
+        ("one of a list of every shard's", named(every().filter(col("p.id").in_list(list_of(Query::table("sales").planned().filter(col("amount").gt(85)).select("person", col("person"))))))),
+        ("none of a list that holds a NULL", named(every().filter(col("p.id").not_in_list(list_of(Query::table("sales").planned().filter(col("amount").gt(85)).select("person", col("person"))))))),
+        ("a list inside a list's condition", Query::table("goods").planned().filter(col("code").in_list(list_of(Query::table("sales").alias("s").planned().filter(col("s.person").in_list(list_of(every().filter(how_many().gt(15)).select("id", col("p.id"))))).select("code", col("s.code"))))).select("code", col("code")).order_by(col("code"))),
+        ("the greatest of a grouping's rows", Query::row().each("total", list_of(by_code())).select("most", max(col("total"))).select("least", min(col("total")))),
+        ("the groups that are it", by_code().select("code", col("code")).having(sum(col("amount")).eq(scalar(Query::row().each("total", list_of(by_code())).select("most", max(col("total")))))).order_by(col("code"))),
+        ("a grouping of a grouping's rows, with their keys", Query::row().each("row", list_of(Query::table("sales").planned().group_by([col("person")]).select("row", call(Func::JsonArray, [col("person"), count()])))).group_by([col("row").json([1])]).select("n", col("row").json([1]).cast(Type::Int)).select("people", count()).order_by(col("n"))),
+        ("of one shard's rows, a query of every shard's", Query::table("sales").alias("s").key([11]).filter(col("s.amount").lt(scalar(Query::table("sales").planned().select("most", max(col("amount")))))).select("sale", col("s.sale"))),
+        ("with a condition after it that fails on the rows it leaves out", named(every().filter(exists(theirs())).filter((val(100) / (col("p.id") - 33)).lt(1000)))),
+        ("where no row asks for it", named(every().filter(col("p.id").gt(1000).and(exists(theirs()))))),
+    ];
+    let answer = |rows: &Rows| (rows.columns().to_vec(), rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>());
+    for (what, query) in &queries {
+        let plain = one.query(query.clone()).await.map_err(|e| DbError::new(e.code, format!("{what}, of one database: {}", e.message)))?;
+        let sharded = shop.query(query.clone()).await.map_err(|e| DbError::new(e.code, format!("{what}: {}", e.message)))?;
+        assert_eq!(answer(&sharded), answer(&plain), "{what}");
+        assert!(!plain.is_empty() || *what == "where no row asks for it" || what.contains("NULL"), "{what}: the plain database answers something");
+    }
+    // With values given each time.
+    let above = Prepared::new(named(every().filter(col("p.id").lt(param(1)).and(exists(theirs().filter(col("s.amount").gt(param(0))))))));
+    for (floor, below) in [(-100i64, 40i64), (60, 20), (90, 40), (1000, 40)] {
+        assert_eq!(answer(&shop.execute(&above, [floor, below]).await?), answer(&one.execute(&above, [floor, below]).await?), "above {floor}");
+    }
+    // What would need the rows themselves moved, or cannot be asked for
+    // every key at once, is refused, and so is a write or a batch.
+    let other = Query::table("sales").alias("s").planned().join(Query::table("sales").alias("t").index("sales_by_person", KeyRange::eq([col("s.person")]))).select("n", count());
+    let compared = named(every().filter(exists(Query::table("sales").alias("s").planned().filter(col("s.person").gt(col("p.id"))))));
+    let listed = named(every().filter(val(5).in_list(list_of(theirs().select("amount", col("s.amount"))))));
+    for refused in [other, compared, listed] {
+        let refused = shop.query(refused.clone()).await.expect_err("a query that needs rows moved");
+        assert_eq!(refused.code, ErrorCode::InvalidRequest, "{refused}");
+        assert!(refused.message.contains("another shard"), "{refused}");
+    }
+    assert_eq!(shop.batch(Batch::new().add(named(every().filter(exists(theirs()))))).await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(shop.delete(Delete::from("people").planned().filter(col("id").in_list(list_of(Query::table("sales").planned().select("person", col("person")))))).await.unwrap_err().code, ErrorCode::InvalidRequest);
+    // A role is held to its rights on the tables inside, as it is there.
+    for (db, name) in [(&shop, "shop"), (&one, "one")] {
+        db.roles().create("clerk", "clerk-password").await?;
+        db.roles().grant("clerk", Rights::READ, "people").await?;
+        let clerk = Client::connect_url(&format!("database://{name}:clerk-password@{}?role=clerk", router.addr())).await?;
+        let refused = clerk.query(named(every().filter(exists(theirs())))).await.expect_err("sales are not the clerk's to read");
+        assert_eq!(refused.code, ErrorCode::AccessDenied, "{name}: {refused}");
+        db.roles().grant("clerk", Rights::READ, "sales").await?;
+        assert_eq!(answer(&clerk.query(named(every().filter(exists(theirs())))).await?), answer(&one.query(named(every().filter(exists(theirs())))).await?), "{name}");
+    }
+    Ok(())
+}
+
 /// Two queries for one batch: a grouping one and a plain one.
 fn queries_of_a_batch() -> (Query, Query) {
     (Query::table("sales").planned().group_by([col("paid")]).select("paid", col("paid")).select("total", sum(col("amount"))).order_by(col("paid").asc()), Query::table("sales").planned().filter(col("customer").eq(3)).order_by(col("n").asc()).columns(["n", "amount"]))
@@ -4092,11 +4221,36 @@ fn stock_value() -> Expr {
     col("ps.ps_supplycost").mul(col("ps.ps_availqty"))
 }
 
+/// How many orders a customer `c` has that say nothing of a special
+/// request: Q13's.
+fn orders_of_customer() -> Expr {
+    scalar(Query::table("orders").planned().filter(col("o_custkey").eq(col("c.c_custkey")).and(col("o_comment").not_like("%special%requests%"))).select("orders", count()))
+}
+
+/// Q15's view: a quarter's lines by their supplier.
+fn revenue_of_suppliers() -> Query {
+    Query::table("lineitem")
+        .planned()
+        .filter(col("l_shipdate").ge(date("1996-01-01")).and(col("l_shipdate").lt(date("1996-04-01"))))
+        .join(by_key("supplier", &["l_suppkey"]))
+        .group_by([col("s_suppkey"), col("s_name"), col("s_address"), col("s_phone")])
+}
+
+/// Whether a customer's telephone is in one of Q22's countries.
+fn in_countries(of: &str) -> Expr {
+    col(&format!("{of}.c_phone")).substr(1, 2).in_list(list(["13", "31", "23", "29", "30", "18", "17"].map(val)))
+}
+
 /// TPC-H's queries with the substitution parameters of its validation
-/// run, as `bench/tpch_tables.py` asks DuckDB them: those a sharded
-/// database answers, each with the same columns in the same order.
+/// run, as `bench/tpch_tables.py` asks DuckDB them: each
+/// with the same columns in the same order.
 /// Where the benchmark orders by keys that two rows may share, a last
 /// key is added to both, so that the order is one.
+///
+/// Five of them no shard can answer, and are answered in steps
+/// (`docs/SCALING.md`, section 6). Q13 groups the customers by how many
+/// orders each has, a query over what a query gave; and Q15's greatest
+/// revenue is of the rows of the query that adds up each supplier's.
 ///
 /// Q11 is given what its subquery comes to, `german_stock`: the
 /// executor works a subquery out again for each group it tests, though
@@ -4266,12 +4420,34 @@ fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
                 .order_by(col("l_shipmode")),
         ),
         (
+            13,
+            Query::table("customer")
+                .alias("c")
+                .planned()
+                .group_by([orders_of_customer()])
+                .select("c_count", orders_of_customer())
+                .select("custdist", count())
+                .order_by(col("custdist").desc())
+                .order_by(col("c_count").desc()),
+        ),
+        (
             14,
             Query::table("lineitem")
                 .planned()
                 .filter(col("l_shipdate").ge(date("1995-09-01")).and(col("l_shipdate").lt(date("1995-10-01"))))
                 .join(by_key("part", &["l_partkey"]))
                 .select("promo_revenue", val(100.0).mul(sum(when(col("p_type").like("PROMO%"), revenue(), val(0)))).div(sum(revenue()))),
+        ),
+        (
+            15,
+            revenue_of_suppliers()
+                .having(sum(revenue()).eq(scalar(Query::row().each("total", list_of(revenue_of_suppliers().select("total", sum(revenue())))).select("most", max(col("total"))))))
+                .select("s_suppkey", col("s_suppkey"))
+                .select("s_name", col("s_name"))
+                .select("s_address", col("s_address"))
+                .select("s_phone", col("s_phone"))
+                .select("total_revenue", sum(revenue()))
+                .order_by(col("s_suppkey")),
         ),
         (
             16,
@@ -4291,6 +4467,15 @@ fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
                 .order_by(col("p_brand"))
                 .order_by(col("p_type"))
                 .order_by(col("p_size")),
+        ),
+        (
+            17,
+            Query::table("lineitem")
+                .alias("l")
+                .planned()
+                .join(by_key("part", &["l.l_partkey"]).filter(col("p_brand").eq("Brand#23").and(col("p_container").eq("MED BOX"))))
+                .filter(col("l.l_quantity").lt(scalar(Query::table("lineitem").alias("x").planned().filter(col("x.l_partkey").eq(col("l.l_partkey"))).select("q", val(0.2).mul(avg(col("x.l_quantity")))))))
+                .select("avg_yearly", sum(col("l.l_extendedprice")).div(7.0)),
         ),
         (
             18,
@@ -4335,6 +4520,28 @@ fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
                 .select("revenue", sum(revenue())),
         ),
         (
+            20,
+            Query::table("supplier")
+                .planned()
+                .join(by_key("nation", &["s_nationkey"]).filter(col("n_name").eq("CANADA")))
+                .filter(col("s_suppkey").in_list(list_of(
+                    Query::table("partsupp")
+                        .alias("ps")
+                        .planned()
+                        .join(by_key("part", &["ps.ps_partkey"]).filter(col("p_name").like("forest%")))
+                        .filter(col("ps.ps_availqty").gt(scalar(
+                            Query::table("lineitem")
+                                .planned()
+                                .filter(col("l_partkey").eq(col("ps.ps_partkey")).and(col("l_suppkey").eq(col("ps.ps_suppkey"))).and(col("l_shipdate").ge(date("1994-01-01"))).and(col("l_shipdate").lt(date("1995-01-01"))))
+                                .select("half", val(0.5).mul(sum(col("l_quantity")))),
+                        )))
+                        .select("ps_suppkey", col("ps.ps_suppkey")),
+                )))
+                .select("s_name", col("s_name"))
+                .select("s_address", col("s_address"))
+                .order_by(col("s_name")),
+        ),
+        (
             21,
             Query::table("lineitem")
                 .alias("l1")
@@ -4353,6 +4560,19 @@ fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
                 .order_by(col("numwait").desc())
                 .order_by(col("s_name"))
                 .limit(100),
+        ),
+        (
+            22,
+            Query::table("customer")
+                .alias("c")
+                .planned()
+                .filter(in_countries("c").and(col("c.c_acctbal").gt(scalar(Query::table("customer").alias("x").planned().filter(col("x.c_acctbal").gt(0.0).and(in_countries("x"))).select("mean", avg(col("x.c_acctbal")))))))
+                .filter(exists(Query::table("orders").planned().filter(col("o_custkey").eq(col("c.c_custkey")))).not())
+                .group_by([col("c.c_phone").substr(1, 2)])
+                .select("cntrycode", col("c.c_phone").substr(1, 2))
+                .select("numcust", count())
+                .select("totacctbal", sum(col("c.c_acctbal")))
+                .order_by(col("cntrycode")),
         ),
     ]
 }
@@ -4452,20 +4672,6 @@ async fn tpch_over_servers() -> DbResult<()> {
         }
         std::fs::write(answers.join(format!("q{n}.tsv")), out).unwrap();
         println!("Q{n}: {} rows in {:.2} s", answer.len(), began.elapsed().as_secs_f64());
-    }
-    // Q17 and Q20 read the lines of a part, and Q22 the orders of a
-    // customer, in a subquery: rows of every shard, by a key the table
-    // is not split by. Each is refused, as section 1 says.
-    let small_quantity = Query::table("lineitem")
-        .alias("l")
-        .planned()
-        .join(by_key("part", &["l.l_partkey"]).filter(col("p_brand").eq("Brand#23").and(col("p_container").eq("MED BOX"))))
-        .filter(col("l.l_quantity").lt(scalar(Query::table("lineitem").alias("x").planned().filter(col("x.l_partkey").eq(col("l.l_partkey"))).select("q", val(0.2).mul(avg(col("x.l_quantity")))))))
-        .select("avg_yearly", sum(col("l.l_extendedprice")).div(7.0));
-    let no_orders = Query::table("customer").alias("c").planned().filter(exists(Query::table("orders").planned().filter(col("o_custkey").eq(col("c.c_custkey")))).not()).select("numcust", count());
-    for (n, q) in [(17, small_quantity), (22, no_orders)] {
-        let refused = h.query(q).await.expect_err("a subquery by a key the table is not split by");
-        assert_eq!(refused.code, ErrorCode::InvalidRequest, "Q{n}: {refused:?}");
     }
     Ok(())
 }

@@ -60,7 +60,7 @@ fn merged(answers: Vec<Vec<Response>>, merge: &Merge) -> DbResult<Vec<Response>>
 /// `asked_of_each(q)`, in the order of the shards: their groups put
 /// together, for a query that groups or aggregates, and else their
 /// rows, in the query's order and cut as it says.
-fn read_of(q: &Query, sets: Vec<RowSet>) -> DbResult<RowSet> {
+pub(super) fn read_of(q: &Query, sets: Vec<RowSet>) -> DbResult<RowSet> {
     if q.is_aggregate() {
         // What it selects outside its aggregates each shard worked
         // out, parameters and the time among it: none is needed here.
@@ -82,7 +82,7 @@ fn read_of(q: &Query, sets: Vec<RowSet>) -> DbResult<RowSet> {
 /// A query for several shards as each of them is asked it: its first
 /// rows, as many as could be asked for of all, with what they are
 /// ordered by after their columns.
-fn asked_of_each(known: &Sharded, q: &Query) -> DbResult<Query> {
+pub(super) fn asked_of_each(known: &Sharded, q: &Query) -> DbResult<Query> {
     if q.is_aggregate() {
         return database_engine::exec::asked_of_each_shard(q).map_err(|e| e.into_db());
     }
@@ -204,7 +204,7 @@ fn by_statement(count: usize, held: Vec<Vec<u32>>, answers: Vec<Vec<Vec<Response
     Ok(responses)
 }
 
-fn reads_another_shard() -> DbError {
+pub(super) fn reads_another_shard() -> DbError {
     DbError::invalid("the statement reads rows of another shard than the one its own rows are in: read them in a statement of their own, in the same transaction")
 }
 
@@ -383,9 +383,15 @@ impl Session {
             _ => {}
         }
         // On several: each runs it on its own rows, and so can read no
-        // other shard's.
+        // other shard's. A query inside it that does is answered first
+        // (`steps.rs`).
         if route != own || !known.map.apart(&statement, &[]) {
-            return Err(reads_another_shard());
+            return match inner {
+                // Behind a pointer: what every other statement's task
+                // keeps room for is not to grow by this one's.
+                Request::Query(q) => Box::pin(self.in_steps(&known, q, params)).await,
+                _ => Err(reads_another_shard()),
+            };
         }
         if let Request::Query(q) = inner {
             return self.fan_out(&known, &route, q, params).await;

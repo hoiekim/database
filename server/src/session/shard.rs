@@ -327,6 +327,36 @@ impl Session {
         Ok(self.database()?.database().clone())
     }
 
+    /// Answers a query that reads, beside the shard's tables, those
+    /// given with it (`Shard::With`): in the reading transaction this
+    /// connection holds, so that each step of a query over every shard
+    /// reads the shard at one version.
+    fn with_given(&mut self, given: Vec<database_protocol::message::Given>, request: Request, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        let db = self.database()?;
+        self.role_still_stands(&db)?;
+        let (query, params) = match request {
+            Request::Prepared { statement: Some(statement), params, .. } => (Arc::unwrap_or_clone(statement), params),
+            other => (other, Vec::new()),
+        };
+        let Request::Query(q) = query else { return Err(DbError::invalid("tables are given with a query, and with no other statement")) };
+        let txn = match self.txn.take() {
+            Some(Txn::Read(txn)) => txn,
+            other => {
+                self.txn = other;
+                return Err(DbError::invalid("a query with tables given is asked in a transaction that reads"));
+            }
+        };
+        let started = Instant::now();
+        let (txn, answer) = in_place(move || {
+            let answer = given.into_iter().map(|given| database_engine::given::Given::new(&given.name, given.keys as usize, given.rows)).collect::<Result<Vec<_>, _>>().and_then(|given| txn.query_given(&q, &params, &given, deadline));
+            (txn, answer)
+        });
+        self.read = txn.take_read();
+        self.txn = Some(Txn::Read(txn));
+        self.slow(started, || "a step of a query over every shard".to_string());
+        Ok(rows(answer.map_err(into_db)?))
+    }
+
     /// Answers a request of a sharded database that came to one of its
     /// shards.
     pub(super) async fn shard(&mut self, request: Shard, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
@@ -355,6 +385,13 @@ impl Session {
                 // own: with its rights and no other.
                 let owner = (std::mem::replace(&mut self.role, (!role.is_empty()).then(|| Arc::from(role.as_str()))), std::mem::replace(&mut self.admin, false));
                 let answer = Box::pin(self.answer(request, deadline)).await;
+                (self.role, self.admin) = owner;
+                answer
+            }
+            Shard::With { role, given, request } => {
+                self.among_servers()?;
+                let owner = (std::mem::replace(&mut self.role, (!role.is_empty()).then(|| Arc::from(role.as_str()))), std::mem::replace(&mut self.admin, false));
+                let answer = self.with_given(given, *request, deadline);
                 (self.role, self.admin) = owner;
                 answer
             }

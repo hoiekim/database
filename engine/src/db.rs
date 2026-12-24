@@ -1141,7 +1141,7 @@ impl Database {
         let role = role.map(|name| crate::catalog::role_in(&snapshot.catalog, name));
         let cost = Cost::default();
         let recent = Recent { store: &self.store };
-        let ctx = Ctx { pages: &recent, catalog: &snapshot.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan: self.options.plan, role: role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
+        let ctx = Ctx { pages: &recent, catalog: &snapshot.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan: self.options.plan, role: role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] };
         let rows = exec::query(&ctx, q, &Scope::default());
         (rows, cost.take())
     }
@@ -1778,7 +1778,7 @@ impl Database {
         let mut rows_total = 0u64;
         for table in latest.catalog.tables.values() {
             let cost = Cost::default();
-            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
+            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] };
             // The rows, and the large values they name.
             let mut rows = 0u64;
             let mut blob_bytes: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
@@ -1993,7 +1993,7 @@ impl Pages for Recent<'_> {
 
 impl ReadTxn {
     pub fn ctx(&self, deadline: Option<Instant>) -> Ctx<'_> {
-        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None }
+        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] }
     }
 
     /// What its queries have read since this was last asked: see `Read`.
@@ -2010,7 +2010,15 @@ impl ReadTxn {
         // A version's pages never change, so what the thread has read
         // once it may read again from what it kept.
         let recent = Recent { store: &self.db.store };
-        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
+        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] };
+        exec::query(&ctx, q, &Scope::default())
+    }
+
+    /// `query_with`, for a query that brings tables of its own.
+    #[cfg(feature = "cluster")]
+    pub fn query_given(&self, q: &Query, params: &[Value], given: &[crate::given::Given], deadline: Option<Instant>) -> Result<RowSet> {
+        let recent = Recent { store: &self.db.store };
+        let ctx = Ctx { pages: &recent, params, given, ..self.ctx(deadline) };
         exec::query(&ctx, q, &Scope::default())
     }
 
