@@ -768,7 +768,12 @@ each vote is in its shard's log before anyone hears it. Whoever brought
 the entry reads the votes and tells the shards what they add up to; if
 it dies between the two, the next to bring the entry is given the same
 votes again and tells the same outcome, and a shard that already has
-the outcome says so, which settles it for the rest. Votes were first
+the outcome says so, which settles it for the rest. A shard keeps what
+its part answered with an outcome that committed, for as long as it
+keeps the outcome: so the entry's own server, if another settled the
+entry before it heard every vote, is given each shard's answers when it
+asks again, and answers its client what the statements did, as it would
+have. Votes were first
 written here as sent by each shard to the others. Carried by whoever
 brings the entry, they take 2*n* messages for *n* shards where that
 took *n*², a shard never has to find another shard, and nothing new has
