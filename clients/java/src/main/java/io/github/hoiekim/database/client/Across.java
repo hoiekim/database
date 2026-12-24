@@ -28,6 +28,8 @@ final class Across {
     private Long time;
     /** The shards it has begun on, in the order it came to them. */
     private final List<Open> open = new ArrayList<>();
+    /** The ticket each shard gave an optimistic transaction when it began there, for its part once sealed: the seals go with the commit that names them. */
+    private final java.util.Map<Integer, byte[]> tickets = new java.util.HashMap<>();
     /** The savepoints that stand, the oldest first: a shard it comes to later is given them before anything else. */
     private final List<String> savepoints = new ArrayList<>();
     /** It was refused a second shard, as its first shard's only writer: it can only be ended, and nothing of it takes effect. */
@@ -128,7 +130,7 @@ final class Across {
         List<Response> answers;
         try {
             answers = kind == TxnKind.OPTIMISTIC
-                    ? conn.callBatch(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, time, statement), 2)
+                    ? conn.callBatch(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, time, statement), 3)
                     : List.of(conn.call(new Request(Codec.BEGIN_WITH, kind, lockWaitMs, statement)));
         } catch (DbException e) {
             // Lost, the connection took the transaction with it; otherwise
@@ -147,8 +149,8 @@ final class Across {
         if (kind != TxnKind.OPTIMISTIC) {
             return answers.get(0);
         }
-        time = (Long) answers.get(0).value;
-        return answers.get(1);
+        begun(shard, answers);
+        return answers.get(2);
     }
 
     /** Notes a connection that holds the transaction on its shard. */
@@ -169,7 +171,7 @@ final class Across {
         Lease lease = pool.acquire();
         try {
             try {
-                begin(lease);
+                begin(shard, lease);
             } catch (DbException e) {
                 if (e.code() != ErrorCode.CONNECTION) {
                     throw e;
@@ -182,7 +184,7 @@ final class Across {
                 lease.release();
                 pool.clear();
                 lease = pool.acquire();
-                begin(lease);
+                begin(shard, lease);
             }
             Conn conn = lease.conn();
             for (String name : savepoints) {
@@ -197,15 +199,17 @@ final class Across {
         }
     }
 
+    /** Takes the time and the ticket a shard answered an optimistic transaction's beginning with. */
+    private void begun(int shard, List<Response> answers) {
+        time = (Long) answers.get(0).value;
+        tickets.put(shard, (byte[]) answers.get(1).value);
+    }
+
     /** Begins the transaction on a shard's connection. */
-    private void begin(Lease lease) {
+    private void begin(int shard, Lease lease) {
         Conn conn = lease.conn();
         if (kind == TxnKind.OPTIMISTIC) {
-            Response answer = conn.call(new Request(Codec.SHARD, Codec.SHARD_BEGIN, time));
-            if (answer.kind != Codec.R_TIME) {
-                throw unexpected("the beginning of a transaction");
-            }
-            time = (Long) answer.value;
+            begun(shard, conn.callBatch(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, time, null), 2));
         } else {
             Response answer = conn.call(new Request(Codec.BEGIN, kind, lockWaitMs));
             if (answer.kind != Codec.R_OK) {
@@ -324,33 +328,48 @@ final class Across {
             }
             return;
         }
-        // On several shards: each seals its part, all at once, and the
-        // database commits them at one place in its order, or none of them.
-        List<Object> sealed = Conn.callEach(conns(ending), ending.stream().map(o -> new Request(Codec.SHARD, Codec.SHARD_SEAL)).toList());
+        // On several shards: each seals its part, under the ticket it gave
+        // the transaction when it began there, and the database is asked to
+        // commit the parts, at one place in its order or none of them: all at
+        // once. A shard brought the commit before the seal waits for it.
         List<Object[]> parts = new ArrayList<>();
+        for (Open o : ending) {
+            byte[] ticket = tickets.get(o.shard());
+            if (ticket == null) {
+                throw unexpected("the beginning of a transaction");
+            }
+            parts.add(new Object[] {o.shard(), ticket});
+        }
+        List<Object> answers;
+        try (Lease whole = this.whole.acquire()) {
+            List<Conn> conns = new ArrayList<>(conns(ending));
+            List<Request> requests = new ArrayList<>(ending.stream().map(o -> new Request(Codec.SHARD, Codec.SHARD_SEAL)).toList());
+            conns.add(whole.conn());
+            requests.add(new Request(Codec.SHARD, Codec.SHARD_COMMIT, parts));
+            answers = Conn.callEach(conns, requests);
+        }
         List<Open> unsealed = new ArrayList<>();
         DbException sealing = null;
         for (int i = 0; i < ending.size(); i++) {
             Open o = ending.get(i);
-            if (sealed.get(i) instanceof Response answer) {
+            if (answers.get(i) instanceof Response) {
                 o.lease().held = false;
                 o.lease().release();
-                parts.add(new Object[] {o.shard(), answer.value});
             } else {
                 if (sealing == null) {
-                    sealing = (DbException) sealed.get(i);
+                    sealing = (DbException) answers.get(i);
                 }
                 unsealed.add(o);
             }
         }
         if (sealing != null) {
-            // What was sealed is never committed, and is let go of in time;
-            // what was not is rolled back.
+            // A part not sealed is not committed: the database's answer says
+            // so, and the seal's says why. What was not sealed is rolled back.
             end(unsealed, Codec.ROLLBACK);
             throw sealing;
         }
-        try (Lease lease = whole.acquire()) {
-            Db.ok(lease.conn().call(new Request(Codec.SHARD, Codec.SHARD_COMMIT, parts)));
+        if (answers.get(ending.size()) instanceof DbException e) {
+            throw e;
         }
     }
 }

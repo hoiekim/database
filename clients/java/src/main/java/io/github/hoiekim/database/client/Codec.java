@@ -1450,14 +1450,19 @@ final class Codec {
                 }
             }
             case SHARD_BEGIN_WITH -> {
-                // SHARD_BEGIN and the transaction's first statement on the
-                // shard, in one round trip. From protocol version 12.
+                // SHARD_BEGIN, which also gives the transaction the ticket
+                // its part will be sealed under, and its first statement on
+                // the shard if there is one (null: none), in one round trip.
+                // From protocol version 12.
                 Long at = (Long) args[1];
                 w.flag(at != null);
                 if (at != null) {
                     w.zigzag(at);
                 }
-                putRequest(w, (Request) args[2]);
+                w.flag(args[2] != null);
+                if (args[2] != null) {
+                    putRequest(w, (Request) args[2]);
+                }
             }
             case SHARD_SEAL -> {}
             case SHARD_COMMIT -> {

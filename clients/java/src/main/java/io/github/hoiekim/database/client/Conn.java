@@ -706,8 +706,9 @@ final class Conn {
         List<Response> answers = new ArrayList<>(statements);
         for (int i = 0; i < statements; i++) {
             // A batch that failed is answered with its error and nothing
-            // else; a shard begun with a statement, with the time first.
-            answers.add(answer(i == 0 && beginsShard(request) ? Codec.R_TIME : Codec.R_ROWS, deadline));
+            // else; a shard's beginning, with the time and the ticket first.
+            int expected = !beginsShard(request) || i > 1 ? Codec.R_ROWS : i == 0 ? Codec.R_TIME : Codec.R_CHUNK;
+            answers.add(answer(expected, deadline));
         }
         settle();
         return answers;
@@ -762,7 +763,7 @@ final class Conn {
             case Codec.PREPARED -> f.accept(request);
             case Codec.BEGIN_WITH -> preparedIn((Request) request.args[2], f);
             case Codec.SHARD -> {
-                if (beginsShard(request)) {
+                if (beginsShard(request) && request.args[2] != null) {
                     preparedIn((Request) request.args[2], f);
                 }
             }

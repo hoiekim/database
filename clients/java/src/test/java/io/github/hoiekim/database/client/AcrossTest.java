@@ -94,7 +94,7 @@ class AcrossTest {
             }
             // Begun with a statement: the statement, as it would be alone.
             String within = null;
-            if (asked.equals("begin_with") || asked.equals("shard begin_with")) {
+            if (asked.equals("begin_with") || (asked.equals("shard begin_with") && r.flag())) {
                 if (asked.equals("begin_with")) {
                     r.varint();
                 }
@@ -140,9 +140,13 @@ class AcrossTest {
                     return frames(rows(false));
                 }
                 case "shard begin_with" -> {
+                    // The time and the shard's ticket, then the statement's answer.
                     w.u8(Codec.R_TIME);
                     w.zigzag(BEGUN_AT);
-                    return frames(w, rows(false));
+                    Codec.Writer t = new Codec.Writer();
+                    t.u8(Codec.R_CHUNK);
+                    t.blob(ticket(request.database().charAt(request.database().length() - 1) - '0'));
+                    return within == null ? frames(w, t) : frames(w, t, rows(false));
                 }
                 default -> {
                     return frames(ok());
@@ -201,7 +205,7 @@ class AcrossTest {
             // Each seals its part, and the database commits the parts by their tickets.
             tx.commit();
             assertEquals(List.of("shop shard map", "shop describe", "shop--2 shard begin_with query", "shop--2 savepoint a",
-                    "shop--2 savepoint b", "shop--2 release b", "shop--2 savepoint c", "shop--1 shard begin " + AT, "shop--1 savepoint a",
+                    "shop--2 savepoint b", "shop--2 release b", "shop--2 savepoint c", "shop--1 shard begin_with " + AT, "shop--1 savepoint a",
                     "shop--1 savepoint c", "shop--1 update", "shop--2 query", "shop--2 rollback_to a", "shop--1 rollback_to a",
                     "shop--2 insert", "shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"), s.noted());
             // On one shard it is that shard's transaction, and commits there.
@@ -238,9 +242,10 @@ class AcrossTest {
             s.clear();
             List<String> log = s.noted();
             assertEquals(List.of("shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"), log.subList(2, log.size()));
-            // A shard that cannot seal its part: every shard is asked at
-            // once, the one that could not is rolled back, and the database
-            // is asked nothing.
+            // A shard that cannot seal its part: the seals and the commit go
+            // at once, the one that could not seal is rolled back, and the
+            // seal's error is the transaction's, whatever the database
+            // answered.
             ShardMap map = ShardsTest.shop();
             int third = 3;
             while (List.of(1, 2).contains(map.shardOf(ShardsTest.key((long) third)))) {
@@ -254,7 +259,8 @@ class AcrossTest {
             refused(ErrorCode.TRANSACTION_ABORTED, sealing::commit, "");
             s.clear();
             log = s.noted();
-            assertEquals(List.of("shop--2 shard seal", "shop--1 shard seal", "shop--" + map.shardOf(ShardsTest.key((long) third)) + " shard seal",
+            int last = map.shardOf(ShardsTest.key((long) third));
+            assertEquals(List.of("shop--2 shard seal", "shop--1 shard seal", "shop--" + last + " shard seal", "shop shard commit 2:2,1:1," + last + ":" + last,
                     "shop--1 rollback"), log.subList(3, log.size()));
         }
     }
@@ -289,7 +295,7 @@ class AcrossTest {
                     "outside a transaction");
             refused(ErrorCode.TRANSACTION_ABORTED, tx::commit, "");
             assertEquals(List.of("shop--2 shard begin_with query", "shop--2 savepoint s", "shop--2 rollback_to s",
-                    "shop--1 shard begin " + AT, "shop--1 savepoint s", "shop--1 query", "shop--2 rollback", "shop--1 rollback"), s.noted());
+                    "shop--1 shard begin_with " + AT, "shop--1 savepoint s", "shop--1 query", "shop--2 rollback", "shop--1 rollback"), s.noted());
             // A statement a shard refuses does the same; in a transaction that
             // only reads, it leaves it reading.
             s.fail("shop--2 update", ErrorCode.UNIQUE_VIOLATION);
@@ -320,13 +326,13 @@ class AcrossTest {
             assertEquals(List.of("shop--1 shard begin_with query", "shop--1 shard begin_with query", "shop--1 commit"), s.noted());
             // So does one begun on its own, where a savepoint stands.
             synchronized (s) {
-                s.closing.add("shop--1 shard begin");
+                s.closing.add("shop--1 shard begin_with");
             }
             Transaction saved = db.beginOptimistic();
             saved.savepoint("s");
             saved.query(key(IN_ONE));
             saved.commit();
-            assertEquals(List.of("shop--1 shard begin", "shop--1 shard begin", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"), s.noted());
+            assertEquals(List.of("shop--1 shard begin_with", "shop--1 shard begin_with", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"), s.noted());
 
             // A shard that says the map is old: the map is read again, and the
             // transaction conflicts, to be run again by the map as it is now.
@@ -412,8 +418,9 @@ class AcrossTest {
         // "Requests of version 12, byte by byte": a shard begun with its
         // first statement, prepared as 7 and sent by its number alone.
         Request statement = new Request(Codec.PREPARED, 7L, null, List.of(1L));
-        assertEquals("170d00" + "13070001" + "0302", bytes.apply(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, null, statement)));
-        assertEquals("170d01" + "8080f2818389850" + "6" + "13070001" + "0302",
+        assertEquals("170d00" + "01" + "13070001" + "0302", bytes.apply(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, null, statement)));
+        assertEquals("170d01" + "8080f2818389850" + "6" + "01" + "13070001" + "0302",
                 bytes.apply(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, BEGUN_AT, statement)));
+        assertEquals("170d0000", bytes.apply(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, null, null)));
     }
 }
