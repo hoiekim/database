@@ -4192,12 +4192,27 @@ middle of many rounds:
 - rows read by key: 0.2% fewer to 0.9% more in eight.
 
 None of them leans one way: what a write pays is less than these
-measurements tell from nothing.
+measurements tell from nothing. A **checkpoint** of a database that has
+columns pays more: beside its layer it writes the map that says which
+stand, one more file and one gone, and where segments have most of
+their leaves changed it writes those left again. From the disk, a
+hundred rows changed all over and a checkpoint of them, forty times:
+36 ms where it took 29, on the thread that makes checkpoints and with
+no writer waiting. A database without columns writes none.
+
+**In the archive**, after those checkpoints, 1.5 million rows take 178
+MB of pages, a base and its layers, and their columns 16.7 MB in five
+files: 9 parts in a hundred more, for the columns three queries read.
 
 **A move.** Taking a database up reads what it read before. The first
 scan after it reads the columns from the archive, a column of up to 256
 leaves at a time: in a test of 6,000 rows, 11 reads of the archive where
-the rows take 173.
+the rows take 173. With the archive in a directory of the same disk,
+1.5 million rows, the first query's first scan on one thread read 9.4M
+rows a second by columns, where it read 1.7M by rows, each brought from
+the archive and written to the server's disk as it was read; the second
+31.8M, where it read 12.0M. Taking it up took 15 and 11 ms, once each,
+and reads the same files.
 
 **A scan of rows** is what it was: a run now finds its leaves from the
 branches at its start and not one from another, and read the first

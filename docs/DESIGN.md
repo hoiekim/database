@@ -1386,6 +1386,15 @@ checkpoints it, cuts its power, hands it over, gives it bases, reads it
 where it lies, and damages each file, and compares each answer with the
 executor's, which reads rows.
 
+**An archive without them, and a server that knows nothing of them.**
+A history written before columns were kept has none, and is read, moved
+and failed over as before: columns come with the first scans. A server
+of a build from before passes the files over, as it does any name it
+does not know, reads the rows, and writes no map; a server that keeps
+columns, given the database after that, leaves out every leaf written
+meanwhile by the rule above. Files that no server tidies go with their
+history. Nothing is converted either way.
+
 **What is not there.** A shard that is split, or merged with another,
 has its columns made anew: a half removes the other's rows and a
 merged shard is given them, and with a hash of the key that changes

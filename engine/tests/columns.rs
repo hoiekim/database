@@ -167,6 +167,14 @@ fn make(db: &Arc<Database>, rng: &mut Rng, when: &str) {
     db.make_columns(&|| false).unwrap();
 }
 
+/// `make`, where the archive may refuse what is made.
+fn make_or_not(db: &Arc<Database>, rng: &mut Rng) {
+    for _ in 0..2 {
+        alike(db, rng, "refused");
+    }
+    let _ = db.make_columns(&|| false);
+}
+
 /// Changes and removes some rows, side by side or all over.
 fn change(db: &Arc<Database>, rng: &mut Rng, rows: i64) {
     let from = rng.below(rows as u64) as i64;
@@ -555,6 +563,65 @@ fn a_leaf_s_number_given_to_another_is_not_read_as_the_first() {
             change(&db, &mut rng, 6_000);
         }
         assert!(alike(&db, &mut rng, "started again") > 5_000);
+    }
+}
+
+// A server is lost, and another that kept a copy of its log carries its
+// history on: the columns are those of the archive's pages, and what the
+// log changed after them is read as rows. The last columns the lost
+// server made may be in the archive with no word on them, if it was lost
+// between writing the two: they are then nobody's.
+#[test]
+fn columns_are_carried_on_with_a_copy_of_a_lost_server_s_log() {
+    let _alone = alone();
+    for between in [false, true] {
+        let vfs = MemVfs::new();
+        let engine = server(&vfs, "/a", 0);
+        let db = engine.create_database("test").unwrap();
+        let mut rng = Rng::new(55);
+        fill(&db, &mut rng, 5_000);
+        make(&db, &mut rng, "made");
+        db.checkpoint().unwrap();
+        for _ in 0..3 {
+            change(&db, &mut rng, 5_000);
+            db.checkpoint().unwrap();
+        }
+        if between {
+            vfs.set_plan(Some(Box::new(|op| if op.path.to_string_lossy().contains("columns-map-") { Fault::Fail(std::io::ErrorKind::Other) } else { Fault::None })));
+            insert(&db, &mut rng, 5_000..7_000);
+            make_or_not(&db, &mut rng);
+            vfs.set_plan(None);
+        }
+        // In no layer: in the log, and the copy of it.
+        for _ in 0..8 {
+            change(&db, &mut rng, 5_000);
+        }
+        let history = engine.history_of("test").unwrap();
+        let copy = Path::new("/b/followed/test");
+        for generation in hoie_database_engine::wal::list_logs(&vfs, Path::new("/a"), "test").unwrap() {
+            let from = vfs.open(&hoie_database_engine::wal::wal_path(Path::new("/a"), "test", generation), false).unwrap();
+            let mut bytes = vec![0u8; from.len().unwrap() as usize];
+            hoie_database_engine::vfs::read_exact_at(&*from, &mut bytes, 0).unwrap();
+            let to = vfs.open(&copy.join(format!("wal-{generation}")), true).unwrap();
+            to.write_at(&bytes, 0).unwrap();
+            to.sync().unwrap();
+        }
+        let rows = |db: &Arc<Database>| {
+            let mut txn = db.begin_read();
+            txn.plan = false;
+            format!("{:?}", txn.query(&queries(&mut Rng::new(1))[0], None))
+        };
+        let answer = rows(&db);
+        let second = server(&vfs, "/b", 0);
+        assert!(second.take_up_with(&history, "test", Some(copy)).unwrap());
+        let taken = second.database("test").unwrap();
+        assert_eq!(rows(&taken), answer, "every commit is there");
+        assert!(alike(&taken, &mut rng, "carried on") > 5_000);
+        for _ in 0..5 {
+            change(&taken, &mut rng, 5_000);
+            taken.checkpoint().unwrap();
+            alike(&taken, &mut rng, "written since");
+        }
     }
 }
 

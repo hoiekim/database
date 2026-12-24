@@ -1152,7 +1152,61 @@ fn what_columns_cost() {
         by_rows_and_by_columns(&format!("{percent} of the rows changed since"), &without, &with, 5, &|| {});
     }
     each("rows read by key", 200, &mut look);
-    drop((without, with, servers));
+    // Checkpoints of a few rows changed, each with its log and its layer
+    // given to the archive.
+    each("checkpoints of a hundred rows changed", 40, &mut |db, seed| {
+        let mut rng = Rng::new(seed);
+        let mut tx = db.begin_write(WAIT, false).unwrap();
+        for _ in 0..100 {
+            tx.update(&Update::table("lineitem").key(keys[rng.below(rows as u64) as usize].clone()).set("l_quantity", 9.0), None).unwrap();
+        }
+        tx.commit().unwrap();
+        db.checkpoint().unwrap();
+        1
+    });
+    drop((without, with));
+    // What the archive then holds; and the first scan of another server
+    // that takes the database up.
+    for (engine, db, dir) in servers.drain(..) {
+        let keeps = db.columns_kept().is_some();
+        for _ in 0..2 {
+            db.begin_read().query(&pricing_summary(), None).unwrap();
+        }
+        while db.make_columns(&|| false).unwrap() {}
+        let vfs = db.vfs().clone();
+        let history = engine.detach_database(&db, false).unwrap();
+        let place = dir.join("archive").join(&history);
+        let (mut columns, mut pages, mut files) = (0, 0, 0);
+        for name in vfs.list(&place).unwrap() {
+            let len = vfs.open(&place.join(&name), false).unwrap().len().unwrap();
+            if name.starts_with("columns-") {
+                (columns, files) = (columns + len, files + 1);
+            } else if name.starts_with("base-") || name.starts_with("layer-") {
+                pages += len;
+            }
+        }
+        let mut options = hoie_database_engine::engine::EngineOptions { cache_bytes: cache << 20, archive: Some(dir.join("archive")), ..Default::default() };
+        options.db.layers = Some(Arc::new(hoie_database_engine::cached::Budget::new(0)));
+        options.db.columns = keeps;
+        vfs.create_dir_all(&dir.join("other")).unwrap();
+        drop(db);
+        let other = Engine::open_with(vfs, &dir.join("other"), options, None).unwrap();
+        let began = Instant::now();
+        assert!(other.take_up(&history, "h").unwrap());
+        let up = began.elapsed().as_secs_f64();
+        let db = other.database("h").unwrap();
+        THREADS.store(1, Relaxed);
+        let scans: Vec<String> = (0..3)
+            .map(|_| {
+                let began = Instant::now();
+                db.begin_read().query(&pricing_summary(), None).unwrap();
+                format!("{:.1}", rows as f64 / began.elapsed().as_secs_f64() / 1e6)
+            })
+            .collect();
+        THREADS.store(0, Relaxed);
+        println!("columns {keeps}: the archive holds {pages} bytes of pages and {columns} of columns in {files} files; taken up in {:.1} ms, then Q1 on one thread at {} M rows/s", up * 1e3, scans.join(", "));
+    }
+    drop(servers);
     if let Some(place) = place {
         std::fs::remove_dir_all(place).unwrap();
     }

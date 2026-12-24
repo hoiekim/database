@@ -2334,6 +2334,20 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     // Rows in both, by a client that knows the map of two shards, and
     // more written all the while.
     shop.insert((1..=400i64).fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]))).await?;
+    // And a table that is scanned, read by columns on both servers when
+    // they are merged (R-O36).
+    shop.create_sharded_table(TableDef::new("readings").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("kind", Type::Int)).column(ColumnDef::new("filler", Type::Text)).primary_key(["id"]), ["id"]).await?;
+    for start in (0..6_000i64).step_by(500) {
+        shop.insert((start..start + 500).fold(Insert::into("readings").columns(["id", "kind", "filler"]), |insert, id| insert.values([Value::Int(id), Value::Int(id % 7), Value::Text("r".repeat(300))]))).await?;
+    }
+    let by_kind = || Query::table("readings").planned().group_by([col("kind")]).select("kind", col("kind")).select("n", count()).select("ids", sum(col("id"))).order_by(col("kind"));
+    let readings = format!("{:?}", shop.query(by_kind()).await?);
+    let kept = std::time::Instant::now();
+    while rows_kept_as_columns(&at(&servers[0]), "shop").await? + rows_kept_as_columns(&at(&servers[1]), "shop").await? < 6_000 {
+        assert!(kept.elapsed() < Duration::from_secs(30), "columns are not kept of both shards");
+        assert_eq!(format!("{:?}", shop.query(by_kind()).await?), readings);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let answered: Answered = Arc::new(Mutex::new((1..=400).map(|id| (id, std::time::Instant::now())).collect()));
     let writing = noting(&shop, 2, 1_000, &stop, &answered, Duration::from_millis(5));
@@ -2360,6 +2374,10 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     none_unanswered(&catalog, 1_000..100_000_000);
     let rows = every_answered_row(&shop, &answered).await?;
     assert!(rows > 600, "{rows} rows were answered");
+    for _ in 0..4 {
+        assert_eq!(format!("{:?}", shop.query(by_kind()).await?), readings);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     // A connection to the shard that is gone is refused each statement as
     // a row that is not its own is, which has a client read its map again.
     let gone = Client::connect_url(&url(&router, "shop--1")).await?;
@@ -4636,6 +4654,24 @@ async fn a_shard_that_is_scanned_is_read_by_columns_also_on_the_server_it_moves_
     assert_eq!(kept().await?, 0, "taking a shard up reads nothing of its columns");
     assert_eq!(format!("{:?}", h.query(pricing_summary()).await?), first);
     assert_eq!(kept().await?, ROWS);
+
+    // Split, each half is read by its own rows, and then by columns
+    // made of them. (Their trees are other trees, and add up the same
+    // floats in another order.)
+    let answer = |rows: hoie_database::Rows| vec![rows.iter().map(|row| row.values().to_vec()).collect::<Vec<Vec<Value>>>()];
+    let whole = answer(h.query(pricing_summary()).await?);
+    admin(&router).await.admin().shard_database("h", 4, &[]).await?;
+    let h = Client::connect_url(&url(&router, "h")).await?;
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(same_but_for_rounding(&answer(h.query(pricing_summary()).await?), &whole));
+        // Shards of few leaves are left as they are.
+        if kept().await? > ROWS / 4 {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "columns are kept of {} rows of the halves", kept().await?);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     Ok(())
 }
 
