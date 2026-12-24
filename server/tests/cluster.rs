@@ -4780,7 +4780,7 @@ fn tpch_row(line: &str, columns: &[ColumnDef]) -> Vec<Value> {
 }
 
 /// Writes an answer as `bench/tpch_tables.py compare` reads one.
-fn write_answer(path: &Path, answer: &Rows) {
+fn write_answer<'a>(path: &Path, columns: &[String], rows: impl Iterator<Item = &'a [Value]>) {
     let text = |value: &Value| match value {
         Value::Int(i) => i.to_string(),
         Value::Float(f) => format!("{f:?}"),
@@ -4789,9 +4789,9 @@ fn write_answer(path: &Path, answer: &Rows) {
         Value::Null => String::new(),
         other => panic!("no text for {other:?}"),
     };
-    let mut out = answer.columns().join("\t") + "\n";
-    for row in answer.iter() {
-        out += &row.values().iter().map(text).collect::<Vec<_>>().join("\t");
+    let mut out = columns.join("\t") + "\n";
+    for row in rows {
+        out += &row.iter().map(text).collect::<Vec<_>>().join("\t");
         out.push('\n');
     }
     std::fs::write(path, out).unwrap();
@@ -4832,12 +4832,13 @@ async fn tpch_groupings_of_groupings_over_one_database() -> DbResult<()> {
     let customers = Query::table("customer").planned().left_join(theirs).group_by([col("c_custkey")]).select("row", call(Func::JsonArray, [col("c_custkey"), counted]));
     let orders = || col("row").json([1]).cast(Type::Int);
     let q13 = Query::row().each("row", list_of(customers)).group_by([orders()]).select("c_count", orders()).select("custdist", count()).order_by(col("custdist").desc()).order_by(col("c_count").desc());
-    write_answer(&answers.join("q13-one.tsv"), &h.query(q13).await?);
+    let written = |name: &str, answer: Rows| write_answer(&answers.join(name), answer.columns(), answer.iter().map(|row| row.values()));
+    written("q13-one.tsv", h.query(q13).await?);
     // The greatest in a statement of its own, as Q11's subquery is and
     // for the same reason.
     let most = Query::row().each("total", list_of(revenue_of_suppliers().select("total", sum(revenue())))).select("most", max(col("total")));
     let most = column::<f64>(&h.query(most).await?, "most")[0];
-    write_answer(&answers.join("q15-one.tsv"), &h.query(best_suppliers(val(most))).await?);
+    written("q15-one.tsv", h.query(best_suppliers(val(most))).await?);
     Ok(())
 }
 
@@ -4855,6 +4856,7 @@ async fn tpch_groupings_of_groupings_over_one_database() -> DbResult<()> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "reads tables written for a comparison with DuckDB, run by hand"]
 async fn tpch_over_servers() -> DbResult<()> {
+    use database_protocol::message::{Request, Response};
     use std::time::Instant;
     const SHARDS: u32 = 4;
     let dir = std::path::PathBuf::from(std::env::var("TPCH_DIR").expect("TPCH_DIR: where bench/tpch_tables.py wrote the tables"));
@@ -4903,31 +4905,36 @@ async fn tpch_over_servers() -> DbResult<()> {
     h.admin().checkpoint().await?;
     // Asked of a server that has none of the shards: its memory is what
     // answering for the database takes, and the others' what a shard's
-    // part of a query does.
+    // part of a query does. On one connection to it, since a client of
+    // the database would send some of the queries to a shard itself.
     let (asked, port) = (TempDir::new(), free_port());
     running.push(Process::pinned(&shared, asked.path(), port, None).await);
-    let h = Client::connect_url(&format!("database://h:{PASSWORD}@127.0.0.1:{port}")).await?;
+    let mut h = Client::connect_url(&format!("database://h:{PASSWORD}@127.0.0.1:{port}")).await?.keep().await?;
+    let mut ask = async |q: Query| match h.ask(Request::Query(q), 1).await?.pop() {
+        Some(Response::Rows { set, .. }) => Ok(set),
+        other => panic!("a query is answered with rows, not {other:?}"),
+    };
     println!("TPC-H's tables written in {:.1} s", began.elapsed().as_secs_f64());
     let answers = dir.join("answers");
     // None left from a run before, for the comparison to take for ours.
     let _ = std::fs::remove_dir_all(&answers);
     std::fs::create_dir_all(&answers).unwrap();
-    let german_stock = match h.query(german_parts().select("all", sum(stock_value()))).await?.iter().next().map(|row| row.values()[0].clone()) {
+    let german_stock = match ask(german_parts().select("all", sum(stock_value()))).await?.rows.first().map(|row| row[0].clone()) {
         Some(Value::Float(all)) => all,
         other => panic!("Q11's subquery came to {other:?}"),
     };
     for (n, q) in tpch_queries(german_stock) {
         let before: Vec<Option<u64>> = running.iter().map(Process::from_here).collect();
         let began = Instant::now();
-        let answer = h.query(q).await.map_err(|e| DbError::new(e.code, format!("Q{n}: {}", e.message)))?;
+        let answer = ask(q).await.map_err(|e: DbError| DbError::new(e.code, format!("Q{n}: {}", e.message)))?;
         let took = began.elapsed().as_secs_f64();
-        write_answer(&answers.join(format!("q{n}.tsv")), &answer);
+        write_answer(&answers.join(format!("q{n}.tsv")), &answer.columns, answer.rows.iter().map(|row| &row[..]));
         let more: Vec<Option<u64>> = running.iter().zip(&before).map(|(server, before)| Some(server.peak()?.saturating_sub((*before)?) >> 20)).collect();
         let memory = match (more.last().copied().flatten(), more[..more.len() - 1].iter().copied().flatten().max()) {
             (Some(asked), Some(shards)) => format!("; at its peak {asked} MB more on the server asked, {shards} MB on one with shards"),
             _ => String::new(),
         };
-        println!("Q{n}: {} rows in {took:.2} s{memory}", answer.len());
+        println!("Q{n}: {} rows in {took:.2} s{memory}", answer.rows.len());
     }
     Ok(())
 }
