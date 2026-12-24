@@ -1130,10 +1130,15 @@ admin.admin().shard_database("shop", 4, &[("orders", &["customer"]), ("items", &
   `exists`, or a `scalar` of an aggregate without `group_by`: "each
   line under the average of its item", "customers with no order". Any
   other that reads rows of another shard is refused
-  (`InvalidRequest`), and so is one in a batch, in a transaction or in
-  a write. The keys asked for, and what each came to, are held in the
-  memory of the server asked. Every such query finds each shard at one
-  commit throughout.
+  (`InvalidRequest`), and so is one in a transaction or in a write.
+  Such a query finds each shard at one commit throughout; in a batch
+  of queries, all of the shards at the batch's one moment. The keys asked
+  for, and what each came to, are held in the memory of the server
+  asked, up to `DATABASE_STEPS_MB`: a query that would hold more is
+  refused with a message that says so. Conditions of the outer query's
+  own leave fewer keys to ask for. A batch of such queries may be
+  refused with `Conflict` while the shards are written to without a pause:
+  send it again.
 - **A query over the rows of a query** is `each` over a `list_of` of
   it, here as on one database:
   `Query::row().each("total", list_of(totals)).select("most", max(col("total")))`.

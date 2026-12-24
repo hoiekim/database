@@ -2365,6 +2365,17 @@ since the map was read says other bits, and the map is read again. If a
 shard moves or its server goes away in between, the transaction is
 gone, and the query is begun again from its first step, four times at
 the most. The statement's deadline holds over all of the steps.
+A batch's transactions are begun at one place in the order
+(`order::hold_moment`): `Shard::Read` with a part of no queries waits
+for the place as a part with some does, and leaves the reading
+transaction it found it in to the connection.
+
+**What a query may hold** (`ClusterConfig::steps`) is counted as the
+rows are in memory (`given::weight`): the given tables and the lists
+written into the query, as they are made, and the shards' answers,
+each held to an even share of what is left. The shard counts its own
+answer and refuses one that is over. The last step's answer is the
+query's, and is not counted.
 
 **What `each` does with a long list** is in a cluster's build told by
 the items' bytes and not by comparing each with every other

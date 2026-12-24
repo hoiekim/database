@@ -1024,13 +1024,31 @@ key ranges uses every core of one database as well as data split into
   what would need them to is refused as before: a join of two split
   tables on another key ("Not goals"), an inner query that compares
   other than by `=`, one that gives a list for each row, and one inside
-  a write, a batch or a transaction. The keys and their rows are held in
-  the coordinator's memory and go to every shard in one message, which
-  bounds them: 256 MiB. All the steps read a shard in one reading
-  transaction, so they find it at one version; between shards it is as
-  for any query outside a batch ("The default, outside a transaction",
-  below). Such a transaction is held by a server, so a shard that sleeps is
-  taken up for it.
+  a write or a transaction.
+
+  *What the coordinator holds* is those keys, the row for each, and what
+  the shards answer before it is put together, up to `DATABASE_STEPS_MB`
+  (64) for one query. A shard is told its share of what is left with each step, and
+  refuses an answer that is larger before it is sent, so the memory is
+  bounded whatever the query asks for; the application is told
+  (`InvalidRequest`) that the inner queries come to too much. Each shard
+  is sent a copy of the keys, to no more shards at once than fit in as
+  much memory again. What that is at TPC-H's sizes is in
+  `PERFORMANCE.md` ("TPC-H's other queries"). What the whole query
+  answers is not held to it, as no query's is.
+
+  *What a reader can count on.* Every step finds a shard at one
+  version, in one reading transaction, so within a shard the inner and
+  the outer query see the same rows. Between shards it is as for any
+  query outside a batch: each at its newest commit when the query first
+  came to it, so a write across shards may be seen on one and not on
+  another, by every step alike ("The default, outside a transaction",
+  below). In a batch every step of every query finds all the shards at the
+  batch's one moment: each shard begins its reading transaction at the
+  batch's place in the order. Under writes that pass every place the
+  batch is given, eight times, it is refused as a conflict, where a
+  batch without steps falls back to a vote. Such a transaction is held
+  by a server, so a shard that sleeps is taken up for it.
 - **TPC-H's queries.** With `orders` and `lineitem` split by the
   order's key and the other six tables reference tables, all twenty-two
   of the benchmark's queries are answered as DuckDB answers them
@@ -1060,9 +1078,12 @@ key ranges uses every core of one database as well as data split into
     over a `list_of`), and the groups that have it by a `having`. A
     stored view is not needed.
 
-  A table in `from` that is a query was thought to need a new form of
-  query, on every mode. It did not: `each` over the list of a query's
-  rows says it, and one database has always answered it.
+  This said that no query of the protocol groups the rows that a
+  grouping gave, on one database or on many. One does: `each` over the
+  `list_of` a grouping. Q13 and Q15 asked so of one database, built
+  without `cluster`, are DuckDB's answers. What was missing was a sharded
+  database's answer to it, so nothing was added to the protocol a
+  client speaks or to a build without `cluster`.
 - **Shards that sleep are read where they are,** from their layers in
   the object store, without being taken up. A query across 10,000
   sleeping tenants does not wake 10,000 shards. Built

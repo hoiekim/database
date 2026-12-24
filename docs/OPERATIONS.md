@@ -316,6 +316,7 @@ database detach <name>               let a database go from this server
 | `DATABASE_PAGES_MB` | `0` | how much of its databases' pages a server keeps on its own volume, of those the archive holds too: past that, the pages not read lately are let go, and read from the archive when next asked for (see "A database larger than its server"); `0`: all of them |
 | `DATABASE_BALANCE_SECONDS` | `5` | how often a server counts the requests it answers, says so in the catalog, and gives some of its databases to the server that answers the fewest where it answers far more than the others ("Servers spread what they are asked by themselves"); `0`: never, and nothing is given to it for answering few |
 | `DATABASE_COPIES` | `3` | on how many servers the log of each part of a sharded database is kept, where the cluster has three or more when the database is made: the server that has the part and two others ("Its log on three servers"). `1`: on its own only, as any database's. It is read by the server that makes the database, and holds for that database from then on |
+| `DATABASE_STEPS_MB` | `64` | the memory one query over a sharded database may hold on the server it is asked of for the queries inside it: the keys they are asked for and what each came to. One that would hold more is refused, and says so. Lower it on a server given little memory ("Memory") |
 | `DATABASE_ZONE` | (none) | the zone this server is in: whatever its servers fail together with, a building, a rack, a cloud's zone. The three copies of a part's log go to three zones where the cluster has servers in three ("Its log on three servers") |
 | `DATABASE_REPLACE_SECONDS` | `30` | how long a server that keeps a copy of a part's log goes without answering the part's server before another server is given the copy in its place; 1 to 86400 |
 
@@ -1754,6 +1755,7 @@ The server's memory is the page cache plus a part in proportion to it:
 | Pages of a transaction in progress, per writer | up to 8 MB; merging full-text segments beside the writers takes as much again |
 | Requests in flight | requests over 64 KiB: 4 MB of them, counted as sent, decoded at once, which take two to three times that once decoded and their texts cut into words; each connection's next request as sent while it waits; results: their size |
 | Shards that sleep, read where they lie (a cluster's server answering for a sharded database) | up to 8 MB: eight shards read at once, a megabyte of each one's pages, while the query runs |
+| Queries with queries of every shard inside them (a cluster's server answering for a sharded database), each | up to `DATABASE_STEPS_MB` (64 MB) of rows, and as much again in copies on their way to the shards, while the query runs |
 | Memory freed and not yet given back | with the GNU C library, 20 to 30 MB in its per-thread pools under a load of megabyte statements, and the free part of the pages' memory (below) |
 
 Pages, in the cache or outside it, are kept in memory the server maps

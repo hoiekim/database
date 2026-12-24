@@ -1292,8 +1292,8 @@ that runs on several shards, that means a table split by a key of the
 same types, read at the shard key of the statement's own row: a join on
 the shard key. Anything else would read another shard's rows, and is
 refused (`InvalidRequest`), but for these queries in an expression
-(`Subquery`) of a query that is sent on its own, not in a batch nor in
-a transaction:
+(`Subquery`) of a query that is sent on its own or in a batch of queries
+alone, and not in a transaction:
 
 - one that names nothing of the query it is in. It is answered over
   every shard before that one, by these same rules;
@@ -1311,7 +1311,9 @@ a transaction:
 
 Queries that need this may be inside one another, eight deep. Such a
 statement reads each shard at one commit, its newest when the statement
-first came to it.
+first came to it; in a batch, every shard at the batch's one moment. One
+whose inner queries come to more than the server holds for one query
+(`DATABASE_STEPS_MB`) is refused (`InvalidRequest`).
 
 **Transactions.** `Begin`, `BeginWith`, `Commit`, `Rollback` and the
 three requests about savepoints are answered as on any database. An
@@ -1348,7 +1350,7 @@ Tag 23, then a `u8` that says what is asked:
 | 11 | Split | `number varint, bits u8` | a shard, by a server | `Ok`, once shard `number`, of `bits` bits, is split in two, or is split already |
 | 12 | Read | `position varint, prev varint, time zigzag, role str, part bytes` | a shard, by a server | `Chunk`: the shard's word, below |
 | 13 | BeginWith | `at opt(zigzag), statement opt(Request)` | a shard | `Time`, as 6 answers, then `Chunk`, the ticket of 16 bytes its part will be sealed under, then what `statement` answers if there is one; or one error. From version 12 |
-| 14 | With | `role str, given list(Given), request Request`, where `Given` is `name str, keys varint, columns varint, rows varint`, then each row's `columns` values | a shard, by a server, in a reading transaction | What `request`, a query, answers: see "Queries in steps" |
+| 14 | With | `role str, most varint, given list(Given), request Request`, where `Given` is `name str, keys varint, columns varint, rows varint`, then each row's `columns` values | a shard, by a server, in a reading transaction | What `request`, a query, answers: see "Queries in steps" |
 
 `opt(zigzag)` is a `bool` and, when it is true, a `zigzag`. Tags 3, 4,
 5, 9, 10, 11, 12 and 14 are answered only on a connection that greeted with the
@@ -1413,9 +1415,16 @@ where `<0>` is a zero byte; a further one, if there is one, is
 `<0>value`. No two rows have the same key. The query reads it by its
 whole key, one range whose bounds are the same (`KeyRange::eq`), and in
 no other way. No right is needed to read it; the shard's own tables are
-read as `role`. The server holds a reading transaction (`Begin`, kind 0) on
+read as `role`. An answer whose rows would take more than `most` bytes
+of memory, by the shard's own count, is refused (`InvalidRequest`)
+instead of being sent. The server holds a reading transaction (`Begin`, kind 0) on
 each shard from its first step there to its last, begun through `As`.
-No client sends it.
+For a batch, that transaction is begun by `Read` (12) with a part of
+tag 1 that holds no statements: once the shard is at the place, it
+answers `Yes` with no answers, and the connection holds a reading
+transaction at that version, at the entry's time. A batch that is
+passed at eight places is refused (`Conflict`), and can be sent again.
+No client sends any of these.
 
 ### The shard map
 
