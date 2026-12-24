@@ -2208,9 +2208,10 @@ touch it in the order of their positions: each part names the entry
 before it for that shard, and a shard that has not run that one says
 so and is brought it first. Whoever brings it may settle it before its
 author has every answer. If it committed, each shard gives its author
-the answers it gave then, which it keeps beside the outcome for as long
-as it keeps that (`aside::Shard::answered`). If it did not, its author
-hears from the shards only that, without the refusal that made it so. Nothing of
+the vote it cast, answers and all, which it keeps with the outcome; so
+the client is told what its statements did. If not, its author hears
+from the shards only that it did not commit, without the refusal that
+made it so. Nothing of
 it took effect, and its author runs it again as a new entry, eight
 times at the most, as its client would, so that the client hears the
 refusal or the commit and not a conflict it did not cause. A
@@ -2243,8 +2244,14 @@ as its author would have. With no entry left it looks no more until
 the order is next asked something, which is how an entry gets there:
 a server with no order, or with orders nothing is written across,
 wakes for none of this. An entry is removed from the order once every shard has its
-outcome; a shard keeps the outcomes it knows until it is told that
-every entry up to a position is settled everywhere.
+outcome; a shard keeps the outcomes it knows, and of each that
+committed what its part answered, until it is told that every entry up
+to a position is settled everywhere. They are kept in the catalog
+(`aside::Shard`), the answers last, so a build that kept no answers
+reads the rest and ignores them, and a catalog it stored is read with
+none: of an entry that committed before, its shards then say only
+`Committed`, and a write of statements that another server settled
+first is told `Connection`: committed, with its answers lost.
 
 **What a shard's tables may not be** is checked by the shard, at the
 entry that makes or changes them (`Tx::check_shard_tables`): volatile,

@@ -613,8 +613,7 @@ impl Tx {
     /// it was cast, since they were set aside.
     #[cfg(feature = "cluster")]
     pub fn outcome(&mut self, position: u64, commit: bool) -> Result<Arc<crate::aside::Vote>> {
-        let shard = Arc::make_mut(&mut self.catalog.shard);
-        let Some(vote) = shard.decide(position, commit) else {
+        let Some(vote) = Arc::make_mut(&mut self.catalog.shard).decide(position, commit) else {
             return Err(invalid(format!("this shard has no vote on the entry at {position} of the order waiting for its outcome")));
         };
         self.log_op(OP_OUTCOME, |w| {
@@ -2332,8 +2331,7 @@ impl Tx {
                 OP_OUTCOME => {
                     let position = r.varint().map_err(bad)?;
                     let commit = r.bool().map_err(bad)?;
-                    let shard = Arc::make_mut(&mut self.catalog.shard);
-                    let vote = shard.decide(position, commit).ok_or_else(|| Error::corrupt(format!("the log records the outcome of the entry at {position} of the order, which the shard had no vote on")))?;
+                    let vote = Arc::make_mut(&mut self.catalog.shard).decide(position, commit).ok_or_else(|| Error::corrupt(format!("the log records the outcome of the entry at {position} of the order, which the shard had no vote on")))?;
                     if commit {
                         self.replay(&vote.writes)?;
                     }

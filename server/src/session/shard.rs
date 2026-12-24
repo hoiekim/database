@@ -173,10 +173,11 @@ fn vote_on(db: &Arc<Database>, role: Option<Arc<str>>, position: u64, prev: u64,
     if position <= shard.ran {
         return Ok(match (shard.votes.get(&position), shard.decided.get(&position)) {
             (Some(vote), _) => Tried::Voted(vote.word.clone(), db.latest_version()),
-            // Committed here, by whoever brought it first: the answers
-            // the shard gave then, to whoever brings it now.
+            // Another server recorded the outcome before the one asking
+            // heard the vote: it is given the vote again, with what the
+            // part answered, kept with the outcome.
             (None, Some(true)) => match shard.answered.get(&position) {
-                Some(word) => Tried::Voted(word.clone(), db.latest_version()),
+                Some(word) => Tried::Voted(word.to_vec(), db.latest_version()),
                 None => Tried::Said(Word::Committed),
             },
             (None, Some(false)) => Tried::Said(Word::Aborted),
