@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 
 use database_client::Kept;
-use database_engine::given::{key_column, GIVEN, VALUE};
+use database_engine::given::{key_column, weight, GIVEN, VALUE};
 use database_protocol::expr::{exists, scalar, CmpOp, Expr, Func, SubqueryKind};
 use database_protocol::message::Given;
 use database_protocol::query::{Access, Bound, JoinKind, KeyRange, Query, Select};
@@ -32,7 +32,7 @@ use database_protocol::schema::IndexKind;
 use database_protocol::shard::{inside, Map, Route, Split};
 use database_protocol::value::Type;
 
-use super::across::{asked_of_each, read_of, reads_another_shard};
+use super::across::{asked_of_each, bare, read_of, reads_another_shard};
 use super::*;
 use database_engine::engine::shard_name;
 use crate::shards::Sharded;
@@ -517,6 +517,11 @@ struct Steps {
     given: Vec<Given>,
     /// How many tables have been given: their names are never used again.
     named: usize,
+    /// The bytes of memory that the given tables and the lists written
+    /// into the query take, and how many they and what the shards
+    /// answer a step may.
+    held: u64,
+    limit: u64,
     /// This server's reading transaction on each shard it has asked.
     open: HashMap<u32, Kept>,
     /// The shard asked for what every shard has.
@@ -530,25 +535,37 @@ fn went_away(e: &DbError) -> bool {
     matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection)
 }
 
+/// What an application is told of a query that would hold more than one
+/// may (`ClusterConfig::steps`).
+pub(super) fn too_much() -> DbError {
+    DbError::invalid("the queries inside this one come to more rows than the server may hold for one query (DATABASE_STEPS_MB): have the outer query's own conditions leave fewer rows that ask for them, or the inner ones give fewer")
+}
+
 impl Session {
+    fn steps(&self, known: &Arc<Sharded>, params: &[Value], deadline: Option<Instant>) -> Steps {
+        Steps {
+            state: self.state.clone(),
+            name: self.name.clone(),
+            role: self.role.as_deref().unwrap_or("").to_string(),
+            known: known.clone(),
+            map: known.map.clone(),
+            params: params.to_vec(),
+            given: Vec::new(),
+            named: 0,
+            held: 0,
+            limit: self.state.config.cluster.as_ref().map_or(0, |cluster| cluster.steps),
+            open: HashMap::new(),
+            any: self.id as u32 % known.map.bits.len() as u32,
+            deadline,
+        }
+    }
+
     /// Answers a query that a shard cannot, for a query inside it reads
     /// rows of every shard.
     pub(super) async fn in_steps(&self, known: &Arc<Sharded>, q: &Query, params: &[Value], deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let mut tries = 0;
         loop {
-            let mut steps = Steps {
-                state: self.state.clone(),
-                name: self.name.clone(),
-                role: self.role.as_deref().unwrap_or("").to_string(),
-                known: known.clone(),
-                map: known.map.clone(),
-                params: params.to_vec(),
-                given: Vec::new(),
-                named: 0,
-                open: HashMap::new(),
-                any: self.id as u32 % known.map.bits.len() as u32,
-                deadline,
-            };
+            let mut steps = self.steps(known, params, deadline);
             let answer = steps.answer(q.clone(), 0).await;
             tries += 1;
             match answer {
@@ -562,6 +579,63 @@ impl Session {
             }
         }
     }
+
+    /// Answers a batch of queries, some of which a shard cannot: every
+    /// step of every one of them finds the shards at one place in the
+    /// order, as any batch of queries does (`order::moment`).
+    pub(super) async fn batch_in_steps(&self, known: &Arc<Sharded>, statements: Vec<(Request, Option<u64>)>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        let mut tries = 0;
+        loop {
+            let answer = self.at_one_moment(known, &statements, deadline).await;
+            tries += 1;
+            match answer {
+                Err(e) if went_away(&e) && tries < TRIES => tokio::time::sleep(Duration::from_millis(50 << tries)).await,
+                other => return other,
+            }
+        }
+    }
+
+    async fn at_one_moment(&self, known: &Arc<Sharded>, statements: &[(Request, Option<u64>)], deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        let shards: Vec<u32> = (0..known.map.bits.len() as u32).collect();
+        let role = self.role.as_deref().unwrap_or("");
+        let mut open = HashMap::new();
+        for (shard, mut kept) in crate::order::hold_moment(&self.state, &self.name, role, &shards).await? {
+            holds_still(&mut kept, role, &shard_name(&self.name, shard), known.map.bits[shard as usize]).await?;
+            open.insert(shard, kept);
+        }
+        let mut responses = Vec::with_capacity(statements.len());
+        for (n, (statement, expect)) in statements.iter().enumerate() {
+            let (Request::Query(q), params) = bare(statement) else { return Err(DbError::invalid("what is read at one moment is queries")) };
+            let mut steps = self.steps(known, params, deadline);
+            steps.open = open;
+            let set = steps.answer(q.clone(), 0).await.map_err(|e| DbError { message: format!("statement {} of the batch: {}", n + 1, e.message), ..e })?;
+            if let Some(expected) = expect.filter(|expected| *expected != set.affected) {
+                return Err(DbError::new(ErrorCode::Unmet, format!("statement {} of the batch returned {} rows over every shard where it had to return {expected}", n + 1, set.affected)));
+            }
+            responses.extend(rows(set));
+            if n + 1 == statements.len() {
+                steps.end();
+                break;
+            }
+            open = std::mem::take(&mut steps.open);
+        }
+        Ok(responses)
+    }
+}
+
+/// Fails if the shard on this connection holds other keys than the map
+/// says, `bits` low bits of a key's hash: one split since the map was
+/// read holds some of the keys it had, and would answer for those as if
+/// they were all. One that is split from here on closes the connection.
+async fn holds_still(kept: &mut Kept, role: &str, name: &str, bits: u8) -> DbResult<()> {
+    let holds = match kept.ask(Request::Shard(Shard::As { role: role.to_string(), request: Box::new(Request::Shard(Shard::Map)) }), 1).await?.pop() {
+        Some(Response::Text(text)) => text.lines().find_map(|line| line.strip_prefix("shards ")?.parse::<u8>().ok()),
+        _ => None,
+    };
+    match holds == Some(bits) {
+        true => Ok(()),
+        false => Err(DbError::new(ErrorCode::WrongShard, format!("{name:?} holds the keys of {holds:?} low bits, where the map a query was taken apart by has {bits}"))),
+    }
 }
 
 impl Steps {
@@ -571,7 +645,9 @@ impl Steps {
             return Err(DbError::invalid("queries over several shards are nested too deeply"));
         }
         let q = Box::pin(self.prepared(q, depth)).await?;
-        self.ask(&q).await
+        // What the whole query gives goes to whoever asked it, and is
+        // held as any query's rows are.
+        self.ask(&q, depth == 0).await
     }
 
     /// The query with every one inside it that its shards cannot answer
@@ -652,7 +728,12 @@ impl Steps {
         match kind {
             SubqueryKind::Exists => Ok(Value::Bool(rows.next().is_some())),
             SubqueryKind::Scalar => rows.next().map_or(Ok(Value::Null), first),
-            SubqueryKind::List => Ok(Value::List(rows.map(first).collect::<DbResult<_>>()?)),
+            SubqueryKind::List => {
+                let list = Value::List(rows.map(first).collect::<DbResult<_>>()?);
+                let list = vec![vec![list]];
+                self.held += weight(&list);
+                Ok(list.into_iter().flatten().next().unwrap_or(Value::Null))
+            }
         }
     }
 
@@ -719,7 +800,9 @@ impl Steps {
             }
             found = self.answer(rest, depth + 1).await?.rows;
             if let Some(table) = sought {
-                self.given.retain(|given| given.name != table);
+                if let Some(at) = self.given.iter().position(|given| given.name == table) {
+                    self.held -= weight(&self.given.swap_remove(at).rows);
+                }
                 self.map.tables.remove(&table);
             }
         }
@@ -743,12 +826,13 @@ impl Steps {
         // Every shard is given it whole, as it has a reference table.
         let columns = (0..keys).map(key_column).chain([VALUE.to_string()]).map(|column| (column, Type::Json)).collect();
         self.map.tables.insert(name.clone(), Split { key: Vec::new(), leading: Vec::new(), columns });
+        self.held += weight(&rows);
         self.given.push(Given { name: name.clone(), keys: keys as u32, rows });
         name
     }
 
     /// Asks the shards that have its rows a query they can answer.
-    async fn ask(&mut self, q: &Query) -> DbResult<RowSet> {
+    async fn ask(&mut self, q: &Query, last: bool) -> DbResult<RowSet> {
         let statement = Request::Query(q.clone());
         let (route, own) = (self.map.route(&statement, &self.params), self.map.own(&statement, &self.params));
         let one = match &route {
@@ -757,8 +841,7 @@ impl Steps {
             route => route.one(),
         };
         if let Some(shard) = one {
-            let request = self.request(q.clone());
-            return self.on_shards(vec![(shard, request)]).await?.pop().ok_or_else(|| DbError::new(ErrorCode::Internal, "no shard answered a query"));
+            return self.on_shards(vec![(shard, q.clone())], last).await?.pop().ok_or_else(|| DbError::new(ErrorCode::Internal, "no shard answered a query"));
         }
         if route != own || !self.map.apart(&statement, &self.params) {
             return Err(reads_another_shard());
@@ -768,15 +851,16 @@ impl Steps {
             Route::Shards(shards) => shards.iter().copied().collect(),
             _ => (0..self.map.bits.len() as u32).collect(),
         };
-        let asked = shards.into_iter().map(|shard| (shard, self.request(self.map.of_shard(&each, &self.params, shard).unwrap_or_else(|| each.clone())))).collect();
-        let sets = self.on_shards(asked).await?;
+        let asked = shards.into_iter().map(|shard| (shard, self.map.of_shard(&each, &self.params, shard).unwrap_or_else(|| each.clone()))).collect();
+        let sets = self.on_shards(asked, last).await?;
         let q = q.clone();
         in_place(move || read_of(&q, sets))
     }
 
     /// A query as a shard is sent it: as this connection's role, with
-    /// its values, and with the given tables it reads.
-    fn request(&self, q: Query) -> Request {
+    /// its values, with the given tables it reads, and told how much it
+    /// may answer.
+    fn request(&self, q: Query, most: u64) -> Request {
         let mut given: Vec<Given> = Vec::new();
         inside(&q, &mut |inner| {
             if inner.table.starts_with(GIVEN) && !given.iter().any(|given| given.name == inner.table) {
@@ -787,48 +871,46 @@ impl Steps {
             true => Request::Query(q),
             false => Request::Prepared { id: 0, statement: Some(Arc::new(Request::Query(q))), params: self.params.clone() },
         });
-        Request::Shard(match given.is_empty() {
-            true => Shard::As { role: self.role.clone(), request },
-            false => Shard::With { role: self.role.clone(), given, request },
-        })
+        Request::Shard(Shard::With { role: self.role.clone(), most, given, request })
     }
 
-    /// Asks each shard its request, all at once, each in this server's
+    /// Asks each shard its query, side by side, each in this server's
     /// reading transaction there, begun if it has not been. Answered in
-    /// the order asked.
-    async fn on_shards(&mut self, asked: Vec<(u32, Request)>) -> DbResult<Vec<RowSet>> {
-        let mut asking = tokio::task::JoinSet::new();
+    /// the order asked. What they answer together fits in what is left
+    /// of the query's memory, unless it is the last step; and each is
+    /// sent a copy of what is held, so no more are sent at once than
+    /// fit in as much again.
+    async fn on_shards(&mut self, asked: Vec<(u32, Query)>, last: bool) -> DbResult<Vec<RowSet>> {
         let count = asked.len();
-        for (n, (shard, request)) in asked.into_iter().enumerate() {
-            let (state, name, role, kept) = (self.state.clone(), shard_name(&self.name, shard), self.role.clone(), self.open.remove(&shard));
-            let bits = self.map.bits.get(shard as usize).copied().unwrap_or_default();
-            asking.spawn(async move {
-                let mut kept = match kept {
-                    Some(kept) => kept,
-                    None => {
-                        let mut kept = state.cluster.as_ref().expect("a sharded database is in a cluster").peers.keep(&state, &name).await?;
-                        let as_role = |request: Request| Request::Shard(Shard::As { role: role.clone(), request: Box::new(request) });
-                        kept.ask(as_role(Request::Begin { kind: TxnKind::Read, lock_wait_ms: 0 }), 1).await?;
-                        // A shard split since the map was read holds
-                        // some of the keys it had, and would answer for
-                        // those as if they were all. One that is split
-                        // from here on closes this connection.
-                        let holds = match kept.ask(as_role(Request::Shard(Shard::Map)), 1).await?.pop() {
-                            Some(Response::Text(text)) => text.lines().find_map(|line| line.strip_prefix("shards ")?.parse::<u8>().ok()),
-                            _ => None,
-                        };
-                        if holds != Some(bits) {
-                            return Err(DbError::new(ErrorCode::WrongShard, format!("{name:?} holds the keys of {holds:?} low bits, where the map a query was taken apart by has {bits}")));
-                        }
-                        kept
-                    }
-                };
-                let answer = kept.ask(request, 1).await?.pop();
-                Ok::<_, DbError>((n, shard, kept, answer))
-            });
-        }
+        let most = match last {
+            true => u64::MAX,
+            false => self.limit.checked_sub(self.held).ok_or_else(too_much)? / count.max(1) as u64,
+        };
+        let at_once = (self.limit / self.held.max(1)).clamp(1, count.max(1) as u64) as usize;
+        let mut asking = tokio::task::JoinSet::new();
+        let mut asked = asked.into_iter().enumerate();
         let mut sets: Vec<Option<RowSet>> = (0..count).map(|_| None).collect();
         loop {
+            while asking.len() < at_once {
+                let Some((n, (shard, q))) = asked.next() else { break };
+                let request = self.request(q, most);
+                let (state, name, role, kept) = (self.state.clone(), shard_name(&self.name, shard), self.role.clone(), self.open.remove(&shard));
+                let bits = self.map.bits.get(shard as usize).copied().unwrap_or_default();
+                asking.spawn(async move {
+                    let mut kept = match kept {
+                        Some(kept) => kept,
+                        None => {
+                            let mut kept = state.cluster.as_ref().expect("a sharded database is in a cluster").peers.keep(&state, &name).await?;
+                            let begin = Request::Begin { kind: TxnKind::Read, lock_wait_ms: 0 };
+                            kept.ask(Request::Shard(Shard::As { role: role.clone(), request: Box::new(begin) }), 1).await?;
+                            holds_still(&mut kept, &role, &name, bits).await?;
+                            kept
+                        }
+                    };
+                    let answer = kept.ask(request, 1).await?.pop();
+                    Ok::<_, DbError>((n, shard, kept, answer))
+                });
+            }
             let next = asking.join_next();
             let joined = match self.deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline.into(), next).await.map_err(|_| DbError::new(ErrorCode::Timeout, "the statement ran past its deadline"))?,

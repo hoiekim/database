@@ -249,13 +249,16 @@ pub enum Shard {
     /// with every earlier entry's outcome and no later one's, at the
     /// entry's `time` and as `role`. `prev` is the position of the last
     /// entry before it that touched this shard. Nothing is written,
-    /// and the shard gives no vote.
+    /// and the shard gives no vote. A part of no query begins a reading
+    /// transaction at that place, which the connection then holds.
     Read { position: u64, prev: u64, time: i64, role: String, part: Vec<u8> },
     /// To a shard, from a server of its cluster, in a reading
     /// transaction: `As` for a query that reads, beside the shard's own
     /// tables, the ones given with it: what earlier steps of a query
-    /// over every shard came to (`docs/SCALING.md`, section 6).
-    With { role: String, given: Vec<Given>, request: Box<Request> },
+    /// over every shard came to (`docs/SCALING.md`, section 6). An
+    /// answer whose rows would take more than `most` bytes of memory
+    /// is refused where it is made.
+    With { role: String, most: u64, given: Vec<Given>, request: Box<Request> },
 }
 
 /// A table given with a query (`Shard::With`): its name, which begins
@@ -704,9 +707,10 @@ fn put_request(w: &mut Writer, request: &Request) {
                     w.str(role);
                     w.bytes(part);
                 }
-                Shard::With { role, given, request } => {
+                Shard::With { role, most, given, request } => {
                     w.u8(14);
                     w.str(role);
+                    w.varint(*most);
                     w.varint(given.len() as u64);
                     for given in given {
                         w.str(&given.name);
@@ -840,6 +844,7 @@ fn get_request(r: &mut Reader, depth: u32) -> DbResult<Request> {
             },
             14 => Shard::With {
                 role: r.str()?,
+                most: r.varint()?,
                 given: {
                     let n = r.count()?;
                     let mut given = Vec::with_capacity(n.min(RESERVE));
@@ -1452,7 +1457,7 @@ mod tests {
                 Request::Shard(Shard::Decide { position: 7, commit: true }),
                 Request::Shard(Shard::As { role: "reader".into(), request: Box::new(Request::Query(sample_query())) }),
                 Request::Shard(Shard::As { role: String::new(), request: Box::new(Request::Batch(vec![BatchItem { statement: Request::Insert(Insert::into("t").set("a", 1)), expect: Some(1) }])) }),
-                Request::Shard(Shard::With { role: "reader".into(), given: vec![Given { name: "\0given 0".into(), keys: 2, rows: vec![vec![Value::Int(1), Value::Text("a".into()), Value::Float(0.5)], vec![Value::Int(2), Value::Null, Value::Null]] }, Given { name: "\0given 1".into(), keys: 1, rows: Vec::new() }], request: Box::new(Request::Query(sample_query())) }),
+                Request::Shard(Shard::With { role: "reader".into(), most: 1 << 26, given: vec![Given { name: "\0given 0".into(), keys: 2, rows: vec![vec![Value::Int(1), Value::Text("a".into()), Value::Float(0.5)], vec![Value::Int(2), Value::Null, Value::Null]] }, Given { name: "\0given 1".into(), keys: 1, rows: Vec::new() }], request: Box::new(Request::Query(sample_query())) }),
                 Request::Shard(Shard::Begin { at: None }),
                 Request::Shard(Shard::Begin { at: Some(-5) }),
                 Request::Shard(Shard::BeginWith { at: None, statement: Some(Box::new(Request::Insert(Insert::into("t").set("a", 1)))) }),

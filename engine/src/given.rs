@@ -33,6 +33,26 @@ pub fn key_column(n: usize) -> String {
 /// The name of the column after the key, for a table that has one.
 pub const VALUE: &str = "\0value";
 
+/// About how many bytes rows take in memory: what each value and row is
+/// itself, and what the values hold beside.
+pub fn weight(rows: &[Vec<Value>]) -> u64 {
+    fn beside(value: &Value) -> usize {
+        match value {
+            Value::Text(text) => text.len(),
+            Value::Bytes(bytes) => bytes.len(),
+            Value::List(items) => items.iter().map(of).sum(),
+            // Its parts are values of its own kind, each several times
+            // the bytes that write it.
+            Value::Json(json) => json.to_string().len() * 8,
+            _ => 0,
+        }
+    }
+    fn of(value: &Value) -> usize {
+        std::mem::size_of::<Value>() + beside(value)
+    }
+    rows.iter().map(|row| std::mem::size_of::<Vec<Value>>() + row.iter().map(of).sum::<usize>()).sum::<usize>() as u64
+}
+
 /// A given table, ready to be looked up in.
 pub struct Given {
     table: Table,

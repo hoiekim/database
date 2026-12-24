@@ -273,6 +273,12 @@ pub struct ClusterConfig {
     /// copy in its place.
     #[cfg(feature = "cluster")]
     pub replace_after: Duration,
+    /// How many bytes one query answered in steps may hold on the
+    /// server it was asked of: the keys, and what each came to, of the
+    /// queries inside it (`docs/SCALING.md`, section 6). One that would
+    /// hold more is refused.
+    #[cfg(feature = "cluster")]
+    pub steps: u64,
 }
 
 impl ClusterConfig {
@@ -296,6 +302,8 @@ impl ClusterConfig {
             zone: String::new(),
             #[cfg(feature = "cluster")]
             replace_after: Duration::from_secs(30),
+            #[cfg(feature = "cluster")]
+            steps: 64 << 20,
         }
     }
 }

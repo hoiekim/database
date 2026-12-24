@@ -48,6 +48,8 @@ struct Shared {
     /// How often these servers look whether another has far less to
     /// do, and give it databases: never, unless a test is of that.
     balance: Duration,
+    /// How much a query answered in steps may hold on these servers.
+    steps: u64,
     #[cfg(feature = "objects")]
     store: common::store::Store,
 }
@@ -67,6 +69,7 @@ impl Shared {
             lock_wait: None,
             settle_after: Duration::from_secs(10),
             balance: Duration::ZERO,
+            steps: 64 << 20,
             #[cfg(feature = "objects")]
             store: common::store::Store::new(),
         }
@@ -132,12 +135,13 @@ impl Shared {
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
         let (archive, cluster, warm, objects, lock_wait, settle_after, balance) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after, self.balance);
+        let steps = self.steps;
         TestServer::start_with(dir, move |config| {
             config.lock_wait = lock_wait.unwrap_or(config.lock_wait);
             config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { idle, warm, settle_after, balance, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
+            config.cluster = Some(ClusterConfig { idle, warm, settle_after, balance, steps, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
         .await
     }
@@ -2673,7 +2677,7 @@ async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_datab
         assert_eq!(answer(&shop.execute(&above, [floor, below]).await?), answer(&one.execute(&above, [floor, below]).await?), "above {floor}");
     }
     // What would need the rows themselves moved, or cannot be asked for
-    // every key at once, is refused, and so is a write or a batch.
+    // every key at once, is refused, and so is a write.
     let other = Query::table("sales").alias("s").planned().join(Query::table("sales").alias("t").index("sales_by_person", KeyRange::eq([col("s.person")]))).select("n", count());
     let compared = named(every().filter(exists(Query::table("sales").alias("s").planned().filter(col("s.person").gt(col("p.id"))))));
     let listed = named(every().filter(val(5).in_list(list_of(theirs().select("amount", col("s.amount"))))));
@@ -2687,7 +2691,14 @@ async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_datab
         assert_eq!(refused.code, ErrorCode::InvalidRequest, "{refused}");
         assert!(refused.message.contains("another shard"), "{refused}");
     }
-    assert_eq!(shop.batch(Batch::new().add(named(every().filter(exists(theirs()))))).await.unwrap_err().code, ErrorCode::InvalidRequest);
+    // In a batch of queries, with one that needs no steps; and not in
+    // one that writes.
+    let have_some = one.query(named(every().filter(exists(theirs())))).await?.len() as u64;
+    let both = || Batch::new().add(named(every().filter(exists(theirs())))).expect(have_some).add(Query::table("sales").planned().select("n", count()));
+    let (sharded, plain) = (shop.batch(both()).await?, one.batch(both()).await?);
+    assert_eq!((answer(&sharded[0]), answer(&sharded[1])), (answer(&plain[0]), answer(&plain[1])));
+    assert_eq!(shop.batch(both().add(named(every().filter(exists(theirs())))).expect(have_some + 1)).await.unwrap_err().code, ErrorCode::Unmet);
+    assert_eq!(shop.batch(both().add(Insert::into("sales").columns(["sale", "person", "code", "amount", "day"]).values([Value::Int(1000), Value::Int(1), Value::Text("g1".into()), Value::Int(1), Value::Date(1)]))).await.unwrap_err().code, ErrorCode::InvalidRequest);
     assert_eq!(shop.delete(Delete::from("people").planned().filter(col("id").in_list(list_of(Query::table("sales").planned().select("person", col("person")))))).await.unwrap_err().code, ErrorCode::InvalidRequest);
     // A role is held to its rights on the tables inside, as it is there.
     for (db, name) in [(&shop, "shop"), (&one, "one")] {
@@ -2769,6 +2780,83 @@ async fn the_steps_of_a_query_find_each_shard_at_one_version_wherever_it_is() ->
     let other = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&nodes[1]))).await?;
     other.admin().shard_database("shop", 8, &[]).await?;
     assert_eq!(column::<i64>(&shop.query(count_of()).await?, "n"), all, "of all eight shards");
+    Ok(())
+}
+
+// R-O36. A batch of queries finds every shard at one moment through every step
+// of each of them: what is moved from shard to shard meanwhile is in
+// one place or the other to the inner query and to the outer, and to
+// the query after them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_of_queries_answered_in_steps_finds_every_shard_at_one_moment() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("bank", PASSWORD, 4).await?;
+    let bank = Client::connect_url(&url(&router, "bank")).await?;
+    bank.create_sharded_table(accounts(), ["id"]).await?;
+    bank.insert((0..32i64).fold(Insert::into("accounts").columns(["id", "balance"]), |insert, id| insert.values([id, 100]))).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mover = {
+        let (bank, stop) = (Client::connect_url(&url(&router, "bank")).await?, stop.clone());
+        tokio::spawn(async move {
+            let mut moved = 0i64;
+            while !stop.load(Ordering::Relaxed) {
+                let (from, to) = (moved % 32, (moved * 7 + 3) % 32);
+                if from != to {
+                    bank.batch(Batch::new().add(Update::table("accounts").key([from]).set("balance", col("balance") - 1)).add(Update::table("accounts").key([to]).set("balance", col("balance") + 1))).await?;
+                }
+                moved += 1;
+            }
+            Ok::<_, DbError>(moved)
+        })
+    };
+    let all = || Query::table("accounts").planned().select("all", sum(col("balance")));
+    let twice = || all().select("inside", scalar(all()));
+    for _ in 0..40 {
+        // The mover's writes may pass a place each time it is given:
+        // that is told as a conflict, and asked again.
+        let answered = loop {
+            match bank.batch(Batch::new().add(twice()).add(all())).await {
+                Err(e) if e.code == ErrorCode::Conflict => continue,
+                other => break other?,
+            }
+        };
+        assert_eq!((column::<i64>(&answered[0], "all"), column::<i64>(&answered[0], "inside"), column::<i64>(&answered[1], "all")), (vec![3200], vec![3200], vec![3200]));
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(mover.await.expect("it ran")? > 0, "it moved some");
+    Ok(())
+}
+
+// R-O36. A query whose inner queries come to more than the server may hold for
+// one query is refused, and says why; the server answers on, and the
+// same query for fewer rows is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_whose_steps_would_hold_too_much_is_refused() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.steps = 64 << 10;
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    for start in (0..4000i64).step_by(1000) {
+        shop.insert((start..start + 1000).fold(Insert::into("orders").columns(["customer", "n", "item"]), |insert, customer| insert.values([customer, 1, customer]))).await?;
+    }
+    let ordered = |below: i64| Query::table("orders").alias("o").planned().filter(col("o.customer").lt(below).and(exists(Query::table("orders").alias("x").planned().filter(col("x.item").eq(col("o.item")))))).select("n", count());
+    let listed = |below: i64| Query::table("orders").planned().filter(col("item").in_list(list_of(Query::table("orders").planned().filter(col("customer").lt(below)).select("item", col("item"))))).select("n", count());
+    for query in [ordered(4000), listed(4000)] {
+        let refused = shop.query(query).await.expect_err("four thousand keys are more than 64 KiB");
+        assert_eq!(refused.code, ErrorCode::InvalidRequest);
+        assert!(refused.message.contains("DATABASE_STEPS_MB"), "{refused}");
+    }
+    for query in [ordered(100), listed(100)] {
+        assert_eq!(column::<i64>(&shop.query(query).await?, "n"), [100]);
+    }
+    // What the whole query answers is not held to it.
+    let rows = Query::table("orders").planned().filter(col("item").not_in_list(list_of(Query::table("orders").planned().filter(col("customer").lt(10)).select("item", col("item")))));
+    assert_eq!(shop.query(rows).await?.len(), 3990);
     Ok(())
 }
 

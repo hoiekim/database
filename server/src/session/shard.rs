@@ -331,7 +331,7 @@ impl Session {
     /// given with it (`Shard::With`): in the reading transaction this
     /// connection holds, so that each step of a query over every shard
     /// reads the shard at one version.
-    fn with_given(&mut self, given: Vec<database_protocol::message::Given>, request: Request, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+    fn with_given(&mut self, most: u64, given: Vec<database_protocol::message::Given>, request: Request, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let db = self.database()?;
         self.role_still_stands(&db)?;
         let (query, params) = match request {
@@ -354,7 +354,12 @@ impl Session {
         self.read = txn.take_read();
         self.txn = Some(Txn::Read(txn));
         self.slow(started, || "a step of a query over every shard".to_string());
-        Ok(rows(answer.map_err(into_db)?))
+        let set = answer.map_err(into_db)?;
+        // Refused here, before it is sent to where there is no room.
+        if database_engine::given::weight(&set.rows) > most {
+            return Err(crate::session::steps::too_much());
+        }
+        Ok(rows(set))
     }
 
     /// Answers a request of a sharded database that came to one of its
@@ -388,10 +393,10 @@ impl Session {
                 (self.role, self.admin) = owner;
                 answer
             }
-            Shard::With { role, given, request } => {
+            Shard::With { role, most, given, request } => {
                 self.among_servers()?;
                 let owner = (std::mem::replace(&mut self.role, (!role.is_empty()).then(|| Arc::from(role.as_str()))), std::mem::replace(&mut self.admin, false));
-                let answer = self.with_given(given, *request, deadline);
+                let answer = self.with_given(most, given, *request, deadline);
                 (self.role, self.admin) = owner;
                 answer
             }
@@ -593,6 +598,10 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     async fn read_at_entry(&mut self, db: Arc<Database>, position: u64, prev: u64, time: i64, role: String, part: &[u8], deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let Part::Statements(steps) = Part::decode(part)? else { return Err(DbError::invalid("what is read at a place in the order is a part of queries")) };
+        // A part of no query: the connection keeps the version.
+        if steps.is_empty() && self.txn.is_some() {
+            return Err(already_open());
+        }
         let steps = Arc::new(steps);
         let wait = self.state.config.lock_wait;
         let cluster = self.state.cluster.as_ref().expect("a shard is in a cluster");
@@ -602,14 +611,14 @@ impl Session {
         loop {
             seen.borrow_and_update();
             let (reading, steps, role) = (db.clone(), steps.clone(), role.clone());
-            let read = in_place(move || {
+            let (read, held) = in_place(move || {
                 let mut txn = reading.begin_read();
                 let shard = txn.catalog().shard.clone();
                 match shard.at_place_of(position, prev) {
                     Some(true) => {}
-                    Some(false) => return Ok(Some(Word::Passed)),
-                    None if shard.ran < prev => return Ok(Some(Word::Behind(shard.ran))),
-                    None => return Ok(None),
+                    Some(false) => return Ok((Some(Word::Passed), None)),
+                    None if shard.ran < prev => return Ok((Some(Word::Behind(shard.ran)), None)),
+                    None => return Ok((None, None)),
                 }
                 txn.set_now(time);
                 txn.set_role((!role.is_empty()).then_some(role.as_str()));
@@ -619,20 +628,24 @@ impl Session {
                         Request::Prepared { statement: Some(statement), params, .. } => (&**statement, params.as_slice()),
                         other => (other, &[][..]),
                     };
-                    let Request::Query(q) = statement else { return Ok(Some(Word::No { step: step.n, error: DbError::invalid("what is read at one moment is queries") })) };
+                    let Request::Query(q) = statement else { return Ok((Some(Word::No { step: step.n, error: DbError::invalid("what is read at one moment is queries") }), None)) };
                     let set = match txn.query_with(q, params, deadline) {
                         Ok(set) => set,
-                        Err(e) => return Ok(Some(Word::No { step: step.n, error: e.into_db() })),
+                        Err(e) => return Ok((Some(Word::No { step: step.n, error: e.into_db() }), None)),
                     };
                     if let (false, Some(expected)) = (step.summed, step.expect) {
                         if expected != set.affected {
-                            return Ok(Some(Word::No { step: step.n, error: DbError::new(ErrorCode::Unmet, format!("it returned {} rows where it had to return {expected}", set.affected)) }));
+                            return Ok((Some(Word::No { step: step.n, error: DbError::new(ErrorCode::Unmet, format!("it returned {} rows where it had to return {expected}", set.affected)) }), None));
                         }
                     }
                     answers.push(vec![Response::Rows { set, more: false }]);
                 }
-                Ok::<_, DbError>(Some(Word::Yes(answers)))
+                Ok::<_, DbError>((Some(Word::Yes(answers)), steps.is_empty().then_some(txn)))
             })?;
+            if let Some(txn) = held {
+                self.began_as = txn.role().cloned();
+                self.txn = Some(Txn::Read(txn));
+            }
             let left = match read {
                 Some(Word::Behind(ran)) => {
                     let left = BEHIND.saturating_sub(behind.get_or_insert_with(Instant::now).elapsed());

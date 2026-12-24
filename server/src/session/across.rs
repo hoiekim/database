@@ -130,7 +130,7 @@ type Placed = (Vec<(u32, Part)>, Vec<Merge>);
 
 /// The statement of a request, and its parameters, for whoever looks
 /// at what it is and not at how it was sent.
-fn bare(statement: &Request) -> (&Request, &[Value]) {
+pub(super) fn bare(statement: &Request) -> (&Request, &[Value]) {
     match statement {
         Request::Prepared { statement: Some(statement), params, .. } => (statement, params),
         other => (other, &[]),
@@ -334,7 +334,7 @@ impl Session {
                 Ok(vec![if matches!(admin, Admin::Checkpoint) { Response::Ok } else { Response::Text(report) }])
             }
             Request::Admin(_) => Err(DbError::invalid("this is asked of a server, or of a shard: a sharded database is its shards")),
-            Request::Batch(items) => self.batch_across(items).await,
+            Request::Batch(items) => self.batch_across(items, deadline).await,
             Request::Explain(statement) => {
                 let statement = self.whole(*statement)?;
                 let known = self.map_for(&[&statement]).await?;
@@ -402,6 +402,13 @@ impl Session {
             Outcome::Committed(answers) => merged(answers.into_iter().flatten().collect(), &merges[0]),
             Outcome::Refused(e) => Err(e),
         }
+    }
+
+    /// Whether a statement reads, in a query inside it, rows that the
+    /// shard of its own rows has not.
+    fn needs_steps(known: &Sharded, statement: &Request) -> bool {
+        let route = known.map.route(statement, &[]);
+        route != Route::Any && route.one().is_none() && (route != known.map.own(statement, &[]) || !known.map.apart(statement, &[]))
     }
 
     /// The parts of a transaction across shards: each statement on the
@@ -481,7 +488,7 @@ impl Session {
         }
     }
 
-    async fn batch_across(&mut self, items: Vec<BatchItem>) -> DbResult<Vec<Response>> {
+    async fn batch_across(&mut self, items: Vec<BatchItem>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         if items.is_empty() {
             return Err(DbError::invalid("a batch of no statements"));
         }
@@ -507,6 +514,11 @@ impl Session {
         }
         let count = statements.len();
         let reads = statements.iter().all(|(statement, _)| matches!(bare(statement).0, Request::Query(_)));
+        // Queries that a shard cannot answer for what is inside them:
+        // all of the batch in steps, at one place in the order.
+        if reads && statements.iter().any(|(statement, _)| Self::needs_steps(&known, statement)) {
+            return Box::pin(self.batch_in_steps(&known, statements, deadline)).await;
+        }
         let (parts, merges) = Self::parts(&known, statements)?;
         let held = Self::held(&parts);
         // Queries alone are read at one place in the order with no turn
