@@ -4056,6 +4056,9 @@ async fn an_entry_settled_by_another_server_gives_its_answers_to_whoever_carries
     // Brought again, by whoever comes second: the same word, answers and all.
     assert_eq!(word(shard.ask(run, 1).await?), first);
     assert_eq!(balance(&shop, id).await?, 5);
+    Ok(())
+}
+
 /// Waits up to `most` for `holds`, and returns how long that took.
 async fn within(what: &str, most: Duration, mut holds: impl FnMut() -> bool) -> Duration {
     let began = std::time::Instant::now();
