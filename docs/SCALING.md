@@ -579,12 +579,48 @@ pays nothing for any of this: its commits wait for its own disk, as
 they did (G9, and the figures of `PERFORMANCE.md`, "What a cluster
 costs").
 
-**What is not built.** A follower that is lost for good is not
-replaced by another server, so its shards go on with two copies, and
-wait for both. Followers are chosen when a server takes a shard up,
-from the servers on the list, with no thought for zones (section 7).
-After the loss of two of the three, the copy that is left is not used
-by itself.
+**A copy that is lost is replaced.** A follower that has not answered
+the primary for a while (`DATABASE_REPLACE_SECONDS`, 30) counts as
+lost; the catalog does not mark it, since a killed server's file stays
+there and one stopped in good order is often back at once. The primary
+chooses another server that takes a connection, and sends it its log
+from the oldest file it has, which is all a copy needs since the pages
+are in the object store. Meanwhile a commit waits for a majority of
+both sets of copies, the record's and the one it is to name; once the
+new follower has all that was answered before it began, one write of
+the shard's record names it in place of the lost one, and a commit
+waits for the new set alone. A takeover at the same moment writes the
+same record number, and the catalog lets one of the two through. A
+primary that has lost both followers replaces both, since every commit
+it answered is on its disk. In a test of five servers, each a process
+on one machine, with `DATABASE_REPLACE_SECONDS` at 2 and the database
+written to all the while, every shard was on three servers again 5.6
+to 6.5 s after one was killed and its volume removed; the shard's own
+server then lost as well, the shard took writes again on the follower
+in place of the first and the one left in 3.4 to 4.0 s, with every
+answered commit (five runs each; `PERFORMANCE.md`, "When a server is
+lost for good").
+
+**The last copy, on purpose.** A follower whose primary and other
+follower are both lost holds no majority, and its copy may lack a
+commit the two held. It never takes the shard up on its own. `database
+last-copy` says, for each shard, which of its three servers answer and
+what taking it up from the one copy left would lose, and with `--yes`
+writes into the shard's record that this record may be taken up from
+one copy; any later record says it no more. The follower then takes
+the shard over without a promise and chooses two new followers.
+
+**Copies by zone.** Each server says its zone in its file in the
+catalog (`DATABASE_ZONE`), and a shard's followers are chosen one at a
+time in a zone none of its copies is in yet, where there is one. So
+with servers in three zones every shard's three copies are in three,
+and a shard whose copies share a zone, made before the third zone's
+servers came, gives one of them to a server there as a lost one is
+replaced, and only there: a copy is not moved within the zones it has.
+
+**What is not built.** A copy is replaced when its server is silent,
+not when its disk is slow or full; and a shard of a cluster of three
+servers that loses one has nobody to give the copy to.
 
 **Why not Raft's log.** This section first proposed Raft's rule: each
 record carries the term it was appended in, a candidate takes the log
@@ -1074,8 +1110,8 @@ under two hundred requests a second gives nothing and reads nothing of
 the others for this. As first written a shard was to go to the server
 with the most room for its measured load: with requests the only
 measure, room is how far a server is below the average, which is what
-is built. A shard's primary and followers are on different servers;
-zones are not built.
+is built. A shard's primary and followers are on different servers, in
+three zones where the cluster has servers in three (section 4).
 
 **Moving a shard.** As built, a shard that is given is let go to the
 archive and taken up by the server it is given to, as any database
@@ -1344,8 +1380,12 @@ servers"): TPC-C at 53,104 New-Orders a minute with the log on three
 servers against 65,122 on one, 20,793 for each busy core against
 CockroachDB's 1,358 on three nodes; a killed server's shards taking
 writes again in 3.5 to 4.6 s under load, with every answered commit.
-Not built: a follower that is lost for good is not replaced, and
-followers are chosen without regard to zones.
+And for a server lost for good, disk and all: a follower that does not
+answer is replaced by another server, with nobody acting, and a second
+loss after that still leaves a majority; a shard left with one copy is
+taken up from it only when an operator says so (`database last-copy`),
+which says what it risks first; and a shard's copies go to three zones
+where there are three (R-O30, R-O31; section 4).
 
 **Phase 5, as built so far.** Two of section 6's parts. A query that
 counts or groups over a sharded database reads every shard and
@@ -1404,7 +1444,7 @@ with the same cases as tests and shown against a cluster to reach that
 shard alone; their transactions still go through the server they are
 connected to. A read so sent is the request the Rust client sends, and
 costs the shard's server what it does (G8). Not built: moves by a
-follower that takes over, merging shards, and zones.
+follower that takes over, and merging shards.
 
 What the first figures say for the phases after:
 

@@ -635,6 +635,13 @@ impl Process {
         Process::serving(shared, dir, port, command).await
     }
 
+    /// A server of the cluster with these settings beside the others.
+    async fn with(shared: &Shared, dir: &Path, port: u16, settings: &[(&str, &str)]) -> Process {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_database"));
+        command.envs(settings.iter().copied());
+        Process::serving(shared, dir, port, command).await
+    }
+
     async fn serving(shared: &Shared, dir: &Path, port: u16, mut command: Command) -> Process {
         if let Some(objects) = shared.objects() {
             command.env("DATABASE_OBJECTS_ENDPOINT", objects.endpoint.unwrap_or_default()).env("AWS_REGION", objects.region).env("AWS_ACCESS_KEY_ID", objects.access_key).env("AWS_SECRET_ACCESS_KEY", objects.secret_key);
@@ -3741,7 +3748,7 @@ fn records(catalog: &Catalog, database: &str, shards: u32) -> Vec<Record> {
     (0..shards).map(|n| catalog.read(&format!("{database}--{n}")).unwrap().unwrap()).collect()
 }
 
-// R-O30. A query over shards that no server has reads each where it lies, from
+// R-O32. A query over shards that no server has reads each where it lies, from
 // its pages in the archive: it answers as the shards would, as each
 // role may read them, and takes none of them up, so that the record of
 // each is as it was. Read again in the time a database stays awake,
@@ -3843,7 +3850,7 @@ async fn what_reading_sleeping_shards_costs() -> DbResult<()> {
     Ok(())
 }
 
-// R-O31. A batch of queries reads every shard at one place in the
+// R-O33. A batch of queries reads every shard at one place in the
 // database's order: while money moves between accounts on different
 // shards, each such read finds all of it, none made and none lost,
 // though no shard takes its turn or votes for it. The place is taken out
@@ -4049,5 +4056,365 @@ async fn an_entry_settled_by_another_server_gives_its_answers_to_whoever_carries
     // Brought again, by whoever comes second: the same word, answers and all.
     assert_eq!(word(shard.ask(run, 1).await?), first);
     assert_eq!(balance(&shop, id).await?, 5);
+/// Waits up to `most` for `holds`, and returns how long that took.
+async fn within(what: &str, most: Duration, mut holds: impl FnMut() -> bool) -> Duration {
+    let began = std::time::Instant::now();
+    while !holds() {
+        assert!(began.elapsed() < most, "waited {most:?} for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    began.elapsed()
+}
+
+/// Notes rows into `notes` of `shop` all the while, by `writers` clients,
+/// and counts those it was answered for.
+fn writing_notes(shop: &Client, writers: i64, stop: &Arc<AtomicBool>, answered: &Arc<Mutex<Vec<i64>>>) -> Vec<tokio::task::JoinHandle<()>> {
+    (0..writers)
+        .map(|writer| {
+            let (shop, stop, answered) = (shop.clone(), stop.clone(), answered.clone());
+            tokio::spawn(async move {
+                let mut id = 1000 + writer;
+                while !stop.load(Ordering::Relaxed) {
+                    id += writers;
+                    match shop.insert(Insert::into("notes").set("id", id).set("body", "x")).await {
+                        Ok(_) => answered.lock().unwrap().push(id),
+                        // Not answered: it may be there or not.
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// The ids in `notes` of `shop`, once every shard can be read: rows
+/// that could not be read for a while are not rows that are lost.
+async fn notes_of(shop: &Client) -> BTreeSet<i64> {
+    let mut unread = None;
+    for _ in 0..600 {
+        match shop.query(Query::table("notes").planned().columns(["id"])).await {
+            Ok(notes) => return column::<i64>(&notes, "id").into_iter().collect(),
+            Err(e) => unread = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("notes could not be read half a minute after the servers settled: {unread:?}");
+}
+
+/// Writes a row of `accounts` whose key is in `shard` of two, until that
+/// is answered, and returns how long it took.
+async fn written_to(shop: &Client, shard: u32, from: i64, most: Duration) -> Duration {
+    let key = (from..).find(|id| hoie_database::shard_of(&[Value::Int(*id)], 2) == shard).unwrap();
+    let began = std::time::Instant::now();
+    loop {
+        match shop.insert(Insert::into("accounts").set("id", key).set("balance", 7)).await {
+            Ok(_) => return began.elapsed(),
+            Err(e) if e.code == ErrorCode::UniqueViolation => return began.elapsed(),
+            Err(e) if began.elapsed() > most => panic!("shard {shard} takes no write after {most:?}: {e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+}
+
+/// `servers` servers of a cluster as processes, each with these
+/// settings, and a sharded database `shop` of two shards on them with
+/// tables `accounts` and `notes`.
+async fn cluster_of(shared: &Shared, servers: usize, settings: impl Fn(usize) -> Vec<(&'static str, String)>) -> (Vec<TempDir>, Vec<u16>, Vec<Option<Process>>) {
+    let dirs: Vec<TempDir> = (0..servers).map(|_| TempDir::new()).collect();
+    let ports: Vec<u16> = (0..servers).map(|_| free_port()).collect();
+    let mut processes = Vec::new();
+    for n in 0..servers {
+        let settings = settings(n);
+        let settings: Vec<(&str, &str)> = settings.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        processes.push(Some(Process::with(shared, dirs[n].path(), ports[n], &settings).await));
+    }
+    (dirs, ports, processes)
+}
+
+/// Whether every part of `shop` has its log on three servers, none of
+/// which `lost` names.
+fn three_copies(catalog: &Catalog, parts: &[&str], lost: &[String]) -> bool {
+    parts.iter().all(|part| {
+        catalog.read(part).ok().flatten().is_some_and(|record| {
+            let mut copies: Vec<&String> = std::iter::once(&record.node).chain(&record.followers).collect();
+            copies.sort();
+            copies.dedup();
+            record.loaded && copies.len() == 3 && copies.iter().all(|node| !lost.contains(node))
+        })
+    })
+}
+
+// R-O30. A server that keeps a copy of a part's log is lost for good,
+// disk and all, while the database is written to. With nobody acting,
+// another server is given the copy, and the part is on three servers
+// again; every commit that was answered is there. Lost then too, the
+// part's own server leaves a majority of its copies, among them the one
+// given in place of the first: the part is taken over by those two, with
+// every commit, and is on three servers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_lost_for_good_is_kept_on_another_server_and_a_second_loss_leaves_a_majority() -> DbResult<()> {
+    let shared = Shared::new();
+    let (dirs, ports, mut servers) = cluster_of(&shared, 5, |_| vec![("DATABASE_REPLACE_SECONDS", "2".to_string())]).await;
+    let address = |n: usize| format!("127.0.0.1:{}", ports[n]);
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&format!("{}?connect_timeout=2&pool=4", url(&router, "shop"))).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    shop.create_sharded_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"]), ["id"]).await?;
+    let parts = ["shop--0", "shop--1", "shop--order"];
+    let record = |part: &str| catalog.read(part).unwrap().unwrap();
+    assert!(three_copies(&catalog, &parts, &[]));
+    let (stop, answered) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
+    let writing = writing_notes(&shop, 2, &stop, &answered);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A follower of shop--0, the one that has the fewest parts.
+    let before = record("shop--0");
+    let has = |node: &String| parts.iter().filter(|part| record(part).node == *node).count();
+    let follower = before.followers.iter().min_by_key(|node| has(node)).unwrap().clone();
+    let first = (0..5).find(|n| address(*n) == follower).unwrap();
+    drop(servers[first].take().unwrap().kill());
+    std::fs::remove_dir_all(dirs[first].path()).unwrap();
+    let mut lost = vec![follower.clone()];
+    let took = within("every part on three servers again", Duration::from_secs(60), || three_copies(&catalog, &parts, &lost)).await;
+    println!("every part was on three servers again {took:?} after one of them was lost");
+    let after = record("shop--0");
+    assert!(after.followers.iter().any(|node| !before.followers.contains(node) && *node != before.node), "{before:?} then {after:?}");
+    // The second: the server that has shop--0, which the follower in
+    // place of the lost one and the other take over.
+    let second = (0..5).find(|n| address(*n) == after.node).unwrap();
+    drop(servers[second].take().unwrap().kill());
+    std::fs::remove_dir_all(dirs[second].path()).unwrap();
+    lost.push(after.node.clone());
+    let back = written_to(&shop, 0, 5000, Duration::from_secs(30)).await;
+    println!("shop--0 took writes again {back:?} after its server was lost too");
+    assert!(back < Duration::from_secs(10), "{back:?}");
+    let taken = record("shop--0");
+    assert!(taken.node != after.node && after.followers.contains(&taken.node), "{after:?} then {taken:?}");
+    within("every part on three servers again after the second loss", Duration::from_secs(60), || three_copies(&catalog, &parts, &lost)).await;
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    let answered = answered.lock().unwrap().clone();
+    assert!(answered.len() > 50, "{} rows were answered while servers were lost", answered.len());
+    let held = notes_of(&shop).await;
+    let missing: Vec<&i64> = answered.iter().filter(|id| !held.contains(id)).collect();
+    assert!(missing.is_empty(), "rows that were answered are not there: {missing:?}");
+    drop(servers);
+    Ok(())
+}
+
+// R-O30. With servers in three zones, every part's three copies are in
+// three: as a part is taken up, and, for a part made while the cluster
+// had two zones, once a server of a third is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_copies_of_every_part_are_in_three_zones_where_the_cluster_has_three() -> DbResult<()> {
+    let shared = Shared::new();
+    let zones = ["east", "east", "west", "west", "north"];
+    let (_dirs, ports, mut servers) = cluster_of(&shared, 4, |n| vec![("DATABASE_ZONE", zones[n].to_string())]).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let zone_of = |node: &String| zones[ports.iter().position(|port| *node == format!("127.0.0.1:{port}")).unwrap()];
+    let zones_of = |part: &str| {
+        let record = catalog.read(part).unwrap().unwrap();
+        let mut held: Vec<&str> = std::iter::once(&record.node).chain(&record.followers).map(zone_of).collect();
+        held.sort_unstable();
+        held.dedup();
+        (record.followers.len(), held.len())
+    };
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let parts = ["shop--0", "shop--1", "shop--2", "shop--3", "shop--order"];
+    // Two zones: three servers, in both.
+    for part in parts {
+        assert_eq!(zones_of(part), (2, 2), "{part}");
+    }
+    // A server of a third zone, once the servers have looked at the
+    // zones they know of: it is found by the look after that.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let port = free_port();
+    let dir = TempDir::new();
+    let mut ports = ports;
+    ports.push(port);
+    servers.push(Some(Process::with(&shared, dir.path(), port, &[("DATABASE_ZONE", "north")]).await));
+    let zone_of = |node: &String| zones[ports.iter().position(|port| *node == format!("127.0.0.1:{port}")).unwrap()];
+    let spread = |part: &str| {
+        let record = catalog.read(part).unwrap().unwrap();
+        if !record.loaded {
+            return false;
+        }
+        let mut held: Vec<&str> = std::iter::once(&record.node).chain(&record.followers).map(zone_of).collect();
+        held.sort_unstable();
+        held.dedup();
+        held.len() == 3
+    };
+    let took = within("every part's copies in three zones", Duration::from_secs(60), || parts.iter().all(|part| spread(part))).await;
+    println!("every part's copies were in three zones {took:?} after a server of the third came");
+    // And a database made now is in three as it is made.
+    admin(&router).await.admin().create_sharded_database("blog", PASSWORD, 2).await?;
+    Client::connect_url(&url(&router, "blog")).await?.create_sharded_table(accounts(), ["id"]).await?;
+    for part in ["blog--0", "blog--1", "blog--order"] {
+        assert!(spread(part), "{part}: {:?}", catalog.read(part).unwrap());
+    }
+    // It is still the one database, with what was written to it.
+    for id in 0..20i64 {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 1)).await?;
+    }
+    assert_eq!(column::<i64>(&shop.query(Query::table("accounts").planned()).await?, "id").len(), 20);
+    drop(servers);
+    Ok(())
+}
+
+// R-O30. Both servers that keep a copy of a part's log are lost for
+// good, and its own server is not. It holds every commit it answered,
+// and replaces the two with nobody acting: the part answers commits
+// again once two others have its log, and every one it answered is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_whose_two_followers_are_lost_gives_their_copies_to_others() -> DbResult<()> {
+    let shared = Shared::new();
+    let (dirs, ports, mut servers) = cluster_of(&shared, 5, |_| vec![("DATABASE_REPLACE_SECONDS", "2".to_string())]).await;
+    let address = |n: usize| format!("127.0.0.1:{}", ports[n]);
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 1).await?;
+    Client::connect_url(&url(&router, "shop")).await?.create_sharded_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"]), ["id"]).await?;
+    // Written to as the one part it is, which needs no other.
+    let part = Client::connect_url(&format!("{}?connect_timeout=2", url(&router, "shop--0"))).await?;
+    let (stop, answered) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
+    let writing = writing_notes(&part, 2, &stop, &answered);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = catalog.read("shop--0").unwrap().unwrap();
+    for node in &before.followers {
+        let n = (0..5).find(|n| address(*n) == *node).unwrap();
+        drop(servers[n].take().unwrap().kill());
+        std::fs::remove_dir_all(dirs[n].path()).unwrap();
+    }
+    let took = within("shop--0 on three servers again", Duration::from_secs(60), || three_copies(&catalog, &["shop--0"], &before.followers)).await;
+    println!("shop--0 was on three servers again {took:?} after both its followers were lost");
+    let after = catalog.read("shop--0").unwrap().unwrap();
+    assert_eq!((after.node.as_str(), after.term), (before.node.as_str(), before.term), "{after:?}");
+    let count = answered.lock().unwrap().len();
+    within("a commit answered again", Duration::from_secs(30), || answered.lock().unwrap().len() > count + 20).await;
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    let answered = answered.lock().unwrap().clone();
+    let held = notes_of(&part).await;
+    let missing: Vec<&i64> = answered.iter().filter(|id| !held.contains(id)).collect();
+    assert!(missing.is_empty(), "rows that were answered are not there: {missing:?}");
+    drop(servers);
+    Ok(())
+}
+
+// R-O30. The only server of a zone is lost for good, and stays on the
+// cluster's list. Its copies go to servers of the zones that are left
+// (a part it had is taken over first), and then stay where they are: a copy is not moved again and again for
+// a zone whose server takes no connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_is_not_moved_for_a_zone_whose_only_server_is_lost() -> DbResult<()> {
+    let shared = Shared::new();
+    let zones = ["east", "east", "west", "west", "north"];
+    let (dirs, ports, mut servers) = cluster_of(&shared, 5, |n| vec![("DATABASE_ZONE", zones[n].to_string()), ("DATABASE_REPLACE_SECONDS", "2".to_string())]).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    Client::connect_url(&url(&router, "shop")).await?.create_sharded_table(accounts(), ["id"]).await?;
+    let parts = ["shop--0", "shop--1", "shop--order"];
+    // The north server, a follower of each part or the server of one,
+    // which is then taken over.
+    let north = format!("127.0.0.1:{}", ports[4]);
+    assert!(parts.iter().all(|part| { let record = catalog.read(part).unwrap().unwrap(); record.node == north || record.followers.contains(&north) }), "every part has a copy in the third zone");
+    drop(servers[4].take().unwrap().kill());
+    std::fs::remove_dir_all(dirs[4].path()).unwrap();
+    let lost = [north.clone()];
+    within("every part on three servers of the two zones left", Duration::from_secs(60), || three_copies(&catalog, &parts, &lost)).await;
+    let settled: Vec<u64> = parts.iter().map(|part| catalog.read(part).unwrap().unwrap().epoch).collect();
+    // Past the next look at the zones, which every primary makes within
+    // thirty seconds.
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    let now: Vec<u64> = parts.iter().map(|part| catalog.read(part).unwrap().unwrap().epoch).collect();
+    assert_eq!(now, settled, "a part's record was written again with no server lost: {:?}", parts.iter().map(|part| catalog.read(part).unwrap().unwrap()).collect::<Vec<_>>());
+    drop(servers);
+    Ok(())
+}
+
+/// `database last-copy`, as an operator runs it.
+fn last_copy(shared: &Shared, name: &str, yes: bool) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_database"));
+    if let Some(objects) = shared.objects() {
+        command.env("DATABASE_OBJECTS_ENDPOINT", objects.endpoint.unwrap_or_default()).env("AWS_REGION", objects.region).env("AWS_ACCESS_KEY_ID", objects.access_key).env("AWS_SECRET_ACCESS_KEY", objects.secret_key);
+    }
+    command.arg("last-copy").arg(name).env("DATABASE_CLUSTER", shared.cluster());
+    if yes {
+        command.arg("--yes");
+    }
+    let done = command.output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    String::from_utf8(done.stdout).unwrap()
+}
+
+// R-O31. Two of the three servers that keep a part's log are lost for
+// good. The part is not taken up from the one copy left on its own,
+// however long it waits: that is an operator's to say. Asked, the
+// command says what it risks and changes nothing; told to, it has the
+// copy taken up, the part takes writes again, and every commit that
+// copy had is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_whose_log_is_left_on_one_server_is_taken_up_from_it_only_when_an_operator_says_so() -> DbResult<()> {
+    let shared = Shared::new();
+    let (dirs, ports, mut servers) = cluster_of(&shared, 5, |_| vec![("DATABASE_REPLACE_SECONDS", "2".to_string())]).await;
+    let address = |n: usize| format!("127.0.0.1:{}", ports[n]);
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&format!("{}?connect_timeout=2", url(&router, "shop"))).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    shop.create_sharded_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"]), ["id"]).await?;
+    for id in 0..200i64 {
+        shop.insert(Insert::into("notes").set("id", id).set("body", "x")).await?;
+    }
+    // Every copy has all of it: a primary says it is there more often
+    // than this.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = catalog.read("shop--0").unwrap().unwrap();
+    let left = before.followers[1].clone();
+    for node in [&before.node, &before.followers[0]] {
+        let n = (0..5).find(|n| address(*n) == *node).unwrap();
+        drop(servers[n].take().unwrap().kill());
+        std::fs::remove_dir_all(dirs[n].path()).unwrap();
+    }
+    // Not taken up on its own: three times as long as a takeover waits.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let waited = catalog.read("shop--0").unwrap().unwrap();
+    assert_eq!((waited.node.as_str(), waited.term), (before.node.as_str(), before.term), "{waited:?}");
+    let shard = Client::connect_url(&format!("{}?connect_timeout=1&statement_timeout=1", url(&router, "shop--0"))).await;
+    if let Ok(shard) = shard {
+        assert!(shard.insert(Insert::into("accounts").set("id", 1).set("balance", 1)).await.is_err());
+    }
+    // Asked, it says what it risks, and changes nothing.
+    let said = last_copy(&shared, "shop", false);
+    println!("{said}");
+    assert!(said.contains(&format!("shop--0: of the servers that keep its log ({}, {}, {}), only {left} takes a connection", before.node, before.followers[0], left)), "{said}");
+    assert!(said.contains("loses any that was answered") && said.contains("Nothing was changed"), "{said}");
+    assert_eq!(catalog.read("shop--0").unwrap().unwrap().epoch, waited.epoch);
+    // Told to, it has the copy taken up.
+    let said = last_copy(&shared, "shop", true);
+    println!("{said}");
+    assert!(said.contains(&format!("shop--0: said: {left} takes it up")), "{said}");
+    let back = written_to(&shop, 0, 5000, Duration::from_secs(30)).await;
+    println!("shop--0 took writes again {back:?} after it was said");
+    let taken = catalog.read("shop--0").unwrap().unwrap();
+    assert!(taken.node == left && taken.term > before.term && !taken.alone(), "{taken:?}");
+    let lost = [before.node.clone(), before.followers[0].clone()];
+    within("every part on three servers again", Duration::from_secs(60), || three_copies(&catalog, &["shop--0", "shop--1", "shop--order"], &lost)).await;
+    let held = notes_of(&shop).await;
+    assert!((0..200).all(|id| held.contains(&id)), "{} of 200 rows", held.len());
+    // Asked again, there is nothing left to do.
+    let said = last_copy(&shared, "shop--0", false);
+    assert!(said.contains("3 of the servers that keep its log take a connection"), "{said}");
+    drop(servers);
     Ok(())
 }

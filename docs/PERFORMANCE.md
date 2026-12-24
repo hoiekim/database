@@ -3367,6 +3367,35 @@ answered before or during a kill was there afterwards. The same with
 one client and rows of a few bytes, the test that runs with the
 others: 3.1 to 3.9 s over twelve kills.
 
+**When a server is lost for good.** Four tests in
+`server/tests/cluster.rs`, each with five servers as processes on the
+4-core machine and the archive a directory on its disk, the servers
+built for tests (without optimization) and `DATABASE_REPLACE_SECONDS`
+at 2, five runs each:
+
+| What is lost | What is measured | Five runs |
+|---|---|---|
+| A follower of a shard, killed and its volume removed, under a write load | until every shard of the database is on three servers that are there | 5.6 to 6.5 s |
+| Then the server that has that shard, the same way | until the shard takes a write again, on the follower given in place of the first and the one left | 3.4 to 4.0 s |
+| Both followers of a shard, its own server left, under a write load | until the shard is on three servers again | 2.5 to 2.6 s |
+| A shard's server and one follower, the shard left on one copy | from `database last-copy --yes` until the shard takes a write | 0.9 to 2.7 s |
+
+Every row that was answered was there afterwards, in each run. Two
+seconds of the first and the third is the setting; the first also
+waits, where the server lost had a shard of its own, for that shard's
+takeover (three seconds and some) before the copy of its dead primary
+is replaced. The second is a takeover as above, which needs the
+promise of the new follower: without it the one old follower is not a
+majority. A shard left on one copy took no write in the ten seconds it
+was waited on before the command, nor would it have later. And with
+servers in two zones and then a server of a third, every shard's
+copies were in three zones 28.9 to 29.0 s after it came, in the five
+runs: a primary looks at the zones every thirty seconds. What a
+replacement sends a new follower is the log since the archive's last
+pages, which a checkpoint keeps to about 8 MiB beside the file being
+written; these tests write little, and a busier shard has more to
+copy, while its commits wait as they do with two copies.
+
 **What a read and a write on one shard cost (G8).** YCSB as above
 ("TPC-C and YCSB, one node each"): 100,000 records of a kilobyte,
 100,000 requests a workload from 16 connections, by a client that
