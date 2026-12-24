@@ -337,9 +337,11 @@ struct Shard {
     struct Begin {
         std::optional<std::int64_t> at;
     };
-    /// `Begin` and the transaction's first statement on the shard, in one
-    /// round trip: answered with the time, then with the statement's
-    /// answer. From protocol version 12.
+    /// `Begin`, which also gives the transaction the ticket its part will
+    /// be sealed under, and the transaction's first statement on the shard
+    /// if there is one (null: none), in one round trip: answered with the
+    /// time, the ticket, then the statement's answer. From protocol
+    /// version 12.
     struct BeginWith {
         std::optional<std::int64_t> at;
         RequestPtr statement;

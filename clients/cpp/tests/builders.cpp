@@ -501,8 +501,9 @@ TEST(a_sharded_database_and_its_tables_come_out_as_the_protocol_writes_them) {
     // statement, prepared as 7 and sent by its number alone.
     check::part("a shard begun with its first statement", [] {
         const codec::RequestPtr statement = codec::boxed(rq::Prepared{7, nullptr, {Value(1)}});
-        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{std::nullopt, statement}}), spaced("e8 07 17 0d 00 13 07 00 01 03 02"));
-        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{1'700'000'000'000'000, statement}}), spaced("e8 07 17 0d 01 80 80 f2 81 83 89 85 06 13 07 00 01 03 02"));
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{std::nullopt, statement}}), spaced("e8 07 17 0d 00 01 13 07 00 01 03 02"));
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{1'700'000'000'000'000, statement}}), spaced("e8 07 17 0d 01 80 80 f2 81 83 89 85 06 01 13 07 00 01 03 02"));
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{std::nullopt, nullptr}}), spaced("e8 07 17 0d 00 00"));
     });
 }
 

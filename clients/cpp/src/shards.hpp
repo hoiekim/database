@@ -228,7 +228,10 @@ private:
     /// Sends a shard the transaction's begin and its first statement there.
     codec::Response first(std::uint32_t shard, std::unique_ptr<Lease> lease, const codec::RequestPtr& statement);
     /// Begins the transaction on a shard's connection.
-    void begin(Lease& lease);
+    void begin(std::uint32_t shard, Lease& lease);
+    /// Takes the time and the ticket a shard answered an optimistic
+    /// transaction's beginning with.
+    void begun(std::uint32_t shard, const std::vector<codec::Response>& answers);
     codec::Response savepoint(const codec::Request& request, const std::string& name);
     codec::Response statement(const codec::Request& request);
 
@@ -241,6 +244,10 @@ private:
     /// The shards it has begun on, each with the connection it holds, in
     /// the order it came to them.
     std::vector<std::pair<std::uint32_t, std::unique_ptr<Lease>>> open_;
+    /// The ticket each shard gave an optimistic transaction when it began
+    /// there, for its part once sealed: the seals go with the commit that
+    /// names them.
+    std::vector<std::pair<std::uint32_t, Bytes>> tickets_;
     /// The savepoints that stand, the oldest first: a shard it comes to
     /// later is given them before anything else.
     std::vector<std::string> savepoints_;

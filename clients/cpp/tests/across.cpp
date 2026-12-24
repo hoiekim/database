@@ -121,7 +121,7 @@ struct Played {
         } else if (asked == "savepoint" || asked == "rollback_to" || asked == "release") {
             noted += " " + r.text();
         }
-        if (asked == "begin_with" || asked == "shard begin_with") {
+        if (asked == "begin_with" || (asked == "shard begin_with" && r.flag())) {
             within = asked_by_tag.at(r.u8());
             noted += " " + within;
         }
@@ -164,14 +164,22 @@ struct Played {
             w.u8(9);
             w.blob(Bytes(16, static_cast<std::uint8_t>(database.back() - '0')));
         } else if (asked == "shard begin_with") {
+            // The time and the shard's ticket, then the statement's answer.
             w.u8(6);
             w.zigzag(BEGUN_AT);
-            codec::Writer answer;
-            rows(answer);
-            Bytes both = framed(w);
-            const Bytes second = framed(answer);
-            both.insert(both.end(), second.begin(), second.end());
-            return both;
+            codec::Writer ticket;
+            ticket.u8(9);
+            ticket.blob(Bytes(16, static_cast<std::uint8_t>(database.back() - '0')));
+            Bytes all = framed(w);
+            const Bytes second = framed(ticket);
+            all.insert(all.end(), second.begin(), second.end());
+            if (!within.empty()) {
+                codec::Writer answer;
+                rows(answer);
+                const Bytes third = framed(answer);
+                all.insert(all.end(), third.begin(), third.end());
+            }
+            return all;
         } else if (asked == "query" || asked == "insert" || asked == "update" || asked == "delete" || asked == "begin_with") {
             rows(w);
         } else {
@@ -243,7 +251,7 @@ TEST(a_transaction_begins_on_each_shard_it_comes_to_and_commits_on_one_there_and
     // Each seals its part, and the database commits the parts by their tickets.
     tx.commit();
     CHECK(s.noted() == Log({"shop--2 shard begin_with query", "shop--2 savepoint a", "shop--2 savepoint b", "shop--2 release b",
-                            "shop--2 savepoint c", "shop--1 shard begin " + AT, "shop--1 savepoint a", "shop--1 savepoint c", "shop--1 update",
+                            "shop--2 savepoint c", "shop--1 shard begin_with " + AT, "shop--1 savepoint a", "shop--1 savepoint c", "shop--1 update",
                             "shop--2 query", "shop--2 rollback_to a", "shop--1 rollback_to a", "shop--2 insert", "shop--2 shard seal",
                             "shop--1 shard seal", "shop shard commit 2:2,1:1"}));
     // On one shard it is that shard's transaction, and commits there.
@@ -276,8 +284,9 @@ TEST(a_transaction_begins_on_each_shard_it_comes_to_and_commits_on_one_there_and
     CHECK(conflicting.conflicted());
     s.clear();
     CHECK(tail(s.noted(), 2) == Log({"shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"}));
-    // A shard that cannot seal its part: every shard is asked at once, the
-    // one that could not is rolled back, and the database is asked nothing.
+    // A shard that cannot seal its part: the seals and the commit go at once,
+    // the one that could not seal is rolled back, and the seal's error is the
+    // transaction's, whatever the database answered.
     const detail::ShardMap map = detail::ShardMap::parse(MAP, {orders().spec(), items().spec()});
     std::int64_t third = 3;
     while (map.shard_of({Value(third)}) == 1u || map.shard_of({Value(third)}) == 2u) ++third;
@@ -288,8 +297,9 @@ TEST(a_transaction_begins_on_each_shard_it_comes_to_and_commits_on_one_there_and
     sealing.query(of(third));
     refused(ErrorCode::TransactionAborted, [&] { sealing.commit(); });
     s.clear();
+    const std::string last = std::to_string(*map.shard_of({Value(third)}));
     CHECK(tail(s.noted(), 3) ==
-          Log({"shop--2 shard seal", "shop--1 shard seal", "shop--" + std::to_string(*map.shard_of({Value(third)})) + " shard seal", "shop--1 rollback"}));
+          Log({"shop--2 shard seal", "shop--1 shard seal", "shop--" + last + " shard seal", "shop shard commit 2:2,1:1," + last + ":" + last, "shop--1 rollback"}));
 }
 
 TEST(a_transaction_refuses_what_it_cannot_run_on_its_shards_and_after_a_failed_statement_only_ends) {
@@ -319,7 +329,7 @@ TEST(a_transaction_refuses_what_it_cannot_run_on_its_shards_and_after_a_failed_s
     tx.query(of(2));
     refused(ErrorCode::InvalidRequest, [&] { tx.create_table(TableDef("t").column(ColumnDef("id", Type::Int)).primary_key({"id"})); }, "outside a transaction");
     refused(ErrorCode::TransactionAborted, [&] { tx.commit(); });
-    CHECK(s.noted() == Log({"shop--2 shard begin_with query", "shop--2 savepoint s", "shop--2 rollback_to s", "shop--1 shard begin " + AT,
+    CHECK(s.noted() == Log({"shop--2 shard begin_with query", "shop--2 savepoint s", "shop--2 rollback_to s", "shop--1 shard begin_with " + AT,
                             "shop--1 savepoint s", "shop--1 query", "shop--2 rollback", "shop--1 rollback"}));
     // A statement a shard refuses does the same; in a transaction that only
     // reads, it leaves it reading.
@@ -352,13 +362,13 @@ TEST(a_transaction_refuses_what_it_cannot_run_on_its_shards_and_after_a_failed_s
     // So does one begun on its own, where a savepoint stands.
     {
         std::lock_guard<std::mutex> hold(s.mutex);
-        s.closing.insert("shop--1 shard begin");
+        s.closing.insert("shop--1 shard begin_with");
     }
     Transaction saved = db.begin_optimistic();
     saved.savepoint("s");
     saved.query(of(2));
     saved.commit();
-    CHECK(s.noted() == Log({"shop--1 shard begin", "shop--1 shard begin", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"}));
+    CHECK(s.noted() == Log({"shop--1 shard begin_with", "shop--1 shard begin_with", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"}));
 
     // A shard that says the map is old: the map is read again, and the
     // transaction conflicts, to be run again by the map as it is now.

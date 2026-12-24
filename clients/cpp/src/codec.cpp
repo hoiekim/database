@@ -1434,7 +1434,8 @@ void put_request(Writer& w, const Request& request) {
                 w.u8(SHARD_BEGIN_WITH);
                 w.flag(begin->at.has_value());
                 if (begin->at) w.zigzag(*begin->at);
-                put_inner(w, begin->statement);
+                w.flag(begin->statement != nullptr);
+                if (begin->statement) put_inner(w, begin->statement);
                 return;
             }
             if (std::holds_alternative<request::Shard::Seal>(r.asked)) {
