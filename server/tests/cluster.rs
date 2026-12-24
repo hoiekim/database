@@ -2129,8 +2129,19 @@ async fn every_answered_row(shop: &Client, answered: &Answered) -> DbResult<usiz
     let read = again(true, || shop.query(Query::table("notes").whole().select("id", col("id"))));
     let there: BTreeSet<i64> = column::<i64>(&tokio::time::timeout(Duration::from_secs(60), read).await.expect("the rows read within a minute")?, "id").into_iter().collect();
     let answered: Vec<i64> = answered.lock().unwrap().iter().map(|(id, _)| *id).collect();
-    let lost: Vec<&i64> = answered.iter().filter(|id| !there.contains(id)).collect();
-    assert!(lost.is_empty(), "{} of the {} rows answered are not there: {:?}", lost.len(), answered.len(), &lost[..lost.len().min(10)]);
+    let lost: Vec<i64> = answered.iter().copied().filter(|id| !there.contains(id)).collect();
+    if !lost.is_empty() {
+        // Whether they are lost, or the read missed them: each read again
+        // by its key, and all of them by a second read of every row.
+        let mut by_key = Vec::new();
+        for id in lost.iter().take(10) {
+            let found = again(true, || shop.query(Query::table("notes").key([*id]))).await.map(|rows| rows.len());
+            by_key.push((*id, found.map_err(|e| e.message)));
+        }
+        let again_read = again(true, || shop.query(Query::table("notes").whole().select("id", col("id")))).await.map(|rows| column::<i64>(&rows, "id").into_iter().collect::<BTreeSet<i64>>());
+        let still = again_read.as_ref().map(|there| lost.iter().filter(|id| !there.contains(id)).count());
+        panic!("{} of the {} rows answered are not there: {:?}; read again by their keys, the first ten find {by_key:?}; read whole again, {still:?} are still not there", lost.len(), answered.len(), &lost[..lost.len().min(10)]);
+    }
     Ok(answered.len())
 }
 
