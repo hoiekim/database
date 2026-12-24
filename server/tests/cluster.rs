@@ -2094,6 +2094,20 @@ fn noting(shop: &Client, writers: usize, from: i64, stop: &Arc<AtomicBool>, answ
         .collect()
 }
 
+/// Stops `servers`, and waits until each has, for a minute at most: a
+/// server dropped stops after the test that held it, and one that loaded
+/// the machine all it could would go on checkpointing what it was given
+/// beside the next test.
+async fn stopped(servers: Vec<TestServer>) {
+    let stopping: Vec<_> = servers.into_iter().map(|server| tokio::spawn(server.stop())).collect();
+    let _ = tokio::time::timeout(Duration::from_secs(60), async {
+        for server in stopping {
+            let _ = server.await;
+        }
+    })
+    .await;
+}
+
 /// Stops the writers of a test that fails, so that its servers are let
 /// go of with nothing waiting on them.
 struct Stopping(Arc<AtomicBool>);
@@ -2238,7 +2252,7 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     assert!(by_server.iter().all(|rows| *rows > 0), "the rows answered in the last two seconds, by server: {by_server:?}, with the shards at {shared_out:?}");
     let rows = every_answered_row(&shop, &answered).await?;
     assert!(rows > 1_000, "{rows} rows were answered");
-    drop(servers);
+    stopped(servers).await;
     Ok(())
 }
 
