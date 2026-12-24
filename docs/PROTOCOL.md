@@ -1270,7 +1270,10 @@ read. One whose ranges name keys of several shards is run on those
 shards, each asked for its own keys alone. A query that names no
 shard key is run on every shard and the rows are put together; its
 `order_by`, `distinct`, `limit` and `offset` are then applied to all of
-them. One that is ordered, joins, and does not name the columns it
+them. Each shard is read as of its newest commit, and those are not one
+moment: a write across shards may be found on one shard and not yet on
+another. Queries read at one moment are sent as a batch (below, "One
+moment across shards"); a batch of one query is enough. One that is ordered, joins, and does not name the columns it
 selects is refused (`InvalidRequest`). A query with aggregates or
 `group_by` is asked of each shard for its groups and what each
 aggregate came to there, an average as its sum and its count, and
@@ -1323,12 +1326,38 @@ Tag 23, then a `u8` that says what is asked:
 | 9 | Follow | `name str, term varint, history str, ask` | a server, by a server, on a connection to no database | `Chunk`: see "Copies of a log" |
 | 10 | Make | `tables list(Keys)`, as `Admin` 25 has them | a database that is not sharded, by a server | `Ok`, once it is a sharded database of one shard: see "Making a database sharded where it is" |
 | 11 | Split | `number varint, bits u8` | a shard, by a server | `Ok`, once shard `number`, of `bits` bits, is split in two, or is split already |
+| 12 | Read | `position varint, prev varint, time zigzag, role str, part bytes` | a shard, by a server | `Chunk`: the shard's word, below |
 
 `opt(zigzag)` is a `bool` and, when it is true, a `zigzag`. Tags 3, 4,
-5, 9, 10 and 11 are answered only on a connection that greeted with the
+5, 9, 10, 11 and 12 are answered only on a connection that greeted with the
 administrator's password: they are what the servers of a cluster ask one
 another (see "Between the servers of a cluster"). A request asked of
 the wrong one of a database and a shard is `InvalidRequest`.
+
+### One moment across shards
+
+A `Batch` whose statements are all queries reads every shard it reads
+at one moment, the same for all of them: of each write across shards,
+all of it or none. Its answers are those of any batch: one for each
+statement, or the batch's error alone, and an `expect` holds over the
+rows of all the shards together.
+
+The database gives such a batch a place in its order: an entry that
+touches the shards it reads and that no later entry waits for, since it
+writes nothing. Each shard answers its part from a version of its own
+at that place, with every entry before it and none after it, with no
+turn taken and no vote (`SCALING.md`, section 5, "What goes through the
+order"). A shard that has gone past the place, an entry after it having
+committed there, has the batch given another place, eight times at the
+most; after that it is run as a batch that writes is, with a vote on
+what each shard read, which always finds its place. A batch whose rows
+are all on one shard is that shard's, whose newest commit is one moment
+of it.
+
+A query on its own that reads several shards reads each at its newest
+commit. That is the default, for what it costs: a batch read at one
+moment is a commit of the order, which such a query is not
+(`PERFORMANCE.md`, "Queries at one moment").
 
 ### The shard map
 
@@ -1444,6 +1473,16 @@ as (empty: the database's owner). A part is a `u8` tag and:
 | 2 | Tables | `ddl bytes, key opt(varint), map varint`: a `Ddl` request, the shard key of a table it makes, and the map's version from then on |
 | 3 | Roles | a `u8` and: 1 `name str, secret bytes, if_not_exists bool`; 2 `name str, if_exists bool`; 3 `name str, secret bytes`; 4 grant and 5 revoke `role str, table opt(str), rights u8` |
 | 4 | Sealed | `ticket bytes`: the requests a transaction left on this shard by `Seal` |
+| 5 | Reads | nothing: the entry is a place a batch of queries reads the shards at, and its part of each shard is sent with `Read` alone |
+
+`Read` carries a shard its part of such a batch: a part of tag 1, of
+queries, which the shard answers from a version at the place of the
+entry at `position`. A version is at that place when the shard has run
+`prev`, the last entry before it that touched the shard, every entry
+before `position` has its outcome there, and no entry after it has
+committed there. The shard waits for the first two, as long as a writer
+waits for its turn, and answers `Passed` past the third. It takes no
+turn, writes nothing and gives no vote.
 
 The shard's **word**, the answer to `Run`, is a `u8` tag and:
 
@@ -1455,6 +1494,10 @@ The shard's **word**, the answer to `Run`, is a `u8` tag and:
 | 3 | Aborted | | It was undone here already |
 | 4 | Behind | `ran varint` | The shard has not run the entry at `prev`: it has run up to `ran` |
 | 5 | Settled | | The entry is at or before a position the shard was told is settled, and it keeps no record of it |
+| 6 | Passed | | To `Read`: an entry after the one at `position` has committed here, and no version of the shard is at its place any more |
+
+To `Read` the word is `Yes` with the queries' answers, `No` with the
+query that was refused, `Behind`, or `Passed`.
 
 `Decide` gives a shard the outcome of an entry it answered `Yes` to. A
 secret is what a server keeps of a role's password, never the password.
@@ -2093,4 +2136,9 @@ e8 07 17 0a 02                                     Make, the tables of two:
    08 61 63 63 6f 75 6e 74 73 01 02 69 64            "accounts", split by "id"
    05 69 74 65 6d 73 00                              "items", a reference table
 e8 07 17 0b 03 02                                  Split shard 3, of 2 bits
+e8 07 17 0c                                        Read
+   07 05                                             position 7, prev 5
+   80 80 f2 81 83 89 85 06                           time
+   06 72 65 61 64 65 72                              role: "reader"
+   03 01 02 03                                       part: three bytes
 ```

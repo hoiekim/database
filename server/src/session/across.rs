@@ -188,6 +188,22 @@ fn for_shard(known: &Sharded, statement: &Request, shard: u32) -> Request {
     mine.map_or_else(|| statement.clone(), |mine| with_statement(statement, mine))
 }
 
+/// The answers of `count` statements, each put together from what each
+/// part that `held` it answered.
+fn by_statement(count: usize, held: Vec<Vec<u32>>, answers: Vec<Vec<Vec<Response>>>, merges: Vec<Merge>) -> DbResult<Vec<Response>> {
+    let mut by_statement: Vec<Vec<Vec<Response>>> = (0..count).map(|_| Vec::new()).collect();
+    for (numbers, part) in held.into_iter().zip(answers) {
+        for (n, answer) in numbers.into_iter().zip(part) {
+            by_statement[n as usize].push(answer);
+        }
+    }
+    let mut responses = Vec::with_capacity(count);
+    for (answers, merge) in by_statement.into_iter().zip(merges) {
+        responses.extend(merged(answers, &merge)?);
+    }
+    Ok(responses)
+}
+
 fn reads_another_shard() -> DbError {
     DbError::invalid("the statement reads rows of another shard than the one its own rows are in: read them in a statement of their own, in the same transaction")
 }
@@ -278,7 +294,8 @@ impl Session {
         match *request {
             Request::Ping => Ok(vec![Response::Ok]),
             Request::Now => Ok(vec![Response::Time(now_micros())]),
-            Request::Describe => self.to_shard(0, Request::Describe, 1).await,
+            // As the first shard says, read where it lies if it sleeps.
+            Request::Describe => Ok(vec![Response::Tables(self.known(true).await?.tables.clone())]),
             Request::Shard(Shard::Map) => Ok(vec![Response::Text(self.known(true).await?.text.clone())]),
             Request::Shard(Shard::CreateTable { def, key, if_not_exists }) => self.change_tables(Ddl::CreateTable { def, if_not_exists }, Some(key)).await,
             Request::Shard(Shard::Commit { parts }) => {
@@ -483,30 +500,33 @@ impl Session {
             return self.to_shard(shard, Request::Batch(batch), answers).await;
         }
         let count = statements.len();
+        let reads = statements.iter().all(|(statement, _)| matches!(bare(statement).0, Request::Query(_)));
         let (parts, merges) = Self::parts(&known, statements)?;
-        // Which statements each part holds, to find their answers by.
-        let held: Vec<Vec<u32>> = parts
+        let held = Self::held(&parts);
+        // Queries alone are read at one place in the order with no turn
+        // and no vote, where the shards are found there (`order::moment`).
+        if reads {
+            if let Some(answers) = order::moment(&self.state, &self.name, &self.role_name(), &parts).await? {
+                return by_statement(count, held, answers, merges);
+            }
+        }
+        let answers = match order::across(&self.state, &self.name, &self.role_name(), parts).await? {
+            Outcome::Committed(answers) => answers,
+            Outcome::Refused(e) => return Err(e),
+        };
+        by_statement(count, held, answers, merges)
+    }
+
+    /// Which statements each part holds, by their numbers: to find
+    /// their answers by.
+    fn held(parts: &[(u32, Part)]) -> Vec<Vec<u32>> {
+        parts
             .iter()
             .map(|(_, part)| match part {
                 Part::Statements(steps) => steps.iter().map(|step| step.n).collect(),
                 _ => Vec::new(),
             })
-            .collect();
-        let answers = match order::across(&self.state, &self.name, &self.role_name(), parts).await? {
-            Outcome::Committed(answers) => answers,
-            Outcome::Refused(e) => return Err(e),
-        };
-        let mut by_statement: Vec<Vec<Vec<Response>>> = (0..count).map(|_| Vec::new()).collect();
-        for (numbers, part) in held.into_iter().zip(answers) {
-            for (n, answer) in numbers.into_iter().zip(part) {
-                by_statement[n as usize].push(answer);
-            }
-        }
-        let mut responses = Vec::with_capacity(count);
-        for (answers, merge) in by_statement.into_iter().zip(merges) {
-            responses.extend(merged(answers, &merge)?);
-        }
-        Ok(responses)
+            .collect()
     }
 
     /// A query that names no one shard: each shard answers for the rows
@@ -518,7 +538,18 @@ impl Session {
         for shard in Self::shards_of(known, route) {
             let (state, name, role, each) = (self.state.clone(), shard_name(&self.name, shard), self.role_name(), for_shard(known, &each, shard));
             asked.spawn(async move {
-                let request = Request::Shard(Shard::As { role, request: Box::new(each) });
+                let request = Request::Shard(Shard::As { role: role.clone(), request: Box::new(each.clone()) });
+                let peers = &state.cluster.as_ref().expect("a sharded database is in a cluster").peers;
+                // Where it was, if this server knows; else, if no
+                // server has it, where it lies.
+                if let Some(answer) = peers.ask_where_it_was(&name, &request, 1).await {
+                    return (shard, answer);
+                }
+                match crate::asleep::answer(&state, &name, &role, &each).await {
+                    Ok(Some(answer)) => return (shard, Ok(answer)),
+                    Err(e) => return (shard, Err(e)),
+                    Ok(None) => {}
+                }
                 let answer = state.cluster.as_ref().expect("a sharded database is in a cluster").peers.ask(&state, &name, &request, 1).await;
                 (shard, answer)
             });
@@ -699,7 +730,8 @@ impl Session {
                 let role = self.as_role(Request::Now);
                 self.spanning.as_mut().unwrap().open[at].1.ask(role, 1).await
             }
-            Request::Describe => self.to_shard(0, Request::Describe, 1).await,
+            // As the first shard says, read where it lies if it sleeps.
+            Request::Describe => Ok(vec![Response::Tables(self.known(true).await?.tables.clone())]),
             Request::Ping => Ok(vec![Response::Ok]),
             Request::Ddl(_) | Request::Shard(_) | Request::Admin(_) => Err(DbError::invalid("the tables and the roles of a sharded database are changed outside a transaction")),
             Request::Lock { .. } | Request::Unlock { .. } => Err(DbError::invalid("a named lock is held on one database: take it on a database that is not sharded")),
