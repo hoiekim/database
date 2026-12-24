@@ -2845,21 +2845,21 @@ a wake asked the store what it could at once and since:
 
 | Features | Before | Now |
 |---|---:|---:|
-| none | 3,214,624 B | 3,214,592 B |
-| `objects` | 3,309,880 B | 3,311,064 B |
-| `cluster` | 5,417,968 B | 5,494,520 B |
-| `cluster,objects` | 5,520,664 B | 5,616,288 B |
-| `tls,cluster` | 7,486,976 B | 7,562,888 B |
-| `tls,cluster,objects` | 7,599,104 B | 7,689,912 B |
+| none | 3,214,672 B | 3,214,640 B |
+| `objects` | 3,309,928 B | 3,311,608 B |
+| `cluster` | 5,716,576 B | 5,796,992 B |
+| `cluster,objects` | 5,821,528 B | 5,921,632 B |
+| `tls,cluster` | 7,880,672 B | 7,959,984 B |
+| `tls,cluster,objects` | 7,996,384 B | 8,099,304 B |
 
 A build without `cluster` is what it was, to 32 bytes. With it, the
-wake that asks at once is 77 kB: the opening of a history's pages by
+wake that asks at once is 80 kB: the opening of a history's pages by
 listing and opening all at once (15 kB of code), the threads it runs
 them on, the new history's files written together, and the files a
-layer is read from when first asked. With `objects`, 19 kB more: an
+layer is read from when first asked. With `objects`, 20 kB more: an
 object's end fetched with its beginning, a listing that stops at a
-name, and the stretches an object keeps, of which a server with
-`objects` and no cluster has 1.2 kB.
+name, the stretches an object keeps and how long its requests take, of
+which a server with `objects` and no cluster has 1.7 kB.
 
 When `objects` came in, a build without the feature was 1.2 kB larger
 than before it existed: the words it refuses an `s3://` place with.
