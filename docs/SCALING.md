@@ -31,7 +31,7 @@ cluster adds costs the other two modes nothing (G9).
 | G3 | **Transactions across shards**, atomic and serializable | None: no transaction spans two databases | TPC-C at its standard mix, with every consistency condition of its specification holding after the run. Transactions per minute per core at least 2× CockroachDB's and TiDB's, on the same machines and number of servers |
 | G4 | **No answered commit lost when a server is lost**, disk and all, and writes go on without a person | The newest commits are on one server's disk until its log reaches the archive (`DATABASE_ARCHIVE_SECONDS`, 60). A killed server's databases wait for it; a lost one is taken back by hand (`database attach --force`) without those commits | Every answered commit is on a majority of three copies. The shards of a server that is killed or lost take writes again on other servers within 10 s, with nobody acting |
 | G5 | **A smaller footprint** than the comparators, doing the same work | One node each: the cluster's server and router idle at 4.4 MB together, CockroachDB at 400 MB; binaries of 3.6 MB and 355 MB (`PERFORMANCE.md`, "Against CockroachDB") | At three or more servers under TPC-C: memory per server under load at most 1/4 of the comparators', idle at most 1/10, binary at most 1/10, and disk per warehouse no more than theirs |
-| G6 | **Analytics over the whole database** | A query uses one core, at 0.8M rows/s on TPC-H's Q1 (the analytics study) | At least 20M rows/s per core on Q1, on every core of every server that holds the database, the total growing at 0.8 of linear with servers. Every answer to the seventeen TPC-H queries a sharded database answers by section 1's rules equal to DuckDB's (section 6, "TPC-H's queries") |
+| G6 | **Analytics over the whole database** | A query uses one core, at 0.8M rows/s on TPC-H's Q1 (the analytics study) | At least 20M rows/s per core on Q1, on every core of every server that holds the database, the total growing at 0.8 of linear with servers. Every TPC-H answer equal to DuckDB's |
 | G7 | **Servers added and removed under load** | Servers come and go while applications run, but placement counts databases, not their size or load, and a busy database stays where it woke (`DESIGN.md`, "A cluster") | A server added takes its share of the load within a minute. No shard refuses writes for more than 1 s while it moves. A database nobody uses still costs no server anything (R-O17) |
 | G8 | **One database to the application** | Splitting data is the application's own work, over several databases | One URL and the same three clients. A table names its shard key, or that it is copied to every shard, and nothing else in the application changes. A read on one shard costs what a read costs in today's cluster, within 10%; a write on one shard, that plus one round trip to a follower (section 4) |
 | G9 | **Embedded and server modes unchanged** | | A build without `cluster` keeps its binary size, idle memory and CPU per request, as the benchmark guard already checks |
@@ -1009,19 +1009,21 @@ key ranges uses every core of one database as well as data split into
   again for each group; Q16's `not in` a list of suppliers is a join to
   the supplier that leaves them out, and Q18's `in` the orders of large
   quantities a `having` of its own groups, which are each one order:
-  the same rows. The other five are not within the rules, and G6's last
-  part does not ask them:
+  the same rows. The other five are not answered yet, so G6's last
+  part is not met:
   - **Q17 and Q20** compare a line with the lines of its part, and
     **Q22** a customer with its orders, in a subquery: rows of every
-    shard by a key the table is not split by, a shuffle ("Not goals").
-    The database refuses such a subquery.
+    shard by a key the table is not split by. Sent between servers as
+    rows, that would be a shuffle ("Not goals"); answered from what
+    each shard works out for each key, put together where the query
+    was asked, it would not be. Not built: the database refuses such a
+    subquery.
   - **Q13 and Q15** group the rows that a grouping gave: a table in
     `from` that is a query, and a view. No query of the protocol does
-    that, on one database or on many. Q15's inner query, the revenue
-    of each supplier, a sharded database answers, and an application
-    can work the rest out of its answer; Q13's joins each customer to
-    its orders, which are on every shard, by a key `orders` is not
-    split by, as Q22 does.
+    that yet, on one database or on many. Q15's inner query, the
+    revenue of each supplier, a sharded database answers; Q13's joins
+    each customer to its orders, which are on every shard, by a key
+    `orders` is not split by, as Q22 does.
 - **Shards that sleep are read where they are,** from their layers in
   the object store, without being taken up. A query across 10,000
   sleeping tenants does not wake 10,000 shards.
@@ -1368,9 +1370,10 @@ warehouses, where they held 1.43 times (`PERFORMANCE.md`, "A sharded
 database on three servers"), which is G5's disk. Shards are skipped
 by the shard key (section 6), not by each column's bounds. TPC-H's
 eight tables are made, `orders` and `lineitem` split by the order's
-key, and the seventeen of its queries within section 1's rules are
-answered as DuckDB answers them (section 6, "TPC-H's queries";
-`PERFORMANCE.md`, "TPC-H's other queries"). Through the servers a core
+key, and seventeen of its twenty-two queries, those within section
+1's rules, are answered as DuckDB answers them; the other five are not
+answered yet (section 6, "TPC-H's queries"; `PERFORMANCE.md`, "TPC-H's
+other queries"). Through the servers a core
 read two thirds of what the engine's scan reads; measured, that was
 not the fan-out but a checkpoint of the load measured beside it, a
 machine's memory shared by every server and the wait for the slowest

@@ -3759,7 +3759,10 @@ next on the same rows, they are the same to the last bit.
 
 ### TPC-H's other queries
 
-G6 asks every TPC-H answer to be DuckDB's. `bench/tpch_tables.py
+G6 asks every TPC-H answer to be DuckDB's; seventeen of the twenty-two
+queries are now asked and compared, and the other five are not
+answered yet (`SCALING.md`, section 6, "TPC-H's queries").
+`bench/tpch_tables.py
 generate` writes the benchmark's eight tables as its own generator
 draws them (TPC-H 3.0.1, section 4.2.3: the same keys, domains and
 relations between columns, from a generator of the script's own with a
@@ -3791,7 +3794,7 @@ large quantities as a `having` over its own groups, each one order,
 where a subquery for each order took 21 s once and more than a minute
 once. Both give the same rows (`SCALING.md`, section 6).
 Q17's and Q22's subqueries, which read rows by a key their table is not
-split by, are each refused, as section 1 says.
+split by, are each refused.
 
 ## One user's account list
 
