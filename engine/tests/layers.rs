@@ -879,6 +879,14 @@ fn a_history_names_each_it_carries_on_and_is_read_alike_whatever_it_names() {
         db.check().unwrap();
         let pages = Pages::open(&archive, &last.history_of("test").unwrap(), None).unwrap().expect("its pages");
         assert_eq!(pages.histories.len(), 6, "{named}");
+        // Opened by `open`, a history's pages say which log files the
+        // archive holds of it, though a take-up lists only as far as
+        // them: what reads it where it lies checks those for commits
+        // after its pages (`asleep.rs`).
+        let root = &chain.last().unwrap().2;
+        let logs = archive.list(root).unwrap().logs;
+        assert!(!logs.is_empty(), "{named}");
+        assert_eq!(Pages::open(&archive, root, None).unwrap().expect("its pages").logs, logs, "{named}");
     }
 }
 

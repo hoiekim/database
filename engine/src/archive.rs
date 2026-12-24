@@ -550,8 +550,8 @@ impl Archive {
     /// `open`, of a file whose last `tail` bytes are read next
     /// (`Vfs::open_with_tail`).
     #[cfg(feature = "cluster")]
-    pub(crate) fn open_with_tail(&self, history: &str, name: &str, tail: u64) -> Result<Arc<dyn File>> {
-        Ok(self.vfs.open_with_tail(&self.history_dir(history).join(name), tail)?)
+    pub(crate) fn open_with_tail(&self, history: &str, name: &str, tail: u64, most: u64) -> Result<Arc<dyn File>> {
+        Ok(self.vfs.open_with_tail(&self.history_dir(history).join(name), tail, most)?)
     }
 
     /// Reads a base's trailer. The bytes before it are not read: see

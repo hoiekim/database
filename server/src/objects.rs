@@ -1030,7 +1030,11 @@ impl Vfs for ObjectVfs {
     /// Its first bytes and its last at once: two requests that take
     /// about as long as one.
     #[cfg(feature = "cluster")]
-    fn open_with_tail(&self, path: &Path, tail: u64) -> io::Result<Arc<dyn File>> {
+    fn open_with_tail(&self, path: &Path, tail: u64, most: u64) -> io::Result<Arc<dyn File>> {
+        // What opening it fetches holds all of it.
+        if most <= NEAR {
+            return self.open(path, false);
+        }
         let key = key_of(path)?;
         let (first, last) = std::thread::scope(|scope| {
             let last = scope.spawn(|| self.objects.end(&key, tail));

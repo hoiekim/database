@@ -114,9 +114,17 @@ fn a_file_is_read_as_far_ahead_as_how_it_is_read_asks() {
     read(&*small, 3 << 19, 4096);
     assert_eq!(asked() - before, 2, "opened, then fetched whole");
 
+    // Opened with its end where it is no longer than what opening it
+    // fetches: one request, which has its end too.
+    objects.put(&at("tiny"), &bytes[..50_000], false).unwrap();
+    let before = asked();
+    let tiny = vfs.open_with_tail(Path::new(&at("tiny")), 6000, 100 << 10).unwrap();
+    read(&*tiny, 50_000 - 6000, 6000);
+    assert_eq!(asked() - before, 1, "its end came with the rest");
+
     // Large, opened with its end: the end is there.
     let before = asked();
-    let large = vfs.open_with_tail(Path::new(&at("large")), 6000).unwrap();
+    let large = vfs.open_with_tail(Path::new(&at("large")), 6000, bytes.len() as u64).unwrap();
     assert_eq!(asked() - before, 2, "its beginning and its end, at once");
     read(&*large, bytes.len() - 6000, 6000);
     read(&*large, 100, 4096);

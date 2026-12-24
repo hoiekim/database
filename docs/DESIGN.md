@@ -767,9 +767,13 @@ also holds, a line each, every history under that one and the log file
 each is read as of, so whoever takes the database up next lists them
 all at once, whatever the chain's length; every layer and the base of
 all of them are then opened at once, a layer's head and its index
-together (`Vfs::open_with_tail`); the listings stop at the log files,
-whose names sort after the others' (`Archive::list_pages`), and the
-log files after the pages are looked for by name, two at a time; the
+together where the layer may be longer than what a first read fetches
+(`Vfs::open_with_tail`; its name says how long it can be); the
+take-up's listings stop at the log files, whose names sort after the
+others' (`Archive::list_pages`), and the log files after the pages are
+looked for by name, two at a time. (`Pages::open` lists the first
+history whole: a read where it lies asks those log files whether any
+commit follows the pages.) And the
 three files of the new history are written at once; and what the
 archive holds of the new history's log is read after the first request
 is answered, by the engine's checkpoints, since there is no log file

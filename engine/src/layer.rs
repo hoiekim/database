@@ -360,8 +360,11 @@ impl Archive {
         let (from, to, pages) = named;
         let name = layer_file(named);
         // Its head and its index, at its end: fetched at once where that
-        // is worth doing. The name says how long the index is.
-        let file = self.open_with_tail(history, &name, pages.saturating_mul(6).saturating_add(4))?;
+        // is worth doing. The name says how long the index is, and how
+        // long the layer can be: a page takes a page's bytes at most.
+        let index = pages.saturating_mul(6).saturating_add(4);
+        let most = (HEAD as u64).saturating_add(pages.saturating_mul(PAGE_SIZE as u64)).saturating_add(index);
+        let file = self.open_with_tail(history, &name, index, most)?;
         let bad = || Error::corrupt(format!("{name} of {history} in the archive is damaged: its index does not read as one"));
         let mut head = vec![0u8; HEAD];
         read_exact_at(&*file, &mut head, 0).map_err(|_| bad())?;
