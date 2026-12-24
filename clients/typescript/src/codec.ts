@@ -1150,7 +1150,9 @@ function putShard(w: Writer, s: ast.ShardRequest): void {
       w.u8(13);
       w.flag(s.at !== null);
       if (s.at !== null) w.zigzag(s.at);
-      return putRequest(w, s.statement);
+      w.flag(s.statement !== null);
+      if (s.statement !== null) putRequest(w, s.statement);
+      return;
     case "seal":
       return w.u8(7);
     case "commit":

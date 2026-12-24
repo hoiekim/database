@@ -700,6 +700,8 @@ export class Across {
   private time: bigint | null = null;
   /** The shards it has begun on, each with the connection it holds, in the order it came to them. */
   private readonly open: [number, Lease][] = [];
+  /** The ticket each shard gave an optimistic transaction when it began there, for its part once sealed: the seals go with the commit that names them. */
+  private readonly tickets = new Map<number, Uint8Array>();
   /** The savepoints that stand, the oldest first: a shard it comes to later is given them before anything else. */
   private readonly savepoints: string[] = [];
   /** It was refused a second shard, as its first shard's only writer: it can only be ended, and nothing of it takes effect. */
@@ -779,7 +781,7 @@ export class Across {
     try {
       answers =
         this.txn === "optimistic"
-          ? await lease.conn.callAnswered({ kind: "shard", shard: { kind: "begin_with", at: this.time, statement } }, 2)
+          ? await lease.conn.callAnswered({ kind: "shard", shard: { kind: "begin_with", at: this.time, statement } }, 3)
           : [await lease.conn.call({ kind: "begin_with", txn: this.txn, lockWaitMs: this.lockWaitMs, statement })];
     } catch (e) {
       // Lost, the connection took the transaction with it; otherwise
@@ -790,10 +792,16 @@ export class Across {
     }
     this.held(shard, lease);
     if (this.txn !== "optimistic") return answers[0]!;
-    const [time, answer] = answers;
-    if (time?.kind !== "time" || answer === undefined) throw unexpected("the beginning of a transaction");
+    this.begun(shard, answers);
+    return answers[2]!;
+  }
+
+  /** Takes the time and the ticket a shard answered an optimistic transaction's beginning with. */
+  private begun(shard: number, answers: ast.Response[]): void {
+    const [time, ticket] = answers;
+    if (time?.kind !== "time" || ticket?.kind !== "chunk") throw unexpected("the beginning of a transaction");
     this.time = time.micros;
-    return answer;
+    this.tickets.set(shard, ticket.bytes);
   }
 
   /** Notes a connection that holds the transaction on its shard. */
@@ -811,7 +819,7 @@ export class Across {
     let lease = await pool.acquire();
     try {
       try {
-        await this.begin(lease);
+        await this.begin(shard, lease);
       } catch (e) {
         if (!lost(e)) throw e;
         // The shard's server closed the connection: the shard was let go
@@ -821,7 +829,7 @@ export class Across {
         lease.release();
         pool.clear();
         lease = await pool.acquire();
-        await this.begin(lease);
+        await this.begin(shard, lease);
       }
       for (const name of this.savepoints) await lease.conn.call({ kind: "savepoint", name });
     } catch (e) {
@@ -834,11 +842,9 @@ export class Across {
   }
 
   /** Begins the transaction on a shard's connection. */
-  private async begin(lease: Lease): Promise<void> {
+  private async begin(shard: number, lease: Lease): Promise<void> {
     if (this.txn === "optimistic") {
-      const answer = await lease.conn.call({ kind: "shard", shard: { kind: "begin", at: this.time } });
-      if (answer.kind !== "time") throw unexpected("the beginning of a transaction");
-      this.time = answer.micros;
+      this.begun(shard, await lease.conn.callAnswered({ kind: "shard", shard: { kind: "begin_with", at: this.time, statement: null } }, 2));
     } else {
       const answer = await lease.conn.call({ kind: "begin", txn: this.txn, lockWaitMs: this.lockWaitMs });
       if (answer.kind !== "ok") throw unexpected("the beginning of a transaction");
@@ -924,30 +930,34 @@ export class Across {
       if (outcome !== null) throw outcome;
       return;
     }
-    // On several shards: each seals its part, all at once, and the
-    // database commits them at one place in its order, or none of them.
-    const sealed = await Promise.allSettled(
-      open.map(async ([shard, lease]): Promise<[number, Uint8Array]> => {
+    // On several shards: each seals its part, under the ticket it gave
+    // the transaction when it began there, and the database is asked to
+    // commit the parts, at one place in its order or none of them: all at
+    // once. A shard brought the commit before the seal waits for it.
+    const parts = open.map(([shard]): [number, Uint8Array] => {
+      const ticket = this.tickets.get(shard);
+      if (ticket === undefined) throw unexpected("the beginning of a transaction");
+      return [shard, ticket];
+    });
+    const sealed = Promise.allSettled(
+      open.map(async ([, lease]) => {
         try {
           const answer = await lease.conn.call({ kind: "shard", shard: { kind: "seal" } });
           if (answer.kind !== "chunk") throw unexpected("the sealing of a transaction");
           lease.held = false;
           lease.release();
-          return [shard, answer.bytes];
         } catch (e) {
-          // What was sealed elsewhere is never committed, and is let go
-          // of in time; this one is rolled back.
+          // A part not sealed is not committed: the database's answer
+          // says so, and the seal's says why. This one is rolled back.
           await end(lease, "rollback").catch(() => undefined);
           throw e;
         }
       }),
     );
-    const parts: [number, Uint8Array][] = [];
-    for (const one of sealed) {
-      if (one.status === "rejected") throw one.reason;
-      parts.push(one.value);
-    }
-    ok(await this.whole.with((conn) => conn.call({ kind: "shard", shard: { kind: "commit", parts } })));
+    const committed = this.whole.with((conn) => conn.call({ kind: "shard", shard: { kind: "commit", parts } })).then(ok);
+    const [seals, committing] = await Promise.all([sealed, committed.then(() => null, (e: unknown) => ({ e }))]);
+    for (const one of seals) if (one.status === "rejected") throw one.reason;
+    if (committing !== null) throw committing.e;
   }
 }
 

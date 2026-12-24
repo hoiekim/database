@@ -179,8 +179,9 @@ test("the requests of a transaction across shards", () => {
   for (const n of [-1, 1.5, 2 ** 32]) assert.throws(() => shard({ kind: "commit", parts: [[n, ticket(0)]] }), RangeError, String(n));
   // "Requests of version 12, byte by byte": a shard begun with its first statement.
   const statement: ast.Request = { kind: "prepared", id: 7n, statement: null, params: [{ kind: "int", value: 1n }] };
-  assert.equal(shard({ kind: "begin_with", at: null, statement }), bytes("e8 07 17 0d 00 13 07 00 01 03 02"));
-  assert.equal(shard({ kind: "begin_with", at: 1_700_000_000_000_000n, statement }), bytes("e8 07 17 0d 01 80 80 f2 81 83 89 85 06 13 07 00 01 03 02"));
+  assert.equal(shard({ kind: "begin_with", at: null, statement }), bytes("e8 07 17 0d 00 01 13 07 00 01 03 02"));
+  assert.equal(shard({ kind: "begin_with", at: 1_700_000_000_000_000n, statement }), bytes("e8 07 17 0d 01 80 80 f2 81 83 89 85 06 01 13 07 00 01 03 02"));
+  assert.equal(shard({ kind: "begin_with", at: null, statement: null }), bytes("e8 07 17 0d 00 00"));
 });
 
 test("a sharded database and its tables as the client asks for them, and the shard key it refuses", async () => {
