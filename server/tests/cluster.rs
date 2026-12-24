@@ -1278,6 +1278,9 @@ async fn a_server_silent_in_the_middle_of_a_commit_serves_nothing_of_what_was_ta
 
 async fn silent_for_a_while(committing: bool) -> DbResult<()> {
     use std::time::Instant;
+    // Bounded by seconds for what a silent server still answers: not
+    // beside a test that loads the machine all it can.
+    let _measuring = LOAD.read().await;
     let shared = Shared::new();
     let dirs = [TempDir::new(), TempDir::new(), TempDir::new()];
     let ports = [free_port(), free_port(), free_port()];
@@ -2046,7 +2049,8 @@ async fn a_client_whose_map_is_from_before_a_split_reaches_the_rows_it_names() -
 }
 
 /// Held for reading by the tests of how databases are given for the load
-/// on the servers, which depend on how fast the machine answers, and for
+/// on the servers, and of how soon a silent server stops answering,
+/// which depend on how fast the machine answers, and for
 /// writing by a test that loads the machine all it can: the two do not
 /// run at once.
 static LOAD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
