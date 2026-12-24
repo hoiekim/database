@@ -149,6 +149,8 @@ fn run_part(txn: &mut WriteTxn, part: &Part, sealed: Option<&std::sync::Mutex<Se
             changed.map_err(|e| (0, into_db(e)))?;
             Ok(vec![vec![Response::Ok]])
         }
+        // A place that queries read at is read, and never run.
+        Part::Reads => Err((0, DbError::invalid("an entry of the order that only reads is read at its place, and not run"))),
         Part::Roles(change) => {
             let changed = txn.change_roles(|tx| match change {
                 RoleChange::Create { name, secret, if_not_exists } => tx.create_role(name, secret, *if_not_exists),
@@ -262,6 +264,10 @@ impl Session {
             Shard::Decide { position, commit } => {
                 let db = self.among_servers()?;
                 self.decide_entry(db, position, commit).await
+            }
+            Shard::Read { position, prev, time, role, part } => {
+                let db = self.among_servers()?;
+                self.read_at_entry(db, position, prev, time, role, &part, deadline).await
             }
             Shard::As { role, request } => {
                 self.among_servers()?;
@@ -412,6 +418,78 @@ impl Session {
             };
             // Until the shard votes or records an outcome, or the wait
             // is over: then it is looked at again.
+            let _ = tokio::time::timeout(left, seen.changed()).await;
+        }
+    }
+
+    /// Answers the queries of `part` from a version of the shard at the
+    /// place of the entry at `position` (`Shard::Read`): with no turn,
+    /// no vote, and nothing written. A version is at that place once
+    /// every entry before it that touched the shard has its outcome
+    /// here, and while no entry after it has committed here
+    /// (`aside::Shard::at_place_of`): it waits for the first, and says
+    /// `Passed` past the second.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_at_entry(&mut self, db: Arc<Database>, position: u64, prev: u64, time: i64, role: String, part: &[u8], deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        let Part::Statements(steps) = Part::decode(part)? else { return Err(DbError::invalid("what is read at a place in the order is a part of queries")) };
+        let steps = Arc::new(steps);
+        let wait = self.state.config.lock_wait;
+        let cluster = self.state.cluster.as_ref().expect("a shard is in a cluster");
+        let turned = cluster.turns_of(&self.name);
+        let mut seen = turned.told.subscribe();
+        let (started, mut behind) = (Instant::now(), None);
+        loop {
+            seen.borrow_and_update();
+            let (reading, steps, role) = (db.clone(), steps.clone(), role.clone());
+            let read = in_place(move || {
+                let mut txn = reading.begin_read();
+                let shard = txn.catalog().shard.clone();
+                match shard.at_place_of(position, prev) {
+                    Some(true) => {}
+                    Some(false) => return Ok(Some(Word::Passed)),
+                    None if shard.ran < prev => return Ok(Some(Word::Behind(shard.ran))),
+                    None => return Ok(None),
+                }
+                txn.set_now(time);
+                txn.set_role((!role.is_empty()).then_some(role.as_str()));
+                let mut answers = Vec::with_capacity(steps.len());
+                for step in steps.iter() {
+                    let (statement, params) = match &step.statement {
+                        Request::Prepared { statement: Some(statement), params, .. } => (&**statement, params.as_slice()),
+                        other => (other, &[][..]),
+                    };
+                    let Request::Query(q) = statement else { return Ok(Some(Word::No { step: step.n, error: DbError::invalid("what is read at one moment is queries") })) };
+                    let set = match txn.query_with(q, params, deadline) {
+                        Ok(set) => set,
+                        Err(e) => return Ok(Some(Word::No { step: step.n, error: e.into_db() })),
+                    };
+                    if let (false, Some(expected)) = (step.summed, step.expect) {
+                        if expected != set.affected {
+                            return Ok(Some(Word::No { step: step.n, error: DbError::new(ErrorCode::Unmet, format!("it returned {} rows where it had to return {expected}", set.affected)) }));
+                        }
+                    }
+                    answers.push(vec![Response::Rows { set, more: false }]);
+                }
+                Ok::<_, DbError>(Some(Word::Yes(answers)))
+            })?;
+            let left = match read {
+                Some(Word::Behind(ran)) => {
+                    let left = BEHIND.saturating_sub(behind.get_or_insert_with(Instant::now).elapsed());
+                    if left.is_zero() {
+                        return Ok(vec![Response::Chunk(Word::Behind(ran).encode())]);
+                    }
+                    left
+                }
+                Some(word) => return Ok(vec![Response::Chunk(word.encode())]),
+                // An entry before it waits for its outcome here.
+                None => {
+                    let left = wait.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Err(lock_timeout(wait));
+                    }
+                    left
+                }
+            };
             let _ = tokio::time::timeout(left, seen.changed()).await;
         }
     }

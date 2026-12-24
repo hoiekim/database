@@ -1,7 +1,8 @@
 # A cluster for big data: the design
 
 **Status: phases 0 to 4 built, and of phase 5 its fan-out and its
-scan, on every core of a server; the rest proposed.** What is built is said under
+scan, on every core of a server, and its reading of shards where they
+sleep; the rest proposed.** What is built is said under
 "Phases", phase by phase, with what it measured, and is described as
 the code has it in `DESIGN.md` ("A sharded database", "Pages in the
 archive", "Copies of a log", "Counting and grouping a whole table"),
@@ -390,10 +391,10 @@ dead still writes must land where nobody reads it. So a history names
 the one it carries on and the log file of it that it begins at, and
 its pages are its own layers' and, under them, that one's as of then.
 
-**A layer is never changed once written.** So a query can read a shard
+**A layer is never changed once written.** So a query reads a shard
 that no server has, as of its last checkpoint, straight from the store,
-without taking it up (section 6). And a shard can be split without its
-pages being copied (section 7). Neither is built yet.
+without taking it up (section 6). And a shard is split without its
+pages being copied (section 7).
 
 **What it costs.** One object is written per checkpoint per shard. A
 checkpoint runs when the log passes 8 MiB, after five quiet seconds,
@@ -1026,9 +1027,71 @@ key ranges uses every core of one database as well as data split into
     `orders` is not split by, as Q22 does.
 - **Shards that sleep are read where they are,** from their layers in
   the object store, without being taken up. A query across 10,000
-  sleeping tenants does not wake 10,000 shards.
+  sleeping tenants does not wake 10,000 shards. Built
+  (`engine/src/asleep.rs`, `server/src/asleep.rs`; `DESIGN.md`, "Shards
+  that sleep, and one moment across shards"). The server that answers
+  for the database reads the catalog's record of a shard it does not
+  find awake; if no server has the shard, it opens the shard's newest
+  pages in the archive, its layers over its base and through every
+  history it carries on, as a data file that is only read, and runs the
+  shard's part of the query on them with the executor any database
+  runs it with, as the connection's role. Nothing is written: no data
+  file, no history, no record. The shard map and the tables, which the
+  server reads of the first shard, are read the same way. A history
+  whose log holds commits after its newest pages, which a shard let go
+  in the ordinary way never has, is taken up as before.
+
+  *How far it reads before it is cheaper to take the shard up,* which
+  this left open: not by size. A query reads the same pages either way,
+  one request each the first time, and taking a shard up adds the
+  requests that open its history, writes to the catalog, and a
+  checkpoint when it is let go again. What makes taking it up cheaper
+  is reading it again: read where it lies, each query reads its pages
+  from the store again, where taken up the server keeps them. So a
+  shard is read where it lies once in the time a server keeps a
+  database nobody uses (`DATABASE_IDLE_SECONDS`), and a query that
+  comes to it again within that time takes it up. Measured against the
+  stand-in store of the tests (`PERFORMANCE.md`, "A query over shards
+  that sleep"): a count over 64 sleeping shards answered in 35 to 41
+  ms with 785 to 789 requests of the store and none of them taken up,
+  where `main` took each up to answer it, in 306 to 330 ms and 3,074
+  requests.
 - **One moment for the whole query** when asked, through the order
   (section 5). Without it, each shard is read at its newest commit.
+  Built (`order::moment`; `PROTOCOL.md`, "One moment across shards"),
+  for a batch of queries, which is how a client asks for one moment, as
+  it did before; as section 5 has it: an entry of the order that touches
+  the shards the queries read, and that no later entry waits for, since
+  it writes nothing; each shard answers from a version of its own at the entry's
+  place, with no turn and no vote. A version is at that place once
+  every entry before it that touched the shard has its outcome there
+  and while no entry after it has committed there, which a shard knows
+  from the newest entry it has seen commit (`aside::Shard::committed`).
+  A shard past the place is given another, eight times at most, and
+  then the queries run as a batch that writes does, with votes. As
+  first written a query was to ask for it; a batch of queries already
+  promised one moment, and of one query is enough, so no request was
+  added. Measured on one machine, three servers and four shards
+  (`PERFORMANCE.md`, "Queries at one moment"): a batch of two queries
+  over every shard in a median of 0.89 to 1.00 ms, where it took 3.29
+  to 3.35 ms as an entry with votes, and the two on their own 0.34 to
+  0.37 ms; with four writers moving money between the shards, 2.54 to
+  2.84 ms against 4.91 to 5.62 ms, and the writers made a quarter more
+  transfers meanwhile, since the reads set nothing aside. In the test
+  of it, each of 20 such batches found every transfer whole, while 1 to
+  8 of as many queries on their own, in three runs, found one torn.
+
+  *The default, outside a transaction,* which "Open questions" asked:
+  each shard at its newest commit, and one moment when asked, by a
+  batch. One moment
+  costs a commit of the order for each request, synced and sent to the
+  order's followers (section 4), where a query at each shard's newest
+  commit writes nothing anywhere; a count over a whole database, the
+  query section 6 is for, would wait for that commit every time, and a
+  query over shards that sleep would need them awake to say where they
+  are in the order. What the default gives up is that a write across
+  shards may be seen on one shard and not yet on another, as the
+  figure above shows; a batch of queries does not.
 - **Packed pages and a packed log in the archive.** A layer's pages
   are packed, each by itself, by the packing the engine has for large
   values (`pack.rs`), and so are the archive's log files, in blocks of
@@ -1314,8 +1377,9 @@ write with its vote, and sets the rows aside rather than hold its
 turn; a transaction's part stays sealed on its shard and travels as a
 ticket. Queries sent as one batch read every shard they touch at one
 place in the order, as any batch across shards runs: each shard votes
-on what it read, which section 5 hoped to spare a query (a snapshot at
-the entry's place, with no turn and no vote) and which is not built. A
+on what it read. Since phase 5 a batch of queries alone is spared that,
+as section 5 hoped: each shard reads a snapshot at the entry's place,
+with no turn and no vote (section 6, "One moment for the whole query"). A
 reading transaction reads each shard as of when it came to it. Left
 for a later phase: routing in the clients other than the Rust one
 (phase 6).
@@ -1333,7 +1397,7 @@ not run, for want of the disk. In an object store a wake is 39 to 61
 requests of it, made one after another, so about a second where a
 request takes 20 ms: G1's half a second is met with the archive in a
 directory, and not shown against a store. Compressed pages are phase
-5's.
+5's, and so is reading a shard that sleeps where it lies (section 6).
 
 **Phase 4, as built.** Section 4, as it now reads, which is not Raft's
 log: a server that takes a shard over begins a history of its own, so
@@ -1389,8 +1453,14 @@ five; 0.90 of linear in the middle of five runs, where G6 asks 0.8
 So G6's 20M a core is not met through the servers on that machine, and
 was not measured on servers of their own. What is left is the scan's:
 half of it the walk along each row past the columns a query does not
-read, which is the open question of a row format for scans. Not built:
-shards read where they sleep.
+read, which is the open question of a row format for scans. And
+shards that sleep are read where they lie, from their pages in the
+archive, and taken up only when read again within
+the time a server keeps a database nobody uses (section 6): a count
+over 64 sleeping shards in 35 to 41 ms and about 790 requests of the
+stand-in store, with none taken up, against 306 to 330 ms and 3,074
+requests taking
+each up (`PERFORMANCE.md`, "A query over shards that sleep").
 
 **Phase 6, as built so far.** Section 7's placement by load: servers
 say how many requests a second they answer, and the busiest gives the
@@ -1547,8 +1617,6 @@ What they say now stays true until the phase that changes it:
   rows it read were set aside meanwhile. For a fork nothing was, so it
   is safe only where nothing a written value came from has changed
   since: open.
-- **The default for a query across shards outside a transaction:** each
-  shard at its newest commit, or one moment through the order.
 - **Compression:** the engine's own packing meets G5 for the archive's
   pages and log (section 6). Open: whether a general compressor's 2.0
   on the same pages, against 1.7, is worth a library in a cluster
