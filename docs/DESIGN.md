@@ -2567,7 +2567,12 @@ answered for. A build without `cluster` has no such field.
 
 **The server that has the database, its primary,** answers that call
 (`Leading::keep`): it notes how far the log is wanted, and waits until
-enough followers have said they have it, one of two. A task for each
+enough followers have said they have it, one of two. A server dropped
+without `stop` (a test's, or one an embedding program lets go of)
+refuses what still waits there (`Following::abandon`): its tasks and
+connections are gone, and a commit, or a split or merge it began by
+itself on a thread of its own, would wait for good, and the runtime it
+ran on with it. Refused, nothing is said committed that was not. A task for each
 follower sends what the primary's disk has and the follower lacks, a
 megabyte at a time, as `Follow::Append` with the file's number and the
 place in it, and reads from the answer where the follower's copy ends.
