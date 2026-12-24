@@ -2230,10 +2230,13 @@ requests (an exclusive transaction) takes it only once nothing is set
 aside, and no further entry is voted on while it waits.
 
 **An optimistic transaction across shards** begins on each shard with
-one clock. At commit each shard **seals** its part: ends it without
-committing, and keeps its requests under a ticket. The entry appended
-to the order names the tickets, and each shard runs its requests again
-at the entry's place, where each must answer as it did (the digests an
+one clock, and each shard gives it a ticket as it begins there. At
+commit each shard **seals** its part: ends it without committing, and
+keeps its requests under that ticket. The entry appended to the order
+names the tickets, and may be sent with the seals: a shard brought the
+entry before its seal waits for it while the transaction is open on its
+connection, and votes no once it has ended unsealed. Each shard runs
+its requests again at the entry's place, where each must answer as it did (the digests an
 optimistic transaction is always held to). So it commits on every shard
 it touched as of one place in the order, or on none.
 
