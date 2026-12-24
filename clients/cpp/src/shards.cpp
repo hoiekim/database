@@ -956,7 +956,8 @@ void Across::finish(bool commit) {
     // the parts, at one place in its order or none of them: all at once. A
     // shard brought the commit before the seal waits for it.
     rq::Shard::Commit parts;
-    for (const auto& [shard, lease] : open) {
+    for (const auto& one : open) {
+        const std::uint32_t shard = one.first;
         const auto ticket = std::find_if(tickets_.begin(), tickets_.end(), [&](const auto& given) { return given.first == shard; });
         if (ticket == tickets_.end()) throw unexpected_of_shard("the beginning of a transaction");
         parts.parts.emplace_back(shard, ticket->second);
