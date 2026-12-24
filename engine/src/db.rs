@@ -731,11 +731,19 @@ impl Database {
         self.wal.is_kept_elsewhere()
     }
 
-    /// Where the log's records end now, and the newest checkpoint whose
-    /// pages the archive is known to hold, by the log file after it.
+    /// Where the log's records end now. Waits for a checkpoint that is
+    /// beginning the next file, which waits for the servers that keep
+    /// the log (`Wal::rotate`): not for whoever sends it to them.
     #[cfg(feature = "cluster")]
-    pub fn log_kept(&self) -> ((u64, u64), Option<u64>) {
-        (self.wal.position(), self.cached.get().and_then(|cached| cached.layered()))
+    pub fn log_kept(&self) -> (u64, u64) {
+        self.wal.position()
+    }
+
+    /// The newest checkpoint whose pages the archive is known to hold,
+    /// by the log file after it. Waits for nothing.
+    #[cfg(feature = "cluster")]
+    pub fn log_layered(&self) -> Option<u64> {
+        self.cached.get().and_then(|cached| cached.layered())
     }
 
     /// The pages of the data file that are on this server's disk, those
@@ -2889,5 +2897,41 @@ mod tests {
         assert_eq!(files, ["test.db", "test.wal-0000000001"]);
         assert!(vfs.file_len(&wal::wal_path(dir, "test", 1)) < 4096, "the log was begun with the spare left");
         drop(db);
+    }
+
+    // Whoever sends the log to the servers that keep it asks this while
+    // it has nothing to send. A checkpoint that begins the next log
+    // file holds the log's end until those servers have the last one,
+    // which only that sender can bring about: it must not wait for it.
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn what_a_sender_of_the_log_asks_is_answered_while_a_checkpoint_waits_for_it() {
+        use std::sync::mpsc::channel;
+        let db = Database::create(Arc::new(crate::vfs::MemVfs::new()), Path::new("/d"), "t", Arc::new(PageCache::new(1 << 20)), 1, Options::default()).unwrap();
+        let mut txn = db.begin_write(Duration::from_secs(5), false).unwrap();
+        txn.ddl(&database_protocol::message::Ddl::CreateTable { def: TableDef::new("t").column(ColumnDef::new("id", Type::Int)).primary_key(["id"]), if_not_exists: false }, None).unwrap();
+        txn.commit().unwrap();
+        let ((waiting, waits), (sent, sends)) = (channel(), channel::<()>());
+        let (waiting, sends) = (Mutex::new(waiting), Mutex::new(sends));
+        db.keep_log_elsewhere(Arc::new(move |_, _| {
+            let _ = waiting.lock().unwrap().send(());
+            let _ = sends.lock().unwrap().recv();
+            Ok(())
+        }));
+        let checkpointing = std::thread::spawn({
+            let db = db.clone();
+            move || db.checkpoint()
+        });
+        waits.recv().unwrap();
+        let (answer, answered) = channel();
+        std::thread::spawn({
+            let db = db.clone();
+            move || answer.send(db.log_layered())
+        });
+        let layered = answered.recv_timeout(Duration::from_secs(30));
+        // The log has been sent: the checkpoint goes on.
+        drop(sent);
+        checkpointing.join().unwrap().unwrap();
+        assert_eq!(layered, Ok(None), "it waited for the checkpoint that waits for its sender");
     }
 }
