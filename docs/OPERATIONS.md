@@ -505,7 +505,9 @@ given refuses writes for tens of milliseconds as it changes servers,
 and its clients connect again by themselves, as when one is detached
 (`PERFORMANCE.md`, "A server added under load"). A server asked fewer
 than two hundred requests a second gives nothing away and reads
-nothing of the others. `DATABASE_BALANCE_SECONDS=0` stops a server
+nothing of the others. A server that has nothing it may give now (each
+of its databases given to it within the minute, or about to be merged)
+says so, and the next busiest gives in its place. `DATABASE_BALANCE_SECONDS=0` stops a server
 from giving or being given anything for its load.
 
 ### A sharded database

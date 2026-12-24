@@ -431,7 +431,11 @@ impl Catalog {
     /// `shards` is what it says of each shard of a sharded database it
     /// has: its name, how many bytes it holds and how many transactions
     /// a second it commits (`ShardSaid`).
-    pub fn register(&self, node: &str, held: usize, rate: Option<u64>, zone: &str, shards: &[ShardSaid]) -> io::Result<()> {
+    ///
+    /// `keeps_all` where none of what it is asked is its to give away
+    /// now (`staying`): a server that is the busiest then leaves the
+    /// giving to the next busiest (`to_give`).
+    pub fn register(&self, node: &str, held: usize, rate: Option<u64>, zone: &str, shards: &[ShardSaid], keeps_all: bool) -> io::Result<()> {
         let mut text = match rate {
             Some(rate) => format!("{node}\n{held}\n{rate}\n"),
             None => format!("{node}\n{held}\n"),
@@ -444,6 +448,9 @@ impl Catalog {
         }
         for said in shards {
             text.push_str(&format!("shard {} {} {}\n", said.name, said.bytes, said.commits));
+        }
+        if keeps_all {
+            text.push_str("keeps all\n");
         }
         match &self.shelf {
             // Whole or not at all: a router that reads it while it is
@@ -484,6 +491,12 @@ impl Catalog {
     /// The servers that take databases and say how many requests a
     /// second they answer, and how many each said, in the order of
     /// their addresses.
+    /// The servers that say none of what they are asked is theirs to give
+    /// away now (`register`'s `keeps_all`).
+    pub fn keeping(&self) -> io::Result<std::collections::HashSet<String>> {
+        Ok(self.texts()?.iter().filter(|text| text.lines().any(|line| line == "keeps all")).filter_map(|text| text.lines().next().filter(|node| !node.is_empty()).map(str::to_string)).collect())
+    }
+
     pub fn rates(&self) -> io::Result<Vec<(String, u64)>> {
         Ok(self.said()?.into_iter().filter_map(|(node, _, rate, _)| Some((node, rate?))).collect())
     }
@@ -599,6 +612,9 @@ pub(crate) struct Cluster {
     /// The shards here that are one of two to be merged, quiet for long
     /// enough: placement leaves them, as a merge is to come (`grow`).
     to_be_merged: Mutex<std::collections::HashSet<String>>,
+    /// None of what it is asked is its to give away now: said in its
+    /// file, for the next busiest to give in its place (`to_give`).
+    keeps_all: AtomicBool,
     stopping: AtomicBool,
     /// Told when this server has one database more or fewer: what it
     /// says of itself in the catalog is then written again (`begin`).
@@ -745,6 +761,7 @@ impl Cluster {
             uses: Mutex::new(HashMap::new()),
             came: Mutex::new(HashMap::new()),
             to_be_merged: Mutex::new(std::collections::HashSet::new()),
+            keeps_all: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             changed: Arc::new(tokio::sync::Notify::new()),
             orders: Arc::new(tokio::sync::Notify::new()),
@@ -1243,7 +1260,8 @@ const GIVEN_AT_ONCE: usize = 4;
 /// of the cluster answers, this one among them, and `mine` how many
 /// each of this server's databases is asked.
 ///
-/// The server that answers the most gives, where that is a tenth more
+/// The server that answers the most gives, of those that have anything
+/// to give (`keeping` names those that say they have not), where that is a tenth more
 /// than the servers do on average, to the one that answers the fewest:
 /// one at a time, so that no two give to the same server at once and
 /// take it past the average between them. What it should give is what
@@ -1251,8 +1269,11 @@ const GIVEN_AT_ONCE: usize = 4;
 /// It gives its busiest databases first, each one that leaves what it
 /// has given nearer to that than it was. So each one given leaves both
 /// servers nearer the average, and none is given back at the next look.
-pub(crate) fn to_give(me: &str, rates: &[(String, u64)], mine: &[(String, u64)], worth: u64) -> Option<(String, Vec<String>)> {
-    let (busiest, own) = rates.iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
+pub(crate) fn to_give(me: &str, rates: &[(String, u64)], mine: &[(String, u64)], worth: u64, keeping: &std::collections::HashSet<String>) -> Option<(String, Vec<String>)> {
+    // The busiest of those that have something to give: one busier that
+    // keeps all it has (`register`) gives nothing, and would else keep
+    // every other from giving, the least asked server given none.
+    let (busiest, own) = rates.iter().filter(|(node, _)| node == me || !keeping.contains(node)).max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
     let mean = rates.iter().map(|(_, rate)| rate).sum::<u64>() / rates.len() as u64;
     if busiest != me || *own < worth || *own * 10 <= mean * 11 {
         return None;
@@ -1345,6 +1366,7 @@ pub(crate) fn with_given(rates: &mut [(String, u64)], gave: &Gave, own: u64) {
 /// passed over: one that was killed is listed still.
 fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given: &mut Option<Given>, gave: &Gave, worth: u64) -> Option<(String, Vec<String>, u64)> {
     let mut rates = catalog.rates().ok()?;
+    let keeping = catalog.keeping().ok()?;
     if waits(given, &rates) {
         return None;
     }
@@ -1353,7 +1375,7 @@ fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given:
     // This server as it is now, whatever it last said.
     rates.iter_mut().find(|(node, _)| node == me)?.1 = rate;
     for _ in 0..3 {
-        let (to, names) = to_give(me, &rates, mine, worth)?;
+        let (to, names) = to_give(me, &rates, mine, worth, &keeping)?;
         let said = rates.iter().find(|(node, _)| *node == to).map_or(0, |(_, rate)| *rate);
         if reachable(&to) {
             return Some((to, names, said));
@@ -1474,9 +1496,6 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
                 grow(&state, &mut growing, took).await;
             }
             let rate = cluster.rate.load(Ordering::Relaxed);
-            if rate < cluster.worth_balancing {
-                continue;
-            }
             // An order stays where it is: it is asked by its shards'
             // servers, and little. So does a database given to this
             // server a moment ago.
@@ -1486,6 +1505,15 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
                 let merging = cluster.to_be_merged.lock().unwrap();
                 staying(mine, &came).into_iter().filter(|(name, _)| !merging.contains(name)).collect::<Vec<_>>()
             };
+            // Said, where it changed: a busiest server with nothing to
+            // give would else keep every other from giving.
+            let keeps_all = !movable.iter().any(|(_, asked)| *asked > 0);
+            if cluster.keeps_all.swap(keeps_all, Ordering::Relaxed) != keeps_all {
+                cluster.changed.notify_one();
+            }
+            if rate < cluster.worth_balancing {
+                continue;
+            }
             gave.retain(|_, (_, _, at)| at.elapsed() < WAIT_MOST);
             let asked: HashMap<String, u64> = movable.iter().cloned().collect();
             let (catalog, me, counted, worth) = (cluster.catalog.clone(), cluster.node.clone(), gave.clone(), cluster.worth_balancing);
@@ -2456,7 +2484,7 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
         }
     }
     let rate = || Some(cluster.rate.load(Ordering::Relaxed)).filter(|_| !cluster.balance.is_zero());
-    cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len(), rate(), &cluster.zone, &[]).map_err(io_error)?;
+    cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len(), rate(), &cluster.zone, &[], false).map_err(io_error)?;
     // From here on, how many it has is said again whenever that changes,
     // and how much it answers: by one task, so that what is written
     // last is what is true last.
@@ -2474,8 +2502,8 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
             }
             let rate = Some(cluster.rate.load(Ordering::Relaxed)).filter(|_| !cluster.balance.is_zero());
             let (catalog, node, has, zone) = (cluster.catalog.clone(), cluster.node.clone(), cluster.uses.lock().unwrap().len(), cluster.zone.clone());
-            let shards = cluster.shards_said.lock().unwrap().clone();
-            let _ = blocking(move || catalog.register(&node, has, rate, &zone, &shards)).await;
+            let (shards, keeps_all) = (cluster.shards_said.lock().unwrap().clone(), cluster.keeps_all.load(Ordering::Relaxed));
+            let _ = blocking(move || catalog.register(&node, has, rate, &zone, &shards, keeps_all)).await;
         }
     });
     *cluster.saying.lock().unwrap() = Some(saying);
@@ -2989,7 +3017,7 @@ mod tests {
     #[test]
     fn the_busiest_server_gives_what_brings_it_and_the_other_nearest_to_the_average() {
         let of = |list: &[(&str, u64)]| list.iter().map(|(name, rate)| (name.to_string(), *rate)).collect::<Vec<_>>();
-        let given = |rates: &[(&str, u64)], mine: &[(&str, u64)]| to_give("x", &of(rates), &of(mine), WORTH_BALANCING).map(|(to, names)| (to, names.join(" ")));
+        let given = |rates: &[(&str, u64)], mine: &[(&str, u64)]| to_give("x", &of(rates), &of(mine), WORTH_BALANCING, &Default::default()).map(|(to, names)| (to, names.join(" ")));
         let to = |node: &str, names: &str| Some((node.to_string(), names.to_string()));
         let mine = [("a", 400), ("b", 300), ("c", 200), ("d", 100), ("idle", 0)];
         // Alone, or not a tenth above the average, or not listed.
@@ -3034,7 +3062,7 @@ mod tests {
         assert_eq!(given(&[("x", 200), ("y", 0)], &[("a", 100), ("b", 100)]), to("y", "a"));
         // No more than four at one look.
         let many: Vec<(String, u64)> = (0..40).map(|n| (format!("d{n:02}"), 10)).collect();
-        assert_eq!(to_give("x", &of(&[("x", 400), ("y", 0)]), &many, WORTH_BALANCING), Some(("y".to_string(), vec!["d00".to_string(), "d01".to_string(), "d02".to_string(), "d03".to_string()])));
+        assert_eq!(to_give("x", &of(&[("x", 400), ("y", 0)]), &many, WORTH_BALANCING, &Default::default()), Some(("y".to_string(), vec!["d00".to_string(), "d01".to_string(), "d02".to_string(), "d03".to_string()])));
     }
 
     // R-O27: a server that gave databases gives none until the one it
@@ -3068,10 +3096,10 @@ mod tests {
         // and the two are even.
         let gave: Gave = HashMap::from([("y".to_string(), (0, 400, std::time::Instant::now()))]);
         let mut rates = of(&[("x", 400), ("y", 100)]);
-        assert!(to_give("x", &rates, &mine, WORTH_BALANCING).is_some(), "as it says, it would be given another");
+        assert!(to_give("x", &rates, &mine, WORTH_BALANCING, &Default::default()).is_some(), "as it says, it would be given another");
         with_given(&mut rates, &gave, 400);
         assert_eq!(rates, of(&[("x", 400), ("y", 400)]));
-        assert_eq!(to_give("x", &rates, &mine, WORTH_BALANCING), None);
+        assert_eq!(to_give("x", &rates, &mine, WORTH_BALANCING, &Default::default()), None);
         // What it says once it says more is what it is.
         let mut rates = of(&[("x", 400), ("y", 500)]);
         with_given(&mut rates, &gave, 400);
@@ -3086,7 +3114,15 @@ mod tests {
         let mut rates = of(&[("x", 600), ("y", 200), ("z", 0)]);
         with_given(&mut rates, &HashMap::from([("y".to_string(), (0, 1_500, std::time::Instant::now()))]), 600);
         assert_eq!(rates, of(&[("x", 600), ("y", 600), ("z", 0)]));
-        assert_eq!(to_give("x", &rates, &of(&[("a", 150), ("b", 150), ("c", 150), ("d", 150)]), WORTH_BALANCING).map(|(to, _)| to), Some("z".to_string()));
+        assert_eq!(to_give("x", &rates, &of(&[("a", 150), ("b", 150), ("c", 150), ("d", 150)]), WORTH_BALANCING, &Default::default()).map(|(to, _)| to), Some("z".to_string()));
+        // The busiest keeps all it has (just given it, or to be merged):
+        // the next busiest gives in its place, and the least asked is
+        // given something.
+        let rates = of(&[("w", 340), ("x", 300), ("y", 110), ("z", 0)]);
+        let mine = of(&[("a", 150), ("b", 150)]);
+        assert_eq!(to_give("x", &rates, &mine, WORTH_BALANCING, &Default::default()), None, "not the busiest");
+        let keeping: std::collections::HashSet<String> = ["w".to_string()].into();
+        assert_eq!(to_give("x", &rates, &mine, WORTH_BALANCING, &keeping).map(|(to, _)| to), Some("z".to_string()));
     }
 
     // R-O27: a server that does not take a connection, as one that was
@@ -3110,9 +3146,9 @@ mod tests {
         let catalog = Catalog::open(dir.join("cluster")).unwrap();
         let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (dead, alive) = (free(), listening.local_addr().unwrap().to_string());
-        catalog.register("me:1", 4, Some(1_000), "", &[]).unwrap();
-        catalog.register(&dead, 0, Some(0), "", &[]).unwrap();
-        catalog.register(&alive, 0, Some(10), "", &[]).unwrap();
+        catalog.register("me:1", 4, Some(1_000), "", &[], false).unwrap();
+        catalog.register(&dead, 0, Some(0), "", &[], false).unwrap();
+        catalog.register(&alive, 0, Some(10), "", &[], false).unwrap();
         let mine = [("a".to_string(), 300), ("b".to_string(), 300)];
         let mut given = None;
         let (to, names, said) = choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new(), WORTH_BALANCING).unwrap();
@@ -3123,7 +3159,7 @@ mod tests {
         given = Some(Given { to: alive.clone(), said: 10, at: std::time::Instant::now() });
         assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new(), WORTH_BALANCING), None);
         assert!(given.is_some());
-        catalog.register(&alive, 1, Some(20), "", &[]).unwrap();
+        catalog.register(&alive, 1, Some(20), "", &[], false).unwrap();
         assert!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new(), WORTH_BALANCING).is_some());
         assert!(given.is_none());
         // None that answers: nothing given.
@@ -3221,8 +3257,8 @@ mod tests {
     fn a_server_says_what_its_shards_hold_and_commit() {
         let (catalog, _dir) = catalog();
         let said = [ShardSaid { name: "shop--0".into(), bytes: 5 << 20, commits: 300 }, ShardSaid { name: "shop--1".into(), bytes: 0, commits: 0 }];
-        catalog.register("a:1", 2, Some(400), "", &said).unwrap();
-        catalog.register("b:1", 0, None, "", &[ShardSaid { name: "shop--2".into(), bytes: 7, commits: 9 }]).unwrap();
+        catalog.register("a:1", 2, Some(400), "", &said, false).unwrap();
+        catalog.register("b:1", 0, None, "", &[ShardSaid { name: "shop--2".into(), bytes: 7, commits: 9 }], false).unwrap();
         let mut shards = catalog.shards().unwrap();
         shards.sort_by(|a, b| a.1.name.cmp(&b.1.name));
         assert_eq!(shards, vec![("a:1".into(), said[0].clone()), ("a:1".into(), said[1].clone()), ("b:1".into(), ShardSaid { name: "shop--2".into(), bytes: 7, commits: 9 })]);
@@ -3234,17 +3270,17 @@ mod tests {
     #[test]
     fn servers_are_listed_by_the_address_they_gave() {
         let (catalog, dir) = catalog();
-        catalog.register("database-1.nodes:5454", 0, Some(0), "", &[]).unwrap();
-        catalog.register("[::1]:5454", 3, Some(1_250), "", &[]).unwrap();
+        catalog.register("database-1.nodes:5454", 0, Some(0), "", &[], false).unwrap();
+        catalog.register("[::1]:5454", 3, Some(1_250), "", &[], false).unwrap();
         assert_eq!(catalog.nodes().unwrap(), ["[::1]:5454", "database-1.nodes:5454"]);
         assert_eq!(catalog.loads().unwrap(), [("[::1]:5454".to_string(), 3), ("database-1.nodes:5454".to_string(), 0)]);
         assert_eq!(catalog.rates().unwrap(), [("[::1]:5454".to_string(), 1_250), ("database-1.nodes:5454".to_string(), 0)]);
-        catalog.register("[::1]:5454", 4, Some(70), "", &[]).unwrap();
+        catalog.register("[::1]:5454", 4, Some(70), "", &[], false).unwrap();
         assert_eq!(catalog.loads().unwrap()[0].1, 4);
         assert_eq!(catalog.rates().unwrap()[0].1, 70);
         // One that says nothing of what it answers is listed, and not
         // among those that say.
-        catalog.register("[::1]:5454", 4, None, "", &[]).unwrap();
+        catalog.register("[::1]:5454", 4, None, "", &[], false).unwrap();
         assert_eq!(catalog.loads().unwrap()[0], ("[::1]:5454".to_string(), 4));
         assert_eq!(catalog.rates().unwrap(), [("database-1.nodes:5454".to_string(), 0)]);
         catalog.unregister("[::1]:5454");
@@ -3257,9 +3293,9 @@ mod tests {
     #[test]
     fn a_server_says_its_zone_beside_what_it_answers() {
         let (catalog, dir) = catalog();
-        catalog.register("a:1", 2, Some(300), "east", &[]).unwrap();
-        catalog.register("b:1", 0, None, "west", &[]).unwrap();
-        catalog.register("c:1", 1, None, "", &[]).unwrap();
+        catalog.register("a:1", 2, Some(300), "east", &[], false).unwrap();
+        catalog.register("b:1", 0, None, "west", &[], false).unwrap();
+        catalog.register("c:1", 1, None, "", &[], false).unwrap();
         let zone = |zone: &str| zone.to_string();
         assert_eq!(catalog.zones().unwrap(), [("a:1".to_string(), zone("east")), ("b:1".to_string(), zone("west")), ("c:1".to_string(), zone(""))]);
         assert_eq!(catalog.rates().unwrap(), [("a:1".to_string(), 300)], "a zone is not taken for a rate");

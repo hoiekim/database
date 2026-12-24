@@ -2194,13 +2194,14 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     // Eight writers and four servers: not beside a test of placement's
     // timing, which they would slow.
     let _alone = LOAD.write().await;
-    // The load is the test's own, paced: a shard that commits 40
-    // transactions a second is split, two under 10 merged, and a server
-    // that answers 20 requests a second gives shards away. What is
+    // The load is the test's own, paced: a shard that commits 20
+    // transactions a second is split, two under 5 merged, and a server
+    // that answers 10 requests a second gives shards away. What is
     // checked is what the policy does with that load, which any machine
-    // that writes a few hundred rows a second makes, not how fast it is.
-    shared.split = (0, 40);
-    shared.worth_balancing = 20;
+    // that writes a hundred rows a second makes, not how fast it is: the
+    // shards it splits to stay far above what merges them.
+    shared.split = (0, 20);
+    shared.worth_balancing = 10;
     shared.sync = false;
     let mut servers = vec![shared.node(Duration::ZERO).await];
     let router = shared.router().await;
@@ -2212,8 +2213,8 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     let stop = Arc::new(AtomicBool::new(false));
     let _stopping = Stopping(stop.clone());
     let answered: Answered = Arc::default();
-    // A writer at no more than 10 commits a second splits nothing.
-    let mut writing = noting(&shop, 1, 1_000_000_000, &stop, &answered, Duration::from_millis(100));
+    // A writer at no more than 5 commits a second splits nothing.
+    let mut writing = noting(&shop, 1, 1_000_000_000, &stop, &answered, Duration::from_millis(200));
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(shards(), 1, "split under a load below what splits a shard");
     // Then more writers, one at a time, each at no more than about 100

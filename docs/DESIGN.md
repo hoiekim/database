@@ -2112,7 +2112,11 @@ than the servers do on average, gives the one that answers the fewest
 its busiest databases (`to_give`): each that leaves what it has given
 nearer to what takes it down to the average, and the other no further
 up than that. Only the busiest gives, so two do not give to one server
-at once and take it past the average between them; and it gives
+at once and take it past the average between them: the busiest of
+those with something to give, as a server whose every database stays
+where it is (given to it a moment ago, or one of two to be merged)
+says so in its file (`keeps all`, `Catalog::keeping`), and would else
+keep every other from giving while the least asked is given nothing; and it gives
 nothing more until the server it gave to has said what it answers
 since (`waits`), so what it gives is never given back at the next
 look. For a minute after, it counts the other as asked what it was
