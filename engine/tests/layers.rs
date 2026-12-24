@@ -291,7 +291,7 @@ fn a_history_carried_on_is_restored_to_its_first_moments_after_its_layers_are_pu
         let mut early = Vec::new();
         for _ in 0..3 {
             add(&taken, &mut model, &mut rng, 10);
-            early.push((model.clone(), taken.log_kept().0));
+            early.push((model.clone(), taken.log_kept()));
             taken.checkpoint().unwrap();
         }
         // And many checkpoints more: its layers are put together.
