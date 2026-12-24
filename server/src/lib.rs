@@ -260,6 +260,17 @@ pub struct ClusterConfig {
     /// and what it says it answers is nothing.
     #[cfg(feature = "cluster")]
     pub balance: Duration,
+    /// The zone this server is in, as the cluster tells servers apart
+    /// by what they fail with (a building, a rack, a cloud's zone): the
+    /// copies of a part's log go to as many zones as there are, up to
+    /// three. Empty: none said.
+    #[cfg(feature = "cluster")]
+    pub zone: String,
+    /// How long a server that keeps a copy of the log of a part this
+    /// server has goes without answering before another is given the
+    /// copy in its place.
+    #[cfg(feature = "cluster")]
+    pub replace_after: Duration,
 }
 
 impl ClusterConfig {
@@ -279,6 +290,10 @@ impl ClusterConfig {
             copies: 3,
             #[cfg(feature = "cluster")]
             balance: Duration::from_secs(5),
+            #[cfg(feature = "cluster")]
+            zone: String::new(),
+            #[cfg(feature = "cluster")]
+            replace_after: Duration::from_secs(30),
         }
     }
 }
