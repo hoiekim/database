@@ -1203,10 +1203,15 @@ asked by the one whose shard is hot where they differ.
 the last shard and the one it was split from, which differs from it in
 its highest bit, where both hold a quarter of `DATABASE_SPLIT_MB` or
 less and commit a quarter of `DATABASE_SPLIT_COMMITS` or less, the last
-for a minute of looks. Merged, they hold half of what splits a shard at
-most, which must double before it is split again: the margin against
-splitting and merging back and forth. Where the two are on different
-servers, the last is given to the other's first. On that server the
+for a minute of looks, and no sooner than a minute after the server
+that merges them saw the database's map change. Merged, they hold half
+of what splits a shard at most, which must double before it is split
+again: the margin against splitting and merging back and forth. The
+minute is a margin in time: shards just split are quiet while their
+writers wait on a split or a move of another shard, and are not merged
+back for it. Where the two are on different servers, the last is given
+to the other's first, which keeps the other there and merges them after
+a look of its own. On that server the
 merged shard is taken up from the sibling's pages as of a checkpoint,
 told it has a bit fewer, and given the last's rows, which are copied:
 the one step of a merge that grows with a shard, and a shard is merged

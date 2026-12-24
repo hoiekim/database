@@ -1486,6 +1486,9 @@ pub(crate) struct Growing {
     /// it, and under what merges it.
     hot: HashMap<String, u32>,
     quiet: HashMap<String, u32>,
+    /// For each sharded database, the version of its map at the last
+    /// look that read it, and since when this server has seen it so.
+    maps: HashMap<String, (u64, std::time::Instant)>,
 }
 
 /// Whether a shard that holds `bytes` and commits `commits` a second is
@@ -1561,6 +1564,7 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
     growing.commits = commits;
     growing.hot.retain(|name, _| figures.iter().any(|said| said.name == *name));
     growing.quiet.retain(|name, _| figures.iter().any(|said| said.name == *name));
+    growing.maps.retain(|database, _| figures.iter().any(|said| database_engine::engine::sharded_of(&said.name) == Some(database.as_str())));
     for said in &figures {
         let (hot, quiet) = (past(said.bytes, said.commits, split_bytes, split_commits), under(said.bytes, said.commits, split_bytes, split_commits));
         *growing.hot.entry(said.name.clone()).or_default() = if hot { growing.hot.get(&said.name).copied().unwrap_or(0) + 1 } else { 0 };
@@ -1593,6 +1597,11 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
         if !record.sharded() {
             continue;
         }
+        let seen = growing.maps.entry(database.clone()).or_insert((record.map, std::time::Instant::now()));
+        if seen.0 != record.map {
+            *seen = (record.map, std::time::Instant::now());
+        }
+        let settled = seen.1.elapsed() >= WAIT_MOST;
         let here: Vec<(u32, &ShardSaid)> = figures.iter().filter(|said| database_engine::engine::sharded_of(&said.name) == Some(database.as_str())).filter_map(|said| Some((number_of(&said.name)?, said))).collect();
         let hot: Vec<u32> = here.iter().filter(|(_, said)| growing.hot.get(&said.name).is_some_and(|looks| *looks >= HOT_LOOKS)).map(|(n, _)| *n).collect();
         let forget = |growing: &mut Growing| {
@@ -1622,13 +1631,32 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
             growing.quiet.remove(&name);
             continue;
         }
+        // Nothing is merged within a minute of its map changing, as this
+        // server saw it: shards just split are quiet while their writers
+        // wait on a split or a move of another, and are not merged back.
+        if !settled {
+            continue;
+        }
         let Some((last, sibling, bits)) = to_merge(&record.shards) else { continue };
         let Some((_, last_said)) = here.iter().find(|(n, _)| *n == last) else { continue };
-        if !growing.quiet.get(&last_said.name).is_some_and(|looks| *looks >= QUIET_LOOKS) {
+        let sibling_here = here.iter().find(|(n, _)| *n == sibling).map(|(_, said)| said.name.clone());
+        // The last given to this server a moment ago, beside its sibling,
+        // quiet here too: its giver found it quiet for `QUIET_LOOKS`, and
+        // gave it here to be merged. It waits a look of its own (the
+        // first counts no commits), and its sibling stays here meanwhile.
+        let came = cluster.came.lock().unwrap().get(&last_said.name).copied().filter(|at| at.elapsed() < WAIT_MOST);
+        let given_to_merge = match (came, &sibling_here) {
+            (Some(at), Some(sibling)) if growing.quiet.get(sibling).is_some_and(|looks| *looks >= QUIET_LOOKS) => {
+                cluster.came.lock().unwrap().entry(sibling.clone()).or_insert(at);
+                true
+            }
+            _ => false,
+        };
+        if !growing.quiet.get(&last_said.name).is_some_and(|looks| *looks >= if given_to_merge { 2 } else { QUIET_LOOKS }) {
             continue;
         }
         let sibling_name = database_engine::engine::shard_name(&database, sibling);
-        if here.iter().any(|(n, said)| *n == sibling && growing.quiet.get(&said.name).is_some_and(|looks| *looks > 0)) {
+        if sibling_here.as_ref().is_some_and(|name| growing.quiet.get(name).is_some_and(|looks| *looks > 0)) {
             match crate::split::merge(state, &database, last, bits).await {
                 Ok(true) => eprintln!("database: cluster: {:?} is merged into {sibling_name:?}, both holding and committing little", last_said.name),
                 Ok(false) => {}

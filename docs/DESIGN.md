@@ -2526,7 +2526,14 @@ looks in a row it was past what splits a shard (`DATABASE_SPLIT_MB`,
   minute at five seconds a look, and the sibling is under them too: by
   its own count where it is here, and else by what its server says,
   to which the last is then given (`give`), to be merged there at its
-  looks. Merged, the two hold half of what splits one, at the most:
+  looks. There the last, which came a moment ago beside a sibling
+  quiet for twelve looks, waits two looks of its own (the first counts
+  no commits), and the sibling is counted as come too, so that
+  placement does not give it away meanwhile. Nothing is merged within
+  `WAIT_MOST` of the database's map changing, or of the server first
+  seeing it (`Growing::maps`): shards just split are quiet while their
+  writers wait on another's split or move, and a merge then would undo
+  the split. Merged, the two hold half of what splits one, at the most:
   the shard must double before it is split again, which is the margin
   that keeps them from being split and merged back and forth.
 - A shard that a split or a merge made here was not given by another

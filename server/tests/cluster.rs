@@ -2090,6 +2090,16 @@ fn noting(shop: &Client, writers: usize, from: i64, stop: &Arc<AtomicBool>, answ
         .collect()
 }
 
+/// Stops the writers of a test that fails, so that its servers are let
+/// go of with nothing waiting on them.
+struct Stopping(Arc<AtomicBool>);
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 fn notes() -> TableDef {
     TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"])
 }
@@ -2141,21 +2151,21 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     shop.create_sharded_table(notes(), ["id"]).await?;
     let shards = || catalog.read("shop").unwrap().map_or(0, |record| record.shards.len());
     let stop = Arc::new(AtomicBool::new(false));
+    let _stopping = Stopping(stop.clone());
     let answered: Answered = Arc::default();
     // A writer at about 50 commits a second splits nothing.
     let mut writing = noting(&shop, 1, 1_000_000_000, &stop, &answered, Duration::from_millis(20));
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(shards(), 1, "split under a load below what splits a shard");
     // Then more writers, one at a time, each with no pause, until the
-    // database has four shards or more.
+    // database has four shards or more; and then the rest of eight, so
+    // that each shard, wherever it goes, stays above what merges it on a
+    // machine where every write is slow.
     for more in 1..=8 {
         writing.extend(noting(&shop, 1, 1_000_000_000 + i64::from(more) * 100_000_000, &stop, &answered, Duration::ZERO));
         let began = std::time::Instant::now();
         while shards() < 4 && began.elapsed() < Duration::from_secs(15) {
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        if shards() >= 4 {
-            break;
         }
     }
     let split = shards();
@@ -2263,7 +2273,8 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     let writing = noting(&shop, 2, 1_000, &stop, &answered, Duration::from_millis(5));
     let began = std::time::Instant::now();
     while catalog.read("shop").unwrap().unwrap().shards.len() > 1 {
-        assert!(began.elapsed() < Duration::from_secs(60), "the two shards are not merged after a minute: {:?}", catalog.read("shop").unwrap().unwrap().shards);
+        // A minute after each server first saw the map, and a few looks.
+        assert!(began.elapsed() < Duration::from_secs(150), "the two shards are not merged after two and a half minutes: {:?}", catalog.read("shop").unwrap().unwrap().shards);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let merged = catalog.read("shop").unwrap().unwrap();
@@ -2447,9 +2458,25 @@ async fn moved(copies: u8, latency: u64, fourth: bool) -> DbResult<(Duration, bo
         faults.latency.store(latency, Ordering::Relaxed);
     }
     let stop = Arc::new(AtomicBool::new(false));
+    let _stopping = Stopping(stop.clone());
     let answered: Vec<Answered> = (0..2).map(|_| Arc::default()).collect();
     let mut writing = Vec::new();
     for shard in 0..2u32 {
+        // Readers too, by key, which no copy of the log waits on: the
+        // first server answers the 200 requests a second it gives a
+        // shard away at however slowly a write is kept by three.
+        for reader in 0..2i64 {
+            let (shop, stop) = (shop.clone(), stop.clone());
+            writing.push(tokio::spawn(async move {
+                let mut id = reader * 1_000_000;
+                while !stop.load(Ordering::Relaxed) {
+                    id = (id + 1..).find(|id| hoie_database::shard_of(&[Value::Int(*id)], 2) == shard).unwrap();
+                    if tokio::time::timeout(ANSWERED_WITHIN, shop.query(Query::table("notes").key([id]))).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         for writer in 0..2i64 {
             let (shop, stop, answered) = (shop.clone(), stop.clone(), answered[shard as usize].clone());
             writing.push(tokio::spawn(async move {

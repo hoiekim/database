@@ -3607,7 +3607,7 @@ default settings. Five runs at each:
 
 | | 10 MB | 250 MB |
 |---|---:|---:|
-| From both on the server to the map's change (twelve looks of a quarter second first) | 3.30 to 3.37 s | 4.45 to 4.99 s |
+| From both on the server to the map's change (twelve looks of a quarter second first; measured before a merge waited a minute from the server's first look at the map, which now adds that minute) | 3.30 to 3.37 s | 4.45 to 4.99 s |
 | Longest without a write | 131 to 142 ms | 302 to 326 ms |
 | Rows answered and not there afterwards | 0 | 0 |
 

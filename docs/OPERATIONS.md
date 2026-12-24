@@ -609,8 +609,10 @@ added to the cluster are then given shards by placement as any shard
 is. Two shards are merged into one, the last of the database and the
 one it was split from, once both hold a quarter of `DATABASE_SPLIT_MB`
 or less and commit a quarter of `DATABASE_SPLIT_COMMITS` or less, the
-last for twelve looks in a row; where they are on two servers, the last
-is given to the other's first. `database where` shows the count of
+last for twelve looks in a row, and no sooner than a minute after the
+server saw the database's map change (a split, a merge, or its first
+look at the database); where they are on two servers, the last is given
+to the other's first. `database where` shows the count of
 shards and the map's version as they change, and each server's log
 says each split and merge:
 
