@@ -1193,7 +1193,11 @@ async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<(
                 if db.insert(Insert::into("events").set("id", id)).await.is_ok() {
                     answered.lock().unwrap().push((name, id));
                 }
-                next += Duration::from_millis(12);
+                // What a stall kept from being written is not made up
+                // for afterwards: two databases written to faster than
+                // their pace are asked enough for one of them to be
+                // given away too, and rightly.
+                next = next.max(tokio::time::Instant::now()) + Duration::from_millis(12);
                 tokio::time::sleep_until(next).await;
             }
         }));
