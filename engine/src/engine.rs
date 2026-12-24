@@ -101,6 +101,82 @@ impl Stir {
     }
 }
 
+/// Who makes columns of the rows that scans have found due for it
+/// (`columns.rs`): one thread for all the engine's databases, begun when
+/// one asks and gone when none has more. So an engine nobody scans has
+/// no such thread, and one that has many databases makes the columns of
+/// one at a time.
+#[cfg(feature = "cluster")]
+#[derive(Default)]
+struct Makers {
+    asked: Mutex<std::collections::VecDeque<std::sync::Weak<Database>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Whether the thread is there and will look at `asked` again:
+    /// changed only with `asked` held.
+    running: AtomicBool,
+    stopping: AtomicBool,
+    /// Whether the last that was made could not be.
+    failing: AtomicBool,
+}
+
+#[cfg(feature = "cluster")]
+impl Makers {
+    fn ask(self: &Arc<Self>, db: std::sync::Weak<Database>) {
+        let mut asked = self.asked.lock().unwrap();
+        if self.stopping.load(Ordering::Relaxed) || asked.iter().any(|other| other.ptr_eq(&db)) {
+            return;
+        }
+        asked.push_back(db);
+        if self.running.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let makers = self.clone();
+        let begun = std::thread::Builder::new().name("columns".into()).spawn(move || makers.run());
+        // The thread before this one has ended, or is about to: it has
+        // said that it looks at nothing more.
+        *self.thread.lock().unwrap() = begun.ok();
+        if self.thread.lock().unwrap().is_none() {
+            self.running.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn run(&self) {
+        // Behind the threads that answer requests.
+        crate::fast::lower();
+        loop {
+            let db = {
+                let mut asked = self.asked.lock().unwrap();
+                match asked.pop_front().filter(|_| !self.stopping.load(Ordering::Relaxed)) {
+                    Some(db) => db,
+                    None => {
+                        self.running.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            };
+            let Some(db) = db.upgrade() else { continue };
+            match db.make_columns(&|| self.stopping.load(Ordering::Relaxed)) {
+                Ok(_) => self.failing.store(false, Ordering::Relaxed),
+                Err(_) if db.has_failed() => {}
+                // Said once: each scan asks again.
+                Err(_) if self.failing.swap(true, Ordering::Relaxed) => {}
+                Err(e) => eprintln!("database: {:?}: columns of its tables could not be kept, and its rows are read instead: {e}. This is tried again as scans ask for it, and not said again until it has worked", db.name()),
+            }
+        }
+    }
+
+    fn stop(&self) {
+        {
+            let _asked = self.asked.lock().unwrap();
+            self.stopping.store(true, Ordering::Relaxed);
+        }
+        let thread = self.thread.lock().unwrap().take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// How often the checkpointing thread looks at the databases while one
 /// of them has a checkpoint to wait for: what makes one due is then the
 /// passing of time.
@@ -207,6 +283,8 @@ struct Inner {
     stopping: Mutex<bool>,
     stir: Arc<Stir>,
     due: Arc<Due>,
+    #[cfg(feature = "cluster")]
+    makers: Arc<Makers>,
     /// Held while a database is restored from the archive: one at a
     /// time.
     recovering: Mutex<()>,
@@ -268,6 +346,11 @@ impl Inner {
         self.due.say();
         let stir = self.stir.clone();
         db.stir_with(Box::new(move || stir.say()));
+        #[cfg(feature = "cluster")]
+        {
+            let (makers, asks) = (self.makers.clone(), Arc::downgrade(&db));
+            db.make_columns_with(Box::new(move || makers.ask(asks.clone())));
+        }
         self.stir.say();
         db
     }
@@ -444,6 +527,8 @@ impl Engine {
             stopping: Mutex::new(false),
             stir: Arc::default(),
             due: Arc::new(Due { paused: AtomicBool::new(paused), ..Due::default() }),
+            #[cfg(feature = "cluster")]
+            makers: Arc::default(),
             recovering: Mutex::new(()),
             _lock: lock,
         });
@@ -1513,6 +1598,8 @@ impl Engine {
     /// Stops the engine's two threads. A merge under way gives up.
     fn stop_checkpointer(&mut self) {
         *self.inner.stopping.lock().unwrap() = true;
+        #[cfg(feature = "cluster")]
+        self.inner.makers.stop();
         // Each told with what it waits on held, so that it is either
         // before its look at `stopping` or already waiting.
         drop(self.inner.stir.said.lock().unwrap());

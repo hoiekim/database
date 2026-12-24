@@ -130,6 +130,10 @@ pub struct Options {
     /// no history's yet.
     #[cfg(feature = "cluster")]
     pub archive_read_only: bool,
+    /// The columns that scans of whole tables read are kept a second
+    /// time, apart from the rows (`columns.rs`).
+    #[cfg(feature = "cluster")]
+    pub columns: bool,
 }
 
 impl Default for Options {
@@ -148,6 +152,8 @@ impl Default for Options {
             layers: None,
             #[cfg(feature = "cluster")]
             archive_read_only: false,
+            #[cfg(feature = "cluster")]
+            columns: false,
         }
     }
 }
@@ -226,6 +232,10 @@ pub struct Database {
     /// Held while segments are merged beside the writers: one merge at
     /// a time, and none once the database is retired.
     merging: Mutex<()>,
+    /// Held while columns are made (`make_columns`): by one thread at a
+    /// time, and by none once the database is retired.
+    #[cfg(feature = "cluster")]
+    making: Mutex<()>,
     /// Merges made beside the writers and put in place; and merges
     /// dropped, because the segments they read had changed meanwhile.
     pub merges_beside: AtomicU64,
@@ -398,7 +408,11 @@ impl Database {
         let file = vfs.open(&making, true)?;
         #[cfg(feature = "cluster")]
         let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, true, None)?;
+        #[cfg(feature = "cluster")]
+        let page_cache = cache.clone();
         let store = Arc::new(Store::create(file, cache, store_id, uuid, options.limits)?);
+        #[cfg(feature = "cluster")]
+        Self::keep_columns(&store, &vfs, dir, name, page_cache, &options, None);
         let mut wal = Wal::create(vfs.clone(), dir, name, uuid, 1, 0, options.sync)?;
         if options.archive.is_some() {
             wal = wal.stamping(0);
@@ -442,8 +456,13 @@ impl Database {
         let taken_up = opened.is_some();
         #[cfg(feature = "cluster")]
         let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, false, opened)?;
+        #[cfg(feature = "cluster")]
+        let page_cache = cache.clone();
         let (store, meta, catalog_bytes, unchecked) = Store::open(file, cache, store_id, options.limits)?;
         let store = Arc::new(store);
+        // Before the log is replayed, which writes pages.
+        #[cfg(feature = "cluster")]
+        Self::keep_columns(&store, &vfs, dir, name, page_cache, &options, cached.as_ref().filter(|cached| cached.layered() == Some(meta.wal_gen)));
         if let Some(copy) = unchecked {
             // Not an error for a file this build checkpointed last: the
             // other copy is the same checkpoint, or the one before with
@@ -593,6 +612,84 @@ impl Database {
         }
         db.settle_logs(next_generation, false)?;
         Ok(db)
+    }
+
+    /// Has columns kept of a store's tables, where that is asked for.
+    /// `known`: the data file as the cache of the archive's pages, if
+    /// its last checkpoint is the one whose pages the archive holds:
+    /// the columns the archive keeps of those are then of this file's.
+    #[cfg(feature = "cluster")]
+    fn keep_columns(store: &Store, vfs: &Arc<dyn Vfs>, dir: &Path, name: &str, cache: Arc<PageCache>, options: &Options, known: Option<&Arc<crate::cached::Cached>>) {
+        if !options.columns || options.archive_read_only {
+            return;
+        }
+        let home = options.archive.clone().filter(|_| options.layers.is_some()).map(|archive| (archive, archive::history_name(name, &store.meta().uuid)));
+        let unread = known.filter(|_| home.is_some()).map(|cached| -> Box<dyn Fn() -> Result<Option<Arc<crate::layer::Pages>>> + Send + Sync> {
+            let cached = cached.clone();
+            Box::new(move || Ok(Some(cached.archive_pages()?)))
+        });
+        let columns = crate::columns::Columns::new(vfs.clone(), dir.join(format!("{name}.columns")), cache, store.id(), options.layers.clone(), home, unread);
+        store.keep_columns(Arc::new(columns));
+    }
+
+    /// Has `ask` called when a scan has found leaves that columns are to
+    /// be made of, for whoever calls `make_columns` then. Once, for as
+    /// long as the database is open.
+    #[cfg(feature = "cluster")]
+    pub fn make_columns_with(&self, ask: Box<dyn Fn() + Send + Sync>) {
+        if let Some(columns) = self.store.kept_columns() {
+            columns.ask_with(ask);
+        }
+    }
+
+    /// Makes columns of the leaves that scans have found due, and gives
+    /// them to the archive: `columns.rs`. Whether any were made. An
+    /// error is this server's disk's, or the archive's, and stops
+    /// nothing but this: the rows are read as before. Asked by `stop`
+    /// between one segment and the next whether to end.
+    #[cfg(feature = "cluster")]
+    pub fn make_columns(self: &Arc<Self>, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let Some(columns) = self.store.kept_columns() else { return Ok(false) };
+        let _one = held(&self.making);
+        // Gives way to a move, which ends the database here.
+        let stop = || stop() || self.has_failed() || self.held.load(Ordering::Relaxed);
+        let mut any = false;
+        for table in columns.wanting() {
+            // A version is held for as long as some are made, and not
+            // for all of a large table.
+            loop {
+                if stop() {
+                    return Ok(any);
+                }
+                let txn = self.begin_read();
+                let Some(table) = txn.snapshot.catalog.tables.values().find(|known| known.id == table) else {
+                    columns.forget_table(table);
+                    break;
+                };
+                let made = columns.make(&self.store, table, &stop)?;
+                drop(txn);
+                any |= made;
+                // Also what the archive refused the last time.
+                if columns.put_files(false, &stop)? {
+                    let _one = held(&self.checkpointing);
+                    // Of the checkpoint the archive's pages are of, and
+                    // only while that is this file's last.
+                    if !stop() && self.cached.get().is_some_and(|cached| cached.layered() == Some(self.store.meta().wal_gen)) {
+                        columns.put_map(0, &|| self.may_tidy())?;
+                    }
+                }
+                if !made {
+                    break;
+                }
+            }
+        }
+        Ok(any)
+    }
+
+    /// What is kept of its columns.
+    #[cfg(feature = "cluster")]
+    pub fn columns_kept(&self) -> Option<crate::columns::Kept> {
+        self.store.kept_columns().map(|columns| columns.kept())
     }
 
     /// The data file as the store is given it: itself, or where the
@@ -776,6 +873,8 @@ impl Database {
             merger: std::sync::OnceLock::new(),
             stirrer: std::sync::OnceLock::new(),
             merging: Mutex::new(()),
+            #[cfg(feature = "cluster")]
+            making: Mutex::new(()),
             merges_beside: AtomicU64::new(0),
             merges_dropped: AtomicU64::new(0),
             archiving,
@@ -829,6 +928,8 @@ impl Database {
         // data file: it gives up when it sees the database retired, and
         // must have, before the file can be another database's.
         drop(held(&self.merging));
+        #[cfg(feature = "cluster")]
+        drop(held(&self.making));
     }
 
     pub fn has_failed(&self) -> bool {
@@ -1523,6 +1624,9 @@ impl Database {
                         return Err(e.to_string());
                     }
                     self.base_due.store(false, Ordering::Relaxed);
+                    if let Some(columns) = self.store.kept_columns() {
+                        columns.checkpointed(generation, true, &|| self.may_tidy());
+                    }
                     // It needs the histories it carried on no more.
                     archive.end_parents(history, self.moment.load(Ordering::Relaxed));
                 }
@@ -1633,6 +1737,9 @@ impl Database {
                 // Put together as they pile up. What cannot be now is
                 // at the next checkpoint: the layers read as they are.
                 let _ = archive.merge_layers(history, meta.next_page, &|| self.may_tidy());
+                if let Some(columns) = self.store.kept_columns() {
+                    columns.checkpointed(meta.wal_gen, false, &|| self.may_tidy());
+                }
             }
         }
         if !keep.is_zero() && refused.is_none() && progress.chain == Chain::Next(generation) {
@@ -1989,29 +2096,14 @@ impl Pages for Recent<'_> {
     fn shared(&self) -> Option<&(dyn Pages + Sync)> {
         Some(self)
     }
+
     #[cfg(feature = "cluster")]
-    fn columns(&self) -> Option<&crate::columns::Kept> {
-        Some(&self.store.columns)
+    fn columns(&self) -> Option<&crate::columns::Columns> {
+        self.store.columns()
     }
 }
 
 impl ReadTxn {
-    /// PROTOTYPE.
-    #[cfg(feature = "cluster")]
-    pub fn build_columns(&self, table: &str, offsets: bool) {
-        let table = self.snapshot.catalog.table(table).expect("the table");
-        let kept = &self.db.store.columns;
-        if offsets { kept.build_offsets(&*self.db.store, table) } else { kept.build(&*self.db.store, table) }.unwrap();
-    }
-    #[cfg(feature = "cluster")]
-    pub fn kept_columns(&self) -> &crate::columns::Kept {
-        &self.db.store.columns
-    }
-    #[cfg(feature = "cluster")]
-    pub fn column_sizes(&self) -> Vec<(usize, usize)> {
-        self.db.store.columns.sizes()
-    }
-
     pub fn ctx(&self, deadline: Option<Instant>) -> Ctx<'_> {
         Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None }
     }

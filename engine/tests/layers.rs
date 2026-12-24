@@ -39,8 +39,8 @@ fn server(vfs: &MemVfs, dir: &str, pages: u64) -> Engine {
     Engine::open_with(Arc::new(vfs.clone()), Path::new(dir), layered(pages), None).expect("the engine starts")
 }
 
-fn archive_of(vfs: &MemVfs) -> Archive {
-    Archive::new(Arc::new(vfs.clone()), Path::new(ARCHIVE))
+fn archive_of(vfs: &MemVfs) -> Arc<Archive> {
+    Arc::new(Archive::new(Arc::new(vfs.clone()), Path::new(ARCHIVE)))
 }
 
 /// The histories the archive holds of `test` that have not ended.

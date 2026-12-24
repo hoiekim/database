@@ -167,6 +167,9 @@ pub struct Listing {
     /// it no more: two, of a shard that was split (`layer.rs`).
     #[cfg(feature = "cluster")]
     pub carried: Vec<String>,
+    /// Its files of columns (`columns.rs`), by name.
+    #[cfg(feature = "cluster")]
+    pub columns: Vec<String>,
 }
 
 impl Listing {
@@ -346,6 +349,8 @@ impl Archive {
                     listing.from = Some(from);
                 } else if let Some(child) = file.strip_prefix(crate::layer::CARRIED).filter(|child| parse_history(child).is_some()) {
                     listing.carried.push(child.to_string());
+                } else if file.starts_with(crate::columns::FILES) && !file.ends_with(WRITING) {
+                    listing.columns.push(file);
                 }
             }
         }

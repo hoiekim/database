@@ -276,8 +276,10 @@ impl Default for Limits {
 }
 
 pub struct Store {
+    /// The columns kept apart of its tables' rows, if any may be: told
+    /// of every page number that is free again or given out.
     #[cfg(feature = "cluster")]
-    pub columns: crate::columns::Kept,
+    columns: std::sync::OnceLock<Arc<crate::columns::Columns>>,
     id: u32,
     file: Arc<dyn File>,
     cache: Arc<PageCache>,
@@ -601,7 +603,7 @@ impl Store {
     fn assemble(file: Arc<dyn File>, cache: Arc<PageCache>, id: u32, meta: Meta, free: Vec<PageId>, chain_pages: Vec<PageId>, limits: Limits) -> Store {
         Store {
             #[cfg(feature = "cluster")]
-            columns: crate::columns::Kept::new(cache.clone(), id),
+            columns: std::sync::OnceLock::new(),
             id,
             file,
             cache,
@@ -741,6 +743,25 @@ impl Store {
         Ok(page)
     }
 
+    /// Keeps columns of this store's leaves from here on: said before
+    /// any page of it is written.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn keep_columns(&self, columns: Arc<crate::columns::Columns>) {
+        let _ = self.columns.set(columns);
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn kept_columns(&self) -> Option<&Arc<crate::columns::Columns>> {
+        self.columns.get()
+    }
+
+    #[cfg(feature = "cluster")]
+    fn forget_columns(&self, id: PageId) {
+        if let Some(columns) = self.columns.get() {
+            columns.forget(id);
+        }
+    }
+
     fn take_page(&self, lent: bool) -> PageId {
         let mut alloc = self.alloc.lock().unwrap();
         let id = match alloc.free.pop() {
@@ -756,7 +777,7 @@ impl Store {
             }
         };
         #[cfg(feature = "cluster")]
-        self.columns.forget(id);
+        self.forget_columns(id);
         alloc.young.insert(id);
         if lent {
             alloc.lent.insert(id);
@@ -913,6 +934,8 @@ impl Store {
         }
         self.count_mem(&mem, false);
         for id in &released {
+            #[cfg(feature = "cluster")]
+            self.forget_columns(*id);
             self.cache.remove(self.id, *id);
         }
         // A page still being written out waits until it has been: given
@@ -1225,9 +1248,10 @@ impl Pages for Store {
     fn page(&self, id: PageId) -> Result<Page> {
         self.read(id)
     }
+
     #[cfg(feature = "cluster")]
-    fn columns(&self) -> Option<&crate::columns::Kept> {
-        Some(&self.columns)
+    fn columns(&self) -> Option<&crate::columns::Columns> {
+        self.columns.get().map(|columns| &**columns)
     }
 }
 
