@@ -1452,6 +1452,7 @@ as (empty: the database's owner). A part is a `u8` tag and:
 | 2 | Tables | `ddl bytes, key opt(varint), map varint`: a `Ddl` request, the shard key of a table it makes, and the map's version from then on |
 | 3 | Roles | a `u8` and: 1 `name str, secret bytes, if_not_exists bool`; 2 `name str, if_exists bool`; 3 `name str, secret bytes`; 4 grant and 5 revoke `role str, table opt(str), rights u8` |
 | 4 | Sealed | `ticket bytes`: the requests a transaction left on this shard by `Seal` |
+| 5 | Of | `bits u8, part bytes`: the part (any of the others), for a shard that holds the keys of `bits` low bits of its number by the sender's map. A shard that holds another number of bits answers `No` with `WrongShard` at step 0: it was split, or merged, since the map was read |
 
 The shard's **word**, the answer to `Run`, is a `u8` tag and:
 

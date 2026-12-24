@@ -81,6 +81,13 @@ pub(crate) enum Part {
     /// which the shard keeps under this ticket (`Shard::Seal`): run
     /// again, each must answer as it did.
     Sealed(Vec<u8>),
+    /// `part`, for the shard that holds the keys of `bits` low bits of
+    /// its number, as the map it was made by says: a shard that holds
+    /// another number of bits refuses it (`ErrorCode::WrongShard`). A
+    /// statement for every shard, sent by a map from before a split, is
+    /// so refused by the shard that was split, rather than run on half
+    /// of the rows it was for; its sender reads the map again.
+    Of { bits: u8, part: Box<Part> },
 }
 
 /// A change to a database's roles, as each shard makes it. A password
@@ -134,6 +141,11 @@ impl Part {
             Part::Sealed(ticket) => {
                 w.u8(4);
                 w.bytes(ticket);
+            }
+            Part::Of { bits, part } => {
+                w.u8(5);
+                w.u8(*bits);
+                w.bytes(&part.encode());
             }
             Part::Roles(change) => {
                 w.u8(3);
@@ -208,6 +220,13 @@ impl Part {
                 _ => return Err(malformed("an unknown change to the roles")),
             }),
             4 => Part::Sealed(r.bytes()?.to_vec()),
+            5 => {
+                let bits = r.u8()?;
+                match Part::decode(r.bytes()?)? {
+                    Part::Of { .. } => return Err(malformed("a part for a shard of a part for a shard")),
+                    part => Part::Of { bits, part: Box::new(part) },
+                }
+            }
             _ => return Err(malformed("an unknown kind of part")),
         };
         r.finish()?;
@@ -217,7 +236,24 @@ impl Part {
     /// Whether the part changes what every statement rests on: the
     /// tables or the roles. It then runs with nothing else in flight.
     pub fn changes_all(&self) -> bool {
-        matches!(self, Part::Tables { .. } | Part::Roles(_))
+        matches!(self.inner(), Part::Tables { .. } | Part::Roles(_))
+    }
+
+    /// What the part asks, for whichever shard it is.
+    pub fn inner(&self) -> &Part {
+        match self {
+            Part::Of { part, .. } => part,
+            part => part,
+        }
+    }
+
+    /// The part for shard `shard` of a database whose shards hold `bits`
+    /// low bits each: `Of`, where the map says so.
+    pub fn of(self, bits: &[u8], shard: u32) -> Part {
+        match bits.get(shard as usize) {
+            Some(bits) => Part::Of { bits: *bits, part: Box::new(self) },
+            None => self,
+        }
     }
 }
 
@@ -675,7 +711,8 @@ fn sums_met(entry: &Entry, words: &[Word]) -> DbResult<Option<(u32, u64, u64)>> 
     // By the statement's number: what it had to affect, and what it did.
     let mut sums: std::collections::BTreeMap<u32, (u64, u64)> = std::collections::BTreeMap::new();
     for ((_, _, part), word) in entry.parts.iter().zip(words) {
-        let (Part::Statements(steps), Word::Yes(answers)) = (Part::decode(part)?, word) else { continue };
+        let part = Part::decode(part)?;
+        let (Part::Statements(steps), Word::Yes(answers)) = (part.inner(), word) else { continue };
         for (step, answer) in steps.iter().zip(answers) {
             let (true, Some(expected)) = (step.summed, step.expect) else { continue };
             let affected = match answer.first() {
@@ -753,7 +790,7 @@ const RUNS: usize = 8;
 fn answered(words: Vec<Word>, parts: &[(u32, Part)]) -> DbResult<Vec<Vec<Vec<Response>>>> {
     let mut answers = Vec::new();
     for (word, (_, part)) in words.into_iter().zip(parts) {
-        match (word, part) {
+        match (word, part.inner()) {
             (Word::Yes(answer), _) => answers.push(answer),
             // Another server finished the entry before this one had the
             // shard's word. A part whose statements answer nothing but

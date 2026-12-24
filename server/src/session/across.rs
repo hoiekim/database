@@ -188,6 +188,51 @@ fn for_shard(known: &Sharded, statement: &Request, shard: u32) -> Request {
     mine.map_or_else(|| statement.clone(), |mine| with_statement(statement, mine))
 }
 
+/// Asks shard `name` a query as `role`, of a shard that holds the keys
+/// of `bits` low bits of its number, as the asker's map says. On the
+/// connection that ran the query, the shard is then asked which bits it
+/// holds: a shard split since holds more, and so only some of the rows
+/// the query was for, and the answer is refused as a statement by a key
+/// that is not the shard's would be (`ErrorCode::WrongShard`), for the
+/// asker to read the map again. One connection is to one database: a
+/// shard that is split, or moves, closes its connections, and the query
+/// is then asked again.
+async fn read_held(state: &Arc<crate::State>, name: &str, role: &str, query: Request, bits: u8) -> DbResult<Vec<Response>> {
+    let cluster = state.cluster.as_ref().expect("a sharded database is in a cluster");
+    let as_role = |request: Request| Request::Shard(Shard::As { role: role.to_string(), request: Box::new(request) });
+    let mut last = None;
+    for attempt in 0..5u32 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+        }
+        let asked = async {
+            let mut kept = cluster.peers.keep(state, name).await?;
+            let answer = kept.ask(as_role(query.clone()), 1).await?;
+            let said = kept.ask(as_role(Request::Shard(Shard::Map)), 1).await?;
+            kept.settled();
+            Ok::<_, DbError>((answer, said))
+        };
+        match asked.await {
+            Ok((answer, said)) => {
+                let held = match said.first() {
+                    Some(Response::Text(text)) => text.lines().find_map(|line| line.strip_prefix("shards ")).and_then(|held| held.parse::<u8>().ok()),
+                    _ => None,
+                };
+                if held != Some(bits) {
+                    return Err(DbError::new(ErrorCode::WrongShard, format!("{name:?} holds the keys of {held:?} low bits, where the map that sent it a query has {bits}: the map changed")));
+                }
+                return Ok(answer);
+            }
+            Err(e) if matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection) => {
+                cluster.peers.forget(name);
+                last = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("asked at least once"))
+}
+
 fn reads_another_shard() -> DbError {
     DbError::invalid("the statement reads rows of another shard than the one its own rows are in: read them in a statement of their own, in the same transaction")
 }
@@ -443,7 +488,10 @@ impl Session {
             .into_iter()
             .map(|(shard, mut steps)| {
                 steps.sort_by_key(|step| step.n);
-                (shard, Part::Statements(steps))
+                // For the shard as this map has it: a shard split since
+                // refuses it, and the statement is sent again by the
+                // map as it is then.
+                (shard, Part::Statements(steps).of(&known.map.bits, shard))
             })
             .collect();
         Ok((parts, merges))
@@ -487,7 +535,7 @@ impl Session {
         // Which statements each part holds, to find their answers by.
         let held: Vec<Vec<u32>> = parts
             .iter()
-            .map(|(_, part)| match part {
+            .map(|(_, part)| match part.inner() {
                 Part::Statements(steps) => steps.iter().map(|step| step.n).collect(),
                 _ => Vec::new(),
             })
@@ -517,9 +565,9 @@ impl Session {
         let mut asked = tokio::task::JoinSet::new();
         for shard in Self::shards_of(known, route) {
             let (state, name, role, each) = (self.state.clone(), shard_name(&self.name, shard), self.role_name(), for_shard(known, &each, shard));
+            let bits = known.map.bits.get(shard as usize).copied().unwrap_or_default();
             asked.spawn(async move {
-                let request = Request::Shard(Shard::As { role, request: Box::new(each) });
-                let answer = state.cluster.as_ref().expect("a sharded database is in a cluster").peers.ask(&state, &name, &request, 1).await;
+                let answer = read_held(&state, &name, &role, each, bits).await;
                 (shard, answer)
             });
         }
@@ -538,7 +586,7 @@ impl Session {
     /// the order.
     async fn change_tables(&mut self, ddl: Ddl, key: Option<u32>) -> DbResult<Vec<Response>> {
         let known = self.known(false).await?;
-        let parts = (0..known.map.bits.len() as u32).map(|shard| (shard, Part::Tables { ddl: ddl.clone(), key, map: 0 })).collect();
+        let parts = (0..known.map.bits.len() as u32).map(|shard| (shard, Part::Tables { ddl: ddl.clone(), key, map: 0 }.of(&known.map.bits, shard))).collect();
         let outcome = order::across(&self.state, &self.name, &self.role_name(), parts).await?;
         // Whatever came of it, the map this server keeps may be behind.
         self.known(true).await?;
@@ -563,7 +611,7 @@ impl Session {
             _ => unreachable!("only a change to the roles comes here"),
         };
         let known = self.known(false).await?;
-        let parts = (0..known.map.bits.len() as u32).map(|shard| (shard, Part::Roles(change.clone()))).collect();
+        let parts = (0..known.map.bits.len() as u32).map(|shard| (shard, Part::Roles(change.clone()).of(&known.map.bits, shard))).collect();
         match order::across(&self.state, &self.name, "", parts).await? {
             Outcome::Committed(_) => {}
             Outcome::Refused(e) => return Err(e),

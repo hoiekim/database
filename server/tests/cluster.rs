@@ -2630,6 +2630,43 @@ async fn what_a_merge_costs() -> DbResult<()> {
     Ok(())
 }
 
+// R-O32. A server that answers for a sharded database with a map from
+// before a split reads and writes every shard as the map is now: a
+// statement for every shard is not run on half of its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_for_every_shard_by_a_map_from_before_a_split_reaches_every_row() -> DbResult<()> {
+    let shared = Shared::new();
+    let servers = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 1).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    shop.insert((1..=200i64).fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("a".into())]))).await?;
+    // Each server answers for the database with the map of one shard,
+    // and keeps it.
+    let through: Vec<Client> = {
+        let mut through = Vec::new();
+        for server in &servers {
+            let client = Client::connect_url(&format!("database://shop:{PASSWORD}@127.0.0.1:{}", server.port)).await?;
+            assert_eq!(client.query(Query::table("notes").whole().select("n", count())).await?.one()?.get::<i64>("n")?, 200);
+            through.push(client);
+        }
+        through
+    };
+    administrator.admin().shard_database("shop", 4, &[]).await?;
+    // Every row changed by one server, and counted by the other, each by
+    // the map it kept.
+    let changed = again(false, || through[0].update(Update::table("notes").whole().set("body", "b"))).await?;
+    assert_eq!(changed.affected(), 200, "changed by a map from before the split");
+    let counted = again(true, || through[1].query(Query::table("notes").whole().select("n", count()))).await?;
+    assert_eq!(counted.one()?.get::<i64>("n")?, 200, "counted by a map from before the split");
+    let bodies = column::<String>(&again(true, || through[1].query(Query::table("notes").whole())).await?, "body");
+    assert_eq!((bodies.len(), bodies.iter().filter(|body| *body == "b").count()), (200, 200));
+    drop(servers);
+    Ok(())
+}
+
 // R-O29. A database made sharded where it is under the name of a
 // sharded database that was dropped has shards under the names the
 // dropped one's records still hold: each is given a record after those,

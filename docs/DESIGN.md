@@ -2353,6 +2353,20 @@ to the shards: a shard that was split is a database begun again under
 its name, and a write sent on a connection to the one before would be
 answered that the connection broke, as if it might have run.
 
+A statement for every shard names no key a shard could refuse, and by
+a map from before a split would reach the shard that was split, now one
+half, and not the other: a count would count half of its rows, and an
+update change half. So a server that answers for the database sends
+each shard's part of an entry of the order for the bits its map gives
+that shard (`Part::Of`), and a shard that holds another number of bits
+votes no, `WrongShard` (`run_part`), which aborts the entry; a change
+to the tables or the roles goes so too. A query for several shards is
+asked of each on a connection of its own, which is then asked which
+bits the shard holds (`read_held`): a connection is to one database,
+and a shard split or moved since closes it, so the answer is of the
+database that ran the query. Either way the server reads the map again
+and sends the statement once more by it.
+
 A log file is read while it is written: a read ends where the file
 ended when the read began, and once the next file is begun, nothing
 more is written to it, so it is read once more before the next

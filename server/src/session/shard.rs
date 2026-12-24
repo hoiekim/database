@@ -99,6 +99,13 @@ fn sent(statement: &Request, bytes: usize) -> DbResult<Stmt> {
 /// statement that failed.
 fn run_part(txn: &mut WriteTxn, part: &Part, sealed: Option<&std::sync::Mutex<Sealed>>, position: u64, time: i64, deadline: Option<Instant>) -> Result<Vec<Vec<Response>>, (u32, DbError)> {
     match part {
+        Part::Of { bits, part } => {
+            let shard = txn.raw().map_err(|e| (0, into_db(e)))?.catalog.shard.clone();
+            if shard.bits != *bits {
+                return Err((0, DbError::new(ErrorCode::WrongShard, format!("shard {} holds the keys of {} low bits, and was sent a part for one of {bits}, by version {} of the map: the map changed", shard.number, shard.bits, shard.map))));
+            }
+            run_part(txn, part, sealed, position, time, deadline)
+        }
         // The requests of a transaction that ran here, each to answer
         // as it did: its client has the answers already.
         Part::Sealed(_) => match sealed {
