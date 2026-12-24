@@ -90,8 +90,11 @@ pub(crate) async fn split(state: &Arc<State>, database: &str, number: u32, bits:
 /// for it first, by a client its map sent there, has taken it up, which
 /// serves as well.
 async fn take_up(state: &Arc<State>, name: &str) -> DbResult<()> {
-    let Err(e) = cluster::attach(state, name, false, false).await else { return Ok(()) };
     let cluster = state.cluster.as_ref().unwrap();
+    let Err(e) = cluster::attach(state, name, false, false).await else {
+        cluster.made_here(name);
+        return Ok(());
+    };
     let elsewhere = cluster.catalog.read(name).map_err(cluster::io_error)?.is_some_and(|now| !now.node.is_empty() && now.node != cluster.node);
     if elsewhere {
         return Ok(());
@@ -426,6 +429,15 @@ pub(crate) fn finish_split(cluster: &cluster::Cluster, database: &str) -> DbResu
         }
         for (number, history) in &record.split {
             let half = shard_name(database, *number);
+            // A shard that a merge made one with its sibling: its record
+            // says it was dropped, and its name answers that it is no
+            // shard of the map (`cluster::admit`).
+            if history.is_empty() {
+                if let Some(now) = cluster.catalog.read(&half).map_err(cluster::io_error)? {
+                    let _ = cluster.catalog.swap(&half, now.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(cluster::io_error)?;
+                }
+                continue;
+            }
             // The newest record of the name, also one that says it was
             // dropped: a database of this name before, sharded, leaves
             // its shards' names so, and the record written is the one
@@ -477,6 +489,11 @@ fn catch_up_to_the_hold(state: &Arc<State>, name: &str, history: &str, position:
 /// (`GIVEN_AT_ONCE`). Returns how many commits it gave, and moves
 /// `position` on past the last.
 fn catch_up(state: &Arc<State>, name: &str, history: &str, position: &mut (u64, u64), halves: &[Arc<database_engine::db::Database>]) -> DbResult<usize> {
+    catch_up_with(state, name, history, position, halves, &mut |tx, changes| tx.replay_held(changes))
+}
+
+/// `catch_up`, with each commit given to each of `into` by `replay`.
+fn catch_up_with(state: &Arc<State>, name: &str, history: &str, position: &mut (u64, u64), into: &[Arc<database_engine::db::Database>], replay: &mut dyn FnMut(&mut database_engine::write::Tx, &[u8]) -> database_engine::error::Result<()>) -> DbResult<usize> {
     let (mut given, mut batch, mut bytes) = (0, 0, 0);
     let mut txns = Vec::new();
     let (generation, end) = *position;
@@ -484,10 +501,10 @@ fn catch_up(state: &Arc<State>, name: &str, history: &str, position: &mut (u64, 
         .engine
         .read_log_since(name, history, generation, end, &mut |at, commit| {
             if txns.is_empty() {
-                txns = halves.iter().map(|half| half.begin_write(state.config.lock_wait, false)).collect::<database_engine::error::Result<_>>()?;
+                txns = into.iter().map(|db| db.begin_write(state.config.lock_wait, false)).collect::<database_engine::error::Result<_>>()?;
             }
             for txn in &mut txns {
-                txn.raw()?.replay_held(commit.changes)?;
+                replay(txn.raw()?, commit.changes)?;
             }
             (batch, bytes) = (batch + 1, bytes + commit.changes.len());
             if batch >= GIVEN_AT_ONCE.0 || bytes >= GIVEN_AT_ONCE.1 {
@@ -505,6 +522,209 @@ fn catch_up(state: &Arc<State>, name: &str, history: &str, position: &mut (u64, 
         txn.commit().map_err(|e| e.into_db())?;
     }
     Ok(given)
+}
+
+/// How many rows of the shard merged in a transaction of the merged
+/// shard takes.
+const TAKEN_AT_A_TIME: usize = 2_000;
+
+/// Merges the last shard of the sharded database `database`, number
+/// `last` of `bits` bits, into its sibling, the shard of the same bits
+/// whose number differs from it in its highest bit alone: the split of
+/// that one undone (`docs/SCALING.md`, section 7). Both are on this
+/// server. The shard they become is taken up here, under the sibling's
+/// number. Nothing is done if the map is no longer so.
+pub(crate) async fn merge(state: &Arc<State>, database: &str, last: u32, bits: u8) -> DbResult<bool> {
+    let cluster = state.cluster.as_ref().expect("a server of a cluster");
+    if bits == 0 || last != (last & ((1u32 << bits) - 1)) || last < 1 << (bits - 1) {
+        return Ok(false);
+    }
+    let sibling = last - (1 << (bits - 1));
+    let (kept, gone) = (shard_name(database, sibling), shard_name(database, last));
+    {
+        let _first = cluster.turn(&kept).await;
+        let _second = cluster.turn(&gone).await;
+        let (work, database, handle) = (state.clone(), database.to_string(), tokio::runtime::Handle::current());
+        if !cluster::blocking(move || merge_here(&work, &handle, &database, last, bits)).await?? {
+            return Ok(false);
+        }
+    }
+    take_up(state, &kept).await?;
+    Ok(true)
+}
+
+/// Whether the order of `database` holds an entry that touches one of
+/// `shards`: one that some shard it touched may not have the outcome of.
+fn in_order(state: &Arc<State>, handle: &tokio::runtime::Handle, database: &str, shards: [u32; 2]) -> DbResult<bool> {
+    use database_protocol::message::{Request, Response};
+    use database_protocol::query::{KeyRange, Query};
+    let cluster = state.cluster.as_ref().unwrap();
+    for shard in shards {
+        let asked = Request::Query(Query::table("ran").range(KeyRange::eq([i64::from(shard)])).limit(1).columns(["position"]));
+        match handle.block_on(cluster.peers.ask(state, &order_name(database), &asked, 1))?.pop() {
+            Some(Response::Rows { set, .. }) if set.rows.is_empty() => {}
+            Some(Response::Rows { .. }) => return Ok(true),
+            other => return Err(DbError::new(ErrorCode::Internal, format!("the order of {database:?} answered {other:?}"))),
+        }
+    }
+    Ok(false)
+}
+
+/// `merge`, but for taking the shard up.
+fn merge_here(state: &Arc<State>, handle: &tokio::runtime::Handle, database: &str, last: u32, bits: u8) -> DbResult<bool> {
+    let cluster = state.cluster.as_ref().unwrap();
+    let engine = &state.engine;
+    let record = cluster.catalog.read(database).map_err(cluster::io_error)?.filter(Record::sharded).ok_or_else(|| DbError::not_found(format!("no sharded database {database:?}")))?;
+    let sibling = last - (1 << (bits - 1));
+    if record.shards.len() != last as usize + 1 || record.shards[last as usize] != bits || record.shards[sibling as usize] != bits {
+        return Ok(false);
+    }
+    let (kept_name, gone_name) = (shard_name(database, sibling), shard_name(database, last));
+    let here = |name: &str| engine.database(name).map_err(|_| DbError::new(ErrorCode::Unavailable, format!("{name:?} is not on this server")));
+    let (kept, gone) = (here(&kept_name)?, here(&gone_name)?);
+    let history_of = |name: &str| engine.history_of(name).ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("{name:?} has no history in the archive")));
+    let (kept_history, gone_history) = (history_of(&kept_name)?, history_of(&gone_name)?);
+    let (_keeping, _keeping_gone) = (Keeping::new(&kept), Keeping::new(&gone));
+    let layered = |db: &Arc<database_engine::db::Database>, name: &str| db.checkpoint_layered().map_err(|e| e.into_db())?.ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("the archive does not hold the pages of {name:?}'s last checkpoint: it is merged once it does")));
+    let (kept_at, gone_at) = (layered(&kept, &kept_name)?, layered(&gone, &gone_name)?);
+    // Made under numbers no shard has while `last` is the last: the one
+    // a split of `last` would make, and the one after it.
+    let (local, copy_name) = (shard_name(database, last + (1 << (bits - 1))), shard_name(database, last + (1 << bits)));
+    let mut made: Option<Arc<database_engine::db::Database>> = None;
+    let outcome = (|| {
+        for name in [&local, &copy_name] {
+            if let Ok(left) = engine.database(name) {
+                engine.abandon_database(&left).map_err(|e| e.into_db())?;
+            }
+        }
+        let take_up_at = |history: &str, name: &str, at: u64| -> DbResult<Arc<database_engine::db::Database>> {
+            if !engine.take_up_at(history, name, at).map_err(|e| e.into_db())? {
+                return Err(DbError::new(ErrorCode::Unavailable, format!("the archive does not hold the pages of {name:?} as of log file {at}")));
+            }
+            engine.database(name).map_err(|e| e.into_db())
+        };
+        // The sibling as of its checkpoint, told it is the shard of
+        // fewer bits: so it holds the keys of both.
+        let merged = take_up_at(&kept_history, &local, kept_at)?;
+        made = Some(merged.clone());
+        let mut txn = merged.begin_write(state.config.lock_wait, false).map_err(|e| e.into_db())?;
+        txn.raw().map_err(|e| e.into_db())?.set_shard(sibling, bits - 1);
+        txn.commit().map_err(|e| e.into_db())?;
+        // And the rows of the last as of its own, a transaction at a time.
+        let copy = take_up_at(&gone_history, &copy_name, gone_at)?;
+        let mut votes: std::collections::BTreeMap<u64, Vec<u8>> = copy.shard().votes.iter().map(|(position, vote)| (*position, vote.writes.clone())).collect();
+        let taken = (|| {
+            let read = copy.begin_read();
+            let mut from = HashMap::new();
+            loop {
+                let mut txn = merged.begin_write(state.config.lock_wait, false).map_err(|e| e.into_db())?;
+                let taken = txn.raw().map_err(|e| e.into_db())?.take_rows(&read, TAKEN_AT_A_TIME, &mut from).map_err(|e| e.into_db())?;
+                txn.commit().map_err(|e| e.into_db())?;
+                if taken == 0 {
+                    return Ok::<(), DbError>(());
+                }
+            }
+        })();
+        let _ = engine.abandon_database(&copy);
+        taken?;
+        // What each committed since, while they go on committing.
+        let into = std::slice::from_ref(&merged);
+        let (mut kept_position, mut gone_position) = ((kept_at, 0u64), (gone_at, 0u64));
+        let mut round = |votes: &mut std::collections::BTreeMap<u64, Vec<u8>>| -> DbResult<usize> {
+            let given = catch_up_with(state, &kept_name, &kept_history, &mut kept_position, into, &mut |tx, changes| tx.replay_merged(changes))?;
+            Ok(given + catch_up_with(state, &gone_name, &gone_history, &mut gone_position, into, &mut |tx, changes| tx.replay_other(changes, votes))?)
+        };
+        let mut to_the_hold = |votes: &mut std::collections::BTreeMap<u64, Vec<u8>>| -> DbResult<()> {
+            let mut before = usize::MAX;
+            loop {
+                let given = round(votes)?;
+                if given < LEFT_FOR_THE_HOLD || given >= before {
+                    return Ok(());
+                }
+                before = given;
+            }
+        };
+        to_the_hold(&mut votes)?;
+        for db in [&kept, &gone, &merged] {
+            db.checkpoint().map_err(|e| e.into_db())?;
+        }
+        to_the_hold(&mut votes)?;
+        // Held, with no transaction across shards that touched either
+        // in the order: a shard of such an entry could ask either of
+        // them for its outcome, and the last answers nothing from here on.
+        let began = Instant::now();
+        let unsettled = || !kept.shard().votes.is_empty() || !gone.shard().votes.is_empty();
+        let versions = loop {
+            if began.elapsed() > VOTES_WAIT {
+                return Err(DbError::new(ErrorCode::LockTimeout, format!("{kept_name:?} and {gone_name:?} had transactions across shards in their database's order for {VOTES_WAIT:?}: they are merged when they have none")));
+            }
+            if unsettled() || in_order(state, handle, database, [sibling, last])? {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let first = kept.hold(state.config.lock_wait).map_err(|e| e.into_db())?;
+            let second = match gone.hold(state.config.lock_wait) {
+                Ok(version) => version,
+                Err(e) => {
+                    kept.release();
+                    return Err(e.into_db());
+                }
+            };
+            if !unsettled() && !in_order(state, handle, database, [sibling, last])? {
+                break (first, second);
+            }
+            kept.release();
+            gone.release();
+        };
+        let held = (|| {
+            round(&mut votes)?;
+            kept.settle(versions.0).map_err(|e| e.into_db())?;
+            gone.settle(versions.1).map_err(|e| e.into_db())?;
+            let history = engine.detach_database(&merged, false).map_err(|e| e.into_db())?;
+            let dropping = made.take().expect("made above");
+            std::thread::spawn(move || drop(dropping));
+            // Nobody is answered from either from here on.
+            cluster.depose(&kept_name);
+            cluster.depose(&gone_name);
+            // The merge: the database's record, with the sibling's bits one
+            // fewer and the last shard gone, and what the records of the
+            // two are to say (`finish_split`).
+            let mut shards = record.shards.clone();
+            shards.truncate(last as usize);
+            shards[sibling as usize] = bits - 1;
+            let merge = Record { epoch: record.epoch + 1, shards, map: record.map + 1, split: vec![(sibling, history), (last, String::new())], ..record.clone() };
+            if !cluster.catalog.swap(database, record.epoch, &merge).map_err(cluster::io_error)? {
+                return Err(DbError::new(ErrorCode::Unavailable, format!("sharded database {database:?} changed while {gone_name:?} was being merged: try again")));
+            }
+            Ok(())
+        })();
+        if let Err(e) = held {
+            cluster.undepose(&kept_name);
+            cluster.undepose(&gone_name);
+            kept.release();
+            gone.release();
+            return Err(e);
+        }
+        Ok(())
+    })();
+    if let Err(e) = outcome {
+        if let Some(merged) = made {
+            let _ = engine.abandon_database(&merged);
+        }
+        return Err(e);
+    }
+    // The records first, while nobody is answered from either here: a
+    // greeting for the last shard then finds it is no shard of the map,
+    // and one for the sibling finds the merged shard to take up.
+    let finished = finish_split(cluster, database);
+    // Both files go: what they hold is in the merged shard. The sibling's
+    // history it carries on; the last's is carried on by nobody, and
+    // goes from the archive as a dropped database's does.
+    cluster::let_go_held(state, &kept_name);
+    cluster::let_go_held(state, &gone_name);
+    let _ = engine.end_history_named(&gone_history);
+    finished?;
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -120,7 +120,12 @@ async fn sleeping(state: &Arc<State>, name: &str) -> DbResult<Option<(Arc<databa
     let Some(archive) = state.engine.shared_archive() else { return Ok(None) };
     let (catalog, wanted) = (cluster.catalog.clone(), name.to_string());
     let record = crate::cluster::blocking(move || catalog.read(&wanted)).await?.map_err(crate::cluster::io_error)?;
-    Ok(record.filter(|record| !record.loaded && !record.dropped && !record.sharded() && !record.history.is_empty()).map(|record| (archive, record)))
+    // One whose record names a server is not asleep but given to it:
+    // through the archive, or by its log, whose last commits only the
+    // servers that keep it have, and which the archive's pages would
+    // answer without. That server is asked. No server has one let go of
+    // for want of use.
+    Ok(record.filter(|record| !record.loaded && record.node.is_empty() && !record.dropped && !record.sharded() && !record.history.is_empty()).map(|record| (archive, record)))
 }
 
 /// The shard map and the tables of the shard `name`, as `role` is told

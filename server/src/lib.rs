@@ -262,6 +262,29 @@ pub struct ClusterConfig {
     /// and what it says it answers is nothing.
     #[cfg(feature = "cluster")]
     pub balance: Duration,
+    /// A shard of a sharded database that holds this many bytes or more
+    /// is split, at this server's looks (`balance`); and two that each
+    /// hold a quarter of it or less, and commit a quarter of
+    /// `split_commits` or less, are merged. Zero: never by its size.
+    #[cfg(feature = "cluster")]
+    pub split_bytes: u64,
+    /// A shard that commits this many transactions a second or more is
+    /// split, as for `split_bytes`. Zero: never by its commits.
+    #[cfg(feature = "cluster")]
+    pub split_commits: u64,
+    /// A server that answers fewer requests a second than this gives no
+    /// database away for having more to do than another (200). Not an
+    /// operator's setting: a test of placement sets it low, so that what
+    /// it checks does not hang on how fast the machine answers.
+    #[cfg(feature = "cluster")]
+    pub worth_balancing: u64,
+    /// How long a server waits, once the record gives it a database it
+    /// is to take over from the copy of its log it kept (moved to it by
+    /// its log, or its server lost), before it takes it up: none. Not an
+    /// operator's setting: a test holds that moment open, to show what is
+    /// answered meanwhile.
+    #[cfg(feature = "cluster")]
+    pub hold_take_up: Duration,
     /// The zone this server is in, as the cluster tells servers apart
     /// by what they fail with (a building, a rack, a cloud's zone): the
     /// copies of a part's log go to as many zones as there are, up to
@@ -292,6 +315,14 @@ impl ClusterConfig {
             copies: 3,
             #[cfg(feature = "cluster")]
             balance: Duration::from_secs(5),
+            #[cfg(feature = "cluster")]
+            split_bytes: 1 << 30,
+            #[cfg(feature = "cluster")]
+            split_commits: 5_000,
+            #[cfg(feature = "cluster")]
+            worth_balancing: 200,
+            #[cfg(feature = "cluster")]
+            hold_take_up: Duration::ZERO,
             #[cfg(feature = "cluster")]
             zone: String::new(),
             #[cfg(feature = "cluster")]
@@ -842,6 +873,14 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
+        // Dropped without `stop`: a commit, or a split or merge the
+        // server began by itself, that waits for its log to be kept on
+        // followers is refused rather than left waiting on servers gone
+        // with this one. After `stop`, what it had is let go already.
+        #[cfg(feature = "cluster")]
+        if let Some(cluster) = &self.state.cluster {
+            cluster.following.abandon();
+        }
     }
 }
 

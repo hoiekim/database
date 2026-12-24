@@ -41,6 +41,9 @@ pub struct Faults {
     /// How long a write of what a server says of itself takes, in
     /// milliseconds.
     pub slow_nodes: AtomicU64,
+    /// How long a write of anything under the archive takes, in
+    /// milliseconds: an archive that is behind what was committed.
+    pub slow_archive: AtomicU64,
     /// Uploads begun and neither completed nor given up.
     pub uploads: AtomicUsize,
     /// Requests answered, ever.
@@ -214,6 +217,10 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
         let key = decode(path.trim_start_matches('/').split_once('/').map_or("", |(_, key)| key));
         let slow = faults.slow_nodes.load(Ordering::Relaxed);
         if slow > 0 && method == "PUT" && key.contains("/nodes/") {
+            std::thread::sleep(std::time::Duration::from_millis(slow));
+        }
+        let slow = faults.slow_archive.load(Ordering::Relaxed);
+        if slow > 0 && matches!(method.as_str(), "PUT" | "POST") && key.contains("/archive/") {
             std::thread::sleep(std::time::Duration::from_millis(slow));
         }
         let mut held = held.lock().unwrap();
