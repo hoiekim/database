@@ -662,6 +662,11 @@ impl Database {
                     vfs.rename(&copy, &wal::wal_path(dir, name, generation))?;
                     generation += 1;
                 }
+                // A file that is nowhere, with a later one after it, held
+                // commits that would be passed over.
+                if let Some(later) = local.iter().chain(&listing.logs).filter(|later| **later > generation).min() {
+                    return Err(Error::corrupt(format!("the data file of database {name:?} is to be filled again from {history}, and log file {generation} of it is neither here nor in the archive, where log file {later} follows it")));
+                }
                 wal::remove_logs(vfs, dir, name, |g| g < pages.generation)?;
                 vfs.sync_dir(dir)?;
                 cached.set_layered(pages.generation)?;
