@@ -1123,7 +1123,9 @@ async fn what_a_cluster_costs() -> DbResult<()> {
 // wherever its database was when it was made.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<()> {
-    let _measuring = LOAD.read().await;
+    // Counted to the database, as fast as the servers answer: alone
+    // among the tests that load the machine or are timed by it.
+    let _measuring = LOAD.write().await;
     let mut shared = Shared::new();
     shared.balance = Duration::from_millis(250);
     let first = shared.node(Duration::ZERO).await;
@@ -2050,7 +2052,8 @@ async fn a_client_whose_map_is_from_before_a_split_reaches_the_rows_it_names() -
 
 /// Held for reading by the tests of how databases are given for the load
 /// on the servers, and of how soon a silent server stops answering,
-/// which depend on how fast the machine answers, and for
+/// which depend on how fast the machine answers (for writing by the one
+/// that counts what is given to the database), and for
 /// writing by a test that loads the machine all it can: the two do not
 /// run at once.
 static LOAD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
