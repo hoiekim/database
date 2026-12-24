@@ -4043,6 +4043,8 @@ Q18), so that there is one order to compare.
 |---:|---:|---|
 | 0.1 | 599,562 | all 22 |
 | 1 | 6,002,269 | all 22 |
+| 2 | 12,006,755 | all 22, with `DATABASE_STEPS_MB` at 128 |
+| 3 | 17,997,107 | the 17 asked, Q1 to Q17, with it at 256; Q18 ran past the minute a statement has between servers, and ended the run |
 
 On the 2.1 GHz machine above, at scale factor 1, the first and the
 sixth, which are the scan's, took 0.1 s, and the other
@@ -4065,7 +4067,8 @@ scale factor 1, with a row for each of 150,000 customers and for each
 customer's orders on each of four shards. The process took 121 MB for
 it, about twice the bound, with the answers as sent, the copies on
 their way and what the allocator keeps. Past the bound the query is
-refused, and says which setting it met. What a shard's server takes is another
+refused, and says which setting it met: Q13 at a larger scale than 1
+needs it raised, and at 2 took 237 MB with it at 128. What a shard's server takes is another
 matter: it is the executor's grouping of that shard's rows, a group for each
 customer, as for any grouping, and is not bounded. Nor is what the
 server asked holds of a grouping's groups in a query that needs no
