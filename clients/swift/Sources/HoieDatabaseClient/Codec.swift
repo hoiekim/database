@@ -1343,7 +1343,10 @@ private func putShard(_ w: Writer, _ s: ShardRequest) throws {
         if let at = at {
             w.zigzag(at)
         }
-        try putRequest(w, statement)
+        w.flag(statement != nil)
+        if let statement = statement {
+            try putRequest(w, statement)
+        }
     case .seal:
         w.u8(7)
     case .commit(let parts):

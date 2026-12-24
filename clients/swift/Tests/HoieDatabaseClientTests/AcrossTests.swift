@@ -123,7 +123,11 @@ private final class Played {
         }
         // Begun with a statement: the statement, as it would be alone.
         var within: String? = nil
-        if asked == "begin_with" || asked == "shard begin_with" {
+        var statement = asked == "begin_with"
+        if asked == "shard begin_with" {
+            statement = try r.flag()
+        }
+        if statement {
             let inner = try r.u8()
             within = names[inner] ?? "\(inner)"
             noted += " " + within!
@@ -160,11 +164,18 @@ private final class Played {
             w.u8(rTime)
             w.zigzag(begunAt)
         case "shard begin_with":
+            // The time and the shard's ticket, then the statement's answer.
             w.u8(rTime)
             w.zigzag(begunAt)
+            let ticket = Writer()
+            ticket.u8(rChunk)
+            ticket.blob([UInt8](repeating: UInt8(database.last!.wholeNumberValue!), count: 16))
+            guard within != nil else {
+                return framed(w) + framed(ticket)
+            }
             let answer = Writer()
             try rows(answer)
-            return framed(w) + framed(answer)
+            return framed(w) + framed(ticket) + framed(answer)
         case "shard seal":
             w.u8(rChunk)
             w.blob([UInt8](repeating: UInt8(database.last!.wholeNumberValue!), count: 16))
@@ -244,7 +255,7 @@ final class AcrossTests: XCTestCase {
         try tx.commit()
         XCTAssertEqual(s.noted(), [
             "shop--2 shard begin_with query", "shop--2 savepoint a", "shop--2 savepoint b", "shop--2 release b", "shop--2 savepoint c",
-            "shop--1 shard begin \(at)", "shop--1 savepoint a", "shop--1 savepoint c", "shop--1 update",
+            "shop--1 shard begin_with \(at)", "shop--1 savepoint a", "shop--1 savepoint c", "shop--1 update",
             "shop--2 query", "shop--2 rollback_to a", "shop--1 rollback_to a", "shop--2 insert",
             "shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1",
         ])
@@ -281,9 +292,9 @@ final class AcrossTests: XCTestCase {
         XCTAssertTrue(conflicting.conflicted)
         s.clear()
         XCTAssertEqual(Array(s.noted()[2...]), ["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"])
-        // A shard that cannot seal its part: every shard is asked at once,
-        // the one that could not is rolled back, and the database is asked
-        // nothing.
+        // A shard that cannot seal its part: the seals and the commit go at
+        // once, the one that could not seal is rolled back, and the seal's
+        // error is the transaction's, whatever the database answered.
         let map = try ShardMap.parse(acrossMap, [acrossOrders().spec, acrossItems().spec])
         var third: Int64 = 3
         while let shard = map.shardOf([.int(third)]), shard == 1 || shard == 2 {
@@ -296,7 +307,8 @@ final class AcrossTests: XCTestCase {
         _ = try sealing.query(of(third))
         refused(.transactionAborted) { try sealing.commit() }
         s.clear()
-        XCTAssertEqual(Array(s.noted()[3...]), ["shop--2 shard seal", "shop--1 shard seal", "shop--\(map.shardOf([.int(third)])!) shard seal", "shop--1 rollback"])
+        let last = map.shardOf([.int(third)])!
+        XCTAssertEqual(Array(s.noted()[3...]), ["shop--2 shard seal", "shop--1 shard seal", "shop--\(last) shard seal", "shop shard commit 2:2,1:1,\(last):\(last)", "shop--1 rollback"])
     }
 
     func testATransactionRefusesWhatItCannotRunOnItsShardsAndAfterAFailedStatementOnlyEnds() throws {
@@ -328,7 +340,7 @@ final class AcrossTests: XCTestCase {
         refused(.transactionAborted) { try tx.commit() }
         XCTAssertEqual(s.noted(), [
             "shop--2 shard begin_with query", "shop--2 savepoint s", "shop--2 rollback_to s",
-            "shop--1 shard begin \(at)", "shop--1 savepoint s", "shop--1 query", "shop--2 rollback", "shop--1 rollback",
+            "shop--1 shard begin_with \(at)", "shop--1 savepoint s", "shop--1 query", "shop--2 rollback", "shop--1 rollback",
         ])
         // A statement a shard refuses does the same; in a transaction that
         // only reads, it leaves it reading.
@@ -356,12 +368,12 @@ final class AcrossTests: XCTestCase {
         try again.commit()
         XCTAssertEqual(s.noted(), ["shop--1 shard begin_with query", "shop--1 shard begin_with query", "shop--1 commit"])
         // So does one begun on its own, where a savepoint stands.
-        s.close("shop--1 shard begin")
+        s.close("shop--1 shard begin_with")
         let saved = try db.beginOptimistic()
         try saved.savepoint("s")
         _ = try saved.query(of(2))
         try saved.commit()
-        XCTAssertEqual(s.noted(), ["shop--1 shard begin", "shop--1 shard begin", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"])
+        XCTAssertEqual(s.noted(), ["shop--1 shard begin_with", "shop--1 shard begin_with", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"])
 
         // A shard that says the map is old: the map is read again, and the
         // transaction conflicts, to be run again by the map as it is now.
@@ -444,7 +456,8 @@ final class AcrossTests: XCTestCase {
         // "Requests of version 12, byte by byte": a shard begun with its
         // first statement, prepared as 7 and sent by its number alone.
         let statement = Request.prepared(id: 7, statement: nil, params: [.int(1)])
-        XCTAssertEqual(try bytes(.beginWith(at: nil, statement: statement)), "e807170d00" + "13070001" + "0302")
-        XCTAssertEqual(try bytes(.beginWith(at: begunAt, statement: statement)), "e807170d01" + "8080f28183898506" + "13070001" + "0302")
+        XCTAssertEqual(try bytes(.beginWith(at: nil, statement: statement)), "e807170d00" + "01" + "13070001" + "0302")
+        XCTAssertEqual(try bytes(.beginWith(at: begunAt, statement: statement)), "e807170d01" + "8080f28183898506" + "01" + "13070001" + "0302")
+        XCTAssertEqual(try bytes(.beginWith(at: nil, statement: nil)), "e807170d0000")
     }
 }

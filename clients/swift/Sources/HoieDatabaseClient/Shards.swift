@@ -831,6 +831,10 @@ final class Across {
     /// The shards it has begun on, each with the connection it holds, in
     /// the order it came to them.
     private var begun: [(shard: UInt32, lease: Lease)] = []
+    /// The ticket each shard gave an optimistic transaction when it began
+    /// there, for its part once sealed: the seals go with the commit that
+    /// names them.
+    private var tickets: [UInt32: [UInt8]] = [:]
     /// The savepoints that stand, the oldest first: a shard it comes to
     /// later is given them before anything else.
     private var savepoints: [String] = []
@@ -898,12 +902,18 @@ final class Across {
     /// Each answer is the response, or the error in its place. For
     /// requests answered in one frame that carry no prepared statement.
     private static func each(_ parts: [(shard: UInt32, lease: Lease)], _ request: Request) -> [Result<Response, Error>] {
+        return each(parts.map { (lease: $0.lease, request: request) })
+    }
+
+    /// Sends each lease's connection its request, every one before any
+    /// answer is read, then reads each answer, as above.
+    private static func each(_ asks: [(lease: Lease, request: Request)]) -> [Result<Response, Error>] {
         var answers: [Result<Response, Error>] = []
         var sent: [Conn?] = []
-        for part in parts {
+        for ask in asks {
             do {
-                let conn = try connOf(part.lease)
-                try conn.send(request)
+                let conn = try connOf(ask.lease)
+                try conn.send(ask.request)
                 sent.append(conn)
                 answers.append(.success(.ok))
             } catch {
@@ -987,7 +997,7 @@ final class Across {
         do {
             let conn = try Across.connOf(lease)
             if kind == .optimistic {
-                answers = try conn.callBatch(.shard(.beginWith(at: time, statement: statement)), statements: 2)
+                answers = try conn.callBatch(.shard(.beginWith(at: time, statement: statement)), statements: 3)
             } else {
                 answers = try [conn.call(.beginWith(kind, lockWaitMs: lockWaitMs, statement: statement))]
             }
@@ -1004,11 +1014,18 @@ final class Across {
         if kind != .optimistic {
             return answers[0]
         }
-        guard case .time(let micros) = answers[0] else {
+        try begun(shard, answers)
+        return answers[2]
+    }
+
+    /// Takes the time and the ticket a shard answered an optimistic
+    /// transaction's beginning with.
+    private func begun(_ shard: UInt32, _ answers: [Response]) throws {
+        guard answers.count >= 2, case .time(let micros) = answers[0], case .chunk(let ticket) = answers[1] else {
             throw Across.unexpectedOfShard("the beginning of a transaction")
         }
         time = micros
-        return answers[1]
+        tickets[shard] = ticket
     }
 
     /// Notes a connection that holds the transaction on its shard.
@@ -1028,7 +1045,7 @@ final class Across {
         var lease = try pool.acquire()
         do {
             do {
-                try begin(lease)
+                try begin(shard, lease)
             } catch let failure as DbError where failure.code == .connection {
                 // The shard's server closed the connection: the shard was
                 // let go there, as a move does, and the connections kept to
@@ -1038,7 +1055,7 @@ final class Across {
                 lease.release()
                 pool.clear()
                 lease = try pool.acquire()
-                try begin(lease)
+                try begin(shard, lease)
             }
             let conn = try Across.connOf(lease)
             for name in savepoints {
@@ -1055,13 +1072,10 @@ final class Across {
     }
 
     /// Begins the transaction on a shard's connection.
-    private func begin(_ lease: Lease) throws {
+    private func begin(_ shard: UInt32, _ lease: Lease) throws {
         let conn = try Across.connOf(lease)
         if kind == .optimistic {
-            guard case .time(let micros) = try conn.call(.shard(.begin(at: time))) else {
-                throw Across.unexpectedOfShard("the beginning of a transaction")
-            }
-            time = micros
+            try begun(shard, conn.callBatch(.shard(.beginWith(at: time, statement: nil)), statements: 2))
         } else {
             guard case .ok = try conn.call(.begin(kind, lockWaitMs: lockWaitMs)) else {
                 throw Across.unexpectedOfShard("the beginning of a transaction")
@@ -1184,17 +1198,31 @@ final class Across {
             }
             return
         }
-        // On several shards: each seals its part, all at once, and the
-        // database commits them at one place in its order, or none of them.
-        let sealed = Across.each(ending, .shard(.seal))
+        // On several shards: each seals its part, under the ticket it gave
+        // the transaction when it began there, and the database is asked to
+        // commit the parts, at one place in its order or none of them: all
+        // at once. A shard brought the commit before the seal waits for it.
         var parts: [SealedPart] = []
+        for part in ending {
+            guard let ticket = tickets[part.shard] else {
+                throw Across.unexpectedOfShard("the beginning of a transaction")
+            }
+            parts.append(SealedPart(shard: part.shard, ticket: ticket))
+        }
+        let lease = try whole.acquire()
+        defer {
+            lease.release()
+        }
+        var asks = ending.map { (lease: $0.lease, request: Request.shard(.seal)) }
+        asks.append((lease: lease, request: .shard(.commit(parts))))
+        var answers = Across.each(asks)
+        let committed = answers.removeLast()
         var unsealed: [(shard: UInt32, lease: Lease)] = []
         var sealing: Error? = nil
-        for (part, answer) in zip(ending, sealed) {
-            if case .success(.chunk(let ticket)) = answer {
+        for (part, answer) in zip(ending, answers) {
+            if case .success(.chunk) = answer {
                 part.lease.held = false
                 part.lease.release()
-                parts.append(SealedPart(shard: part.shard, ticket: ticket))
                 continue
             }
             if sealing == nil {
@@ -1203,15 +1231,12 @@ final class Across {
             unsealed.append(part)
         }
         if let sealing = sealing {
-            // What was sealed is never committed, and is let go of in
-            // time; what was not is rolled back.
+            // A part not sealed is not committed: the database's answer
+            // says so, and the seal's says why. What was not sealed is
+            // rolled back.
             _ = Across.end(unsealed, .rollback)
             throw sealing
         }
-        let lease = try whole.acquire()
-        defer {
-            lease.release()
-        }
-        try Across.ok(Across.connOf(lease).call(.shard(.commit(parts))))
+        try Across.ok(committed.get())
     }
 }

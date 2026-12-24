@@ -107,7 +107,7 @@ private func preparedIn(_ request: Request, _ change: (UInt64, Request?) -> Requ
         return .beginWith(kind, lockWaitMs: lockWaitMs, statement: preparedIn(statement, change))
     case .explain(let statement):
         return .explain(preparedIn(statement, change))
-    case .shard(.beginWith(let at, let statement)):
+    case .shard(.beginWith(let at, .some(let statement))):
         return .shard(.beginWith(at: at, statement: preparedIn(statement, change)))
     case .batch(let items):
         return .batch(items.map { BatchItemSpec(statement: preparedIn($0.statement, change), expect: $0.expect) })
@@ -409,8 +409,8 @@ final class Conn {
                     gone = true
                 }
                 throw failure
-            case .time where answers.isEmpty && Conn.beginsShard(request):
-                // A shard begun with a statement: the time comes first.
+            case .time where answers.isEmpty && Conn.beginsShard(request), .chunk where answers.count == 1 && Conn.beginsShard(request):
+                // A shard's beginning: the time and the ticket come first.
                 answers.append(response)
             default:
                 // Not an answer a batch has: what comes after it cannot
