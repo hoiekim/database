@@ -21,6 +21,8 @@ use crate::page::{Page, PageId, HEADER, PAGE_SIZE};
 
 /// What a scan uses: 0 rows, 1 columns, 2 rows with offsets.
 pub static MODE: AtomicUsize = AtomicUsize::new(0);
+/// Rows read from columns by the process.
+pub static ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Leaves to a segment.
 pub static LEAVES: AtomicUsize = AtomicUsize::new(256);
 
@@ -126,11 +128,12 @@ pub struct Kept {
     sizes: RwLock<Vec<(usize, usize)>>,
     /// Block reads the cache did not have.
     pub read: AtomicUsize,
+    asked: AtomicUsize,
 }
 
 impl Kept {
     pub fn new(cache: Arc<PageCache>, id: u32) -> Kept {
-        Kept { inner: RwLock::default(), cache, id: id | 1 << 31, file: OnceLock::new(), blocks: AtomicU32::new(0), sizes: RwLock::default(), read: AtomicUsize::new(0) }
+        Kept { inner: RwLock::default(), cache, id: id | 1 << 31, file: OnceLock::new(), blocks: AtomicU32::new(0), sizes: RwLock::default(), read: AtomicUsize::new(0), asked: AtomicUsize::new(0) }
     }
 
     fn file(&self) -> &std::fs::File {
@@ -220,8 +223,8 @@ impl Kept {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.inner.read().unwrap().segments.is_empty()
+    pub fn first(&self) -> bool {
+        self.asked.fetch_add(1, Relaxed) == 0
     }
 
     /// The segment that holds a leaf, and which of its leaves it is:
@@ -236,6 +239,10 @@ impl Kept {
             }
         }
         Some((segment.clone(), segment.leaves.iter().position(|leaf| *leaf == id)?))
+    }
+
+    pub fn has(&self, id: PageId) -> bool {
+        self.inner.read().unwrap().of.get(id as usize).is_some_and(|of| of.load(Relaxed) != 0)
     }
 
     pub fn offsets(&self, id: PageId, out: &mut Vec<u16>) -> bool {

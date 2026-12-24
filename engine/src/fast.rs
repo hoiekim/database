@@ -841,6 +841,7 @@ impl Batch {
     #[inline(never)]
     fn columns(&mut self, kept: &Kept, held: &mut Vec<Option<(u32, crate::page::Page)>>, seg: &Segment, from: usize, m: usize, plan: &Plan) {
         let base = self.n;
+        crate::columns::ROWS.fetch_add(m as u64, Relaxed);
         let mut first = true;
         held.resize(plan.columns.len(), None);
         for (i, code) in plan.codes.iter().enumerate() {
@@ -1701,7 +1702,7 @@ fn read_apart<P: Pages + ?Sized>(pages: &P, root: PageId, plan: &Plan, run: &Run
             Some((asked, page)) if asked == *id => page,
             _ => pages.page_once(*id)?,
         };
-        if let Some((next, _)) = leaves.get(l + 1).filter(|_| offsets) {
+        if let Some((next, _)) = leaves.get(l + 1).filter(|(next, _)| offsets || !kept.has(*next)) {
             ahead = Some((*next, pages.page_once(*next)?));
         }
         let known = short && !partial && kept.offsets(*id, &mut starts);
@@ -1861,10 +1862,12 @@ pub(crate) fn groups(ctx: &Ctx, q: &Query, table: &Table, alias: &str, chosen: O
     // PROTOTYPE: a server told to makes the columns of a table the
     // first time it is read whole.
     if let (Some(kept), true, [(None, None)]) = (ctx.pages.columns(), std::env::var_os("DATABASE_COLUMNS").is_some(), &spans[..]) {
-        if kept.is_empty() {
-            kept.build(ctx.pages, table)?;
+        // `offsets`: the cheaper way, for a comparison.
+        let offsets = std::env::var_os("DATABASE_COLUMNS").is_some_and(|how| how == "offsets");
+        if kept.first() {
+            if offsets { kept.build_offsets(ctx.pages, table) } else { kept.build(ctx.pages, table) }?;
         }
-        crate::columns::MODE.store(1, Relaxed);
+        crate::columns::MODE.store(1 + usize::from(offsets), Relaxed);
     }
 
     // A table of any size is cut into runs where its tree divides,
