@@ -59,13 +59,22 @@ pub(crate) async fn sharded(state: &Arc<State>, name: &str, role: Option<&str>, 
         role => Request::Shard(Shard::As { role: role.to_string(), request: Box::new(request) }),
     };
     let unexpected = |answer: Option<Response>| DbError::new(ErrorCode::Internal, format!("shard {first:?} answered {answer:?}"));
-    let said = match cluster.peers.ask(state, &first, &asked(Request::Shard(Shard::Map)), 1).await?.pop() {
-        Some(Response::Text(said)) => said,
-        other => return Err(unexpected(other)),
+    let text_of = |answer: DbResult<Vec<Response>>| match answer?.pop() {
+        Some(Response::Text(said)) => Ok(said),
+        other => Err(unexpected(other)),
     };
-    let tables = match cluster.peers.ask(state, &first, &asked(Request::Describe), 1).await?.pop() {
-        Some(Response::Tables(tables)) => tables,
-        other => return Err(unexpected(other)),
+    let tables_of = |answer: DbResult<Vec<Response>>| match answer?.pop() {
+        Some(Response::Tables(tables)) => Ok(tables),
+        other => Err(unexpected(other)),
+    };
+    // Where it was, if this server knows; else where it lies, if no
+    // server has it (`asleep.rs`); else of whoever has it or takes it up.
+    let (said, tables) = match cluster.peers.ask_where_it_was(&first, &asked(Request::Shard(Shard::Map)), 1).await {
+        Some(said) => (text_of(said)?, tables_of(cluster.peers.ask(state, &first, &asked(Request::Describe), 1).await)?),
+        None => match crate::asleep::map_of(state, &first, role).await? {
+            Some(read) => read,
+            None => (text_of(cluster.peers.ask(state, &first, &asked(Request::Shard(Shard::Map)), 1).await)?, tables_of(cluster.peers.ask(state, &first, &asked(Request::Describe), 1).await)?),
+        },
     };
     // The shard says its own bits; the record, every shard's.
     let text: String = said.lines().map(|line| if line.starts_with("shards ") { format!("shards {}\n", record.shards.iter().map(u8::to_string).collect::<Vec<_>>().join(",")) } else { format!("{line}\n") }).collect();

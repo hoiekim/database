@@ -188,6 +188,50 @@ fn for_shard(known: &Sharded, statement: &Request, shard: u32) -> Request {
     mine.map_or_else(|| statement.clone(), |mine| with_statement(statement, mine))
 }
 
+/// The number of low bits a shard holds the keys of, from what it said
+/// to `Shard::Map`.
+fn bits_said(said: &[Response]) -> Option<u8> {
+    match said.first() {
+        Some(Response::Text(text)) => text.lines().find_map(|line| line.strip_prefix("shards ")).and_then(|held| held.parse::<u8>().ok()),
+        _ => None,
+    }
+}
+
+fn map_changed(name: &str, held: Option<u8>, bits: u8) -> DbError {
+    DbError::new(ErrorCode::WrongShard, format!("{name:?} holds the keys of {held:?} low bits, where the map that sent it a query has {bits}: the map changed"))
+}
+
+/// Asks shard `shard` of `database` a query as `role`, as `read_held` does: where it
+/// was, if this server knows; else, if no server has it, where it lies;
+/// else of the server that has it, or of one that takes it up. Each
+/// answer counts only from a shard that holds the keys of `bits` low
+/// bits of its number, as the asker's map says.
+async fn ask_shard(state: &Arc<crate::State>, database: &str, shard: u32, role: &str, query: Request, bits: u8) -> DbResult<Vec<Response>> {
+    let name = &shard_name(database, shard);
+    let cluster = state.cluster.as_ref().expect("a sharded database is in a cluster");
+    let as_role = |request: Request| Request::Shard(Shard::As { role: role.to_string(), request: Box::new(request) });
+    if let Some(answer) = cluster.peers.ask_where_it_was(name, &as_role(query.clone()), 1).await {
+        let answer = answer?;
+        // Asked after the query on the same connection to the shard: a
+        // shard split or merged since the query closed it, or says
+        // other bits.
+        if let Some(said) = cluster.peers.ask_where_it_was(name, &as_role(Request::Shard(Shard::Map)), 1).await {
+            let held = bits_said(&said?);
+            return if held == Some(bits) { Ok(answer) } else { Err(map_changed(name, held, bits)) };
+        }
+    }
+    if let Some(answer) = crate::asleep::answer(state, name, role, &query).await? {
+        // A shard is split or merged only where a server has it, and its
+        // record says so before: the bits of the database's record,
+        // read after its pages, are those of the pages read.
+        let (catalog, database) = (cluster.catalog.clone(), database.to_string());
+        let record = crate::cluster::blocking(move || catalog.read(&database)).await?.map_err(crate::cluster::io_error)?;
+        let held = record.and_then(|record| record.shards.get(shard as usize).copied());
+        return if held == Some(bits) { Ok(answer) } else { Err(map_changed(name, held, bits)) };
+    }
+    read_held(state, name, role, query, bits).await
+}
+
 /// Asks shard `name` a query as `role`, of a shard that holds the keys
 /// of `bits` low bits of its number, as the asker's map says. On the
 /// connection that ran the query, the shard is then asked which bits it
@@ -214,12 +258,9 @@ async fn read_held(state: &Arc<crate::State>, name: &str, role: &str, query: Req
         };
         match asked.await {
             Ok((answer, said)) => {
-                let held = match said.first() {
-                    Some(Response::Text(text)) => text.lines().find_map(|line| line.strip_prefix("shards ")).and_then(|held| held.parse::<u8>().ok()),
-                    _ => None,
-                };
+                let held = bits_said(&said);
                 if held != Some(bits) {
-                    return Err(DbError::new(ErrorCode::WrongShard, format!("{name:?} holds the keys of {held:?} low bits, where the map that sent it a query has {bits}: the map changed")));
+                    return Err(map_changed(name, held, bits));
                 }
                 return Ok(answer);
             }
@@ -231,6 +272,22 @@ async fn read_held(state: &Arc<crate::State>, name: &str, role: &str, query: Req
         }
     }
     Err(last.expect("asked at least once"))
+}
+
+/// The answers of `count` statements, each put together from what each
+/// part that `held` it answered.
+fn by_statement(count: usize, held: Vec<Vec<u32>>, answers: Vec<Vec<Vec<Response>>>, merges: Vec<Merge>) -> DbResult<Vec<Response>> {
+    let mut by_statement: Vec<Vec<Vec<Response>>> = (0..count).map(|_| Vec::new()).collect();
+    for (numbers, part) in held.into_iter().zip(answers) {
+        for (n, answer) in numbers.into_iter().zip(part) {
+            by_statement[n as usize].push(answer);
+        }
+    }
+    let mut responses = Vec::with_capacity(count);
+    for (answers, merge) in by_statement.into_iter().zip(merges) {
+        responses.extend(merged(answers, &merge)?);
+    }
+    Ok(responses)
 }
 
 fn reads_another_shard() -> DbError {
@@ -323,7 +380,8 @@ impl Session {
         match *request {
             Request::Ping => Ok(vec![Response::Ok]),
             Request::Now => Ok(vec![Response::Time(now_micros())]),
-            Request::Describe => self.to_shard(0, Request::Describe, 1).await,
+            // As the first shard says, read where it lies if it sleeps.
+            Request::Describe => Ok(vec![Response::Tables(self.known(true).await?.tables.clone())]),
             Request::Shard(Shard::Map) => Ok(vec![Response::Text(self.known(true).await?.text.clone())]),
             Request::Shard(Shard::CreateTable { def, key, if_not_exists }) => self.change_tables(Ddl::CreateTable { def, if_not_exists }, Some(key)).await,
             Request::Shard(Shard::Commit { parts }) => {
@@ -531,30 +589,33 @@ impl Session {
             return self.to_shard(shard, Request::Batch(batch), answers).await;
         }
         let count = statements.len();
+        let reads = statements.iter().all(|(statement, _)| matches!(bare(statement).0, Request::Query(_)));
         let (parts, merges) = Self::parts(&known, statements)?;
-        // Which statements each part holds, to find their answers by.
-        let held: Vec<Vec<u32>> = parts
+        let held = Self::held(&parts);
+        // Queries alone are read at one place in the order with no turn
+        // and no vote, where the shards are found there (`order::moment`).
+        if reads {
+            if let Some(answers) = order::moment(&self.state, &self.name, &self.role_name(), &parts).await? {
+                return by_statement(count, held, answers, merges);
+            }
+        }
+        let answers = match order::across(&self.state, &self.name, &self.role_name(), parts).await? {
+            Outcome::Committed(answers) => answers,
+            Outcome::Refused(e) => return Err(e),
+        };
+        by_statement(count, held, answers, merges)
+    }
+
+    /// Which statements each part holds, by their numbers: to find
+    /// their answers by.
+    fn held(parts: &[(u32, Part)]) -> Vec<Vec<u32>> {
+        parts
             .iter()
             .map(|(_, part)| match part.inner() {
                 Part::Statements(steps) => steps.iter().map(|step| step.n).collect(),
                 _ => Vec::new(),
             })
-            .collect();
-        let answers = match order::across(&self.state, &self.name, &self.role_name(), parts).await? {
-            Outcome::Committed(answers) => answers,
-            Outcome::Refused(e) => return Err(e),
-        };
-        let mut by_statement: Vec<Vec<Vec<Response>>> = (0..count).map(|_| Vec::new()).collect();
-        for (numbers, part) in held.into_iter().zip(answers) {
-            for (n, answer) in numbers.into_iter().zip(part) {
-                by_statement[n as usize].push(answer);
-            }
-        }
-        let mut responses = Vec::with_capacity(count);
-        for (answers, merge) in by_statement.into_iter().zip(merges) {
-            responses.extend(merged(answers, &merge)?);
-        }
-        Ok(responses)
+            .collect()
     }
 
     /// A query that names no one shard: each shard answers for the rows
@@ -564,11 +625,10 @@ impl Session {
         let each = if params.is_empty() { Request::Query(each) } else { Request::Prepared { id: 0, statement: Some(Arc::new(Request::Query(each))), params: params.to_vec() } };
         let mut asked = tokio::task::JoinSet::new();
         for shard in Self::shards_of(known, route) {
-            let (state, name, role, each) = (self.state.clone(), shard_name(&self.name, shard), self.role_name(), for_shard(known, &each, shard));
+            let (state, database, role, each) = (self.state.clone(), self.name.clone(), self.role_name(), for_shard(known, &each, shard));
             let bits = known.map.bits.get(shard as usize).copied().unwrap_or_default();
             asked.spawn(async move {
-                let answer = read_held(&state, &name, &role, each, bits).await;
-                (shard, answer)
+                (shard, ask_shard(&state, &database, shard, &role, each, bits).await)
             });
         }
         let mut sets = BTreeMap::new();
@@ -747,7 +807,8 @@ impl Session {
                 let role = self.as_role(Request::Now);
                 self.spanning.as_mut().unwrap().open[at].1.ask(role, 1).await
             }
-            Request::Describe => self.to_shard(0, Request::Describe, 1).await,
+            // As the first shard says, read where it lies if it sleeps.
+            Request::Describe => Ok(vec![Response::Tables(self.known(true).await?.tables.clone())]),
             Request::Ping => Ok(vec![Response::Ok]),
             Request::Ddl(_) | Request::Shard(_) | Request::Admin(_) => Err(DbError::invalid("the tables and the roles of a sharded database are changed outside a transaction")),
             Request::Lock { .. } | Request::Unlock { .. } => Err(DbError::invalid("a named lock is held on one database: take it on a database that is not sharded")),

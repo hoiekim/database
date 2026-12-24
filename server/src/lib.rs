@@ -14,6 +14,8 @@
 
 mod access;
 #[cfg(feature = "cluster")]
+mod asleep;
+#[cfg(feature = "cluster")]
 pub mod cluster;
 #[cfg(feature = "cluster")]
 mod follow;
