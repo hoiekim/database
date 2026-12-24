@@ -167,6 +167,18 @@ impl Sent {
     }
 }
 
+impl Leading {
+    /// The servers its record names as keeping its log.
+    pub(crate) fn followers(&self) -> Vec<String> {
+        self.sent.lock().unwrap().followers.clone()
+    }
+
+    /// The history it leads.
+    pub(crate) fn history(&self) -> &str {
+        &self.history
+    }
+}
+
 /// A database this server is the primary of, and has the log of kept
 /// on others.
 pub(crate) struct Leading {
@@ -183,6 +195,9 @@ pub(crate) struct Leading {
     /// Deposed, and being handed to the archive: `hand_over`.
     handed: AtomicBool,
     stopped: AtomicBool,
+    /// Its server was dropped without being stopped: nothing more is
+    /// committed, nor waited for its followers to keep (`abandon`).
+    abandoned: AtomicBool,
     /// Where its log ended when it began to lead.
     began: (u64, u64),
     /// When a follower last answered it as its primary.
@@ -218,6 +233,9 @@ impl Leading {
             }
             if self.stopped.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            if self.abandoned.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("this server was let go of without stopping: nothing more is committed to it"));
             }
             // Not while it has promised its own term away: what a copy
             // took from it before that may be what another server now
@@ -561,6 +579,7 @@ impl Following {
             deposed: AtomicBool::new(false),
             handed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             promised: AtomicU64::new(0),
             replacing: AtomicBool::new(false),
         });
@@ -590,6 +609,37 @@ impl Following {
         kept
     }
 
+    /// The database `name` as this server leads it, where it keeps its
+    /// log on followers.
+    pub(crate) fn leading_of(&self, name: &str) -> Option<Arc<Leading>> {
+        self.leading.lock().unwrap().get(name).cloned()
+    }
+
+    /// Waits up to `most` until `node` has said it holds the log of the
+    /// database `leading` leads as far as this server's disk has it now.
+    /// For a database that is held, so that this is every commit: the
+    /// server it is handed to then has every one of them. Returns
+    /// whether it did.
+    pub(crate) async fn until_kept_by(&self, leading: &Arc<Leading>, node: &str, most: Duration) -> bool {
+        let began = Instant::now();
+        loop {
+            {
+                let sent = leading.sent.lock().unwrap();
+                if !sent.sends_to(node) {
+                    return false;
+                }
+                if sent.acked.get(node).is_some_and(|acked| *acked >= sent.wanted) {
+                    return true;
+                }
+            }
+            if began.elapsed() > most || leading.stopped.load(Ordering::Relaxed) || leading.deposed.load(Ordering::Relaxed) {
+                return false;
+            }
+            leading.more.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// How long a follower waits without hearing from a primary before
     /// it asks to take over.
     pub fn lead_after(&self) -> Duration {
@@ -604,6 +654,19 @@ impl Following {
         if let Some(leading) = self.leading.lock().unwrap().get(name) {
             leading.handed.store(handing, Ordering::Relaxed);
             leading.acked.notify_all();
+        }
+    }
+
+    /// Its server dropped without being stopped, whose tasks and
+    /// connections are gone: what waits for followers to keep a log is
+    /// refused rather than waited for, so that a commit, a split or a
+    /// merge running on a thread of its own ends, and with it the
+    /// runtime the server ran on. Nothing is said committed that was not.
+    pub fn abandon(&self) {
+        for leading in self.leading.lock().unwrap().values() {
+            leading.abandoned.store(true, Ordering::Relaxed);
+            leading.acked.notify_all();
+            leading.more.notify_waiters();
         }
     }
 
@@ -1287,6 +1350,7 @@ mod tests {
             deposed: AtomicBool::new(false),
             handed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             promised: AtomicU64::new(0),
             replacing: AtomicBool::new(false),
         })

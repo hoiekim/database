@@ -67,6 +67,8 @@
 //! | `DATABASE_ZONE` | (none) | with a cluster: the zone this server is in (a building, a rack, a cloud's zone): the three copies of a part's log go to three zones where the cluster has three |
 //! | `DATABASE_REPLACE_SECONDS` | `30` | with a cluster: how long a server that keeps a copy of the log of a part this server has goes without answering before another server is given the copy |
 //! | `DATABASE_BALANCE_SECONDS` | `5` | with a cluster: how often a server looks at how many requests a second it answers, says so to the cluster, and gives some of its databases to the server that answers the fewest where it answers far more than the others; `0` never |
+//! | `DATABASE_SPLIT_MB` | `1024` | with a cluster: a shard of a sharded database that holds this much is split, at the server's looks; two that hold a quarter of it and commit a quarter of `DATABASE_SPLIT_COMMITS` are merged. `0`: no shard is split for its size |
+//! | `DATABASE_SPLIT_COMMITS` | `5000` | with a cluster: a shard that commits this many transactions a second is split, as for `DATABASE_SPLIT_MB`. `0`: no shard is split for its commits. Both `0`: no shard is split or merged by itself |
 //!
 //! The other commands connect to `DATABASE_HOST` (default `127.0.0.1`) on
 //! the port of `DATABASE_LISTEN`, or through `DATABASE_SOCKET` if that is
@@ -244,6 +246,12 @@ async fn serve() -> Result<(), String> {
             }
             if let Some(seconds) = env("DATABASE_BALANCE_SECONDS") {
                 cluster.balance = std::time::Duration::from_secs(seconds.parse().map_err(|_| "DATABASE_BALANCE_SECONDS is not a number of seconds; 0 gives no database to another server for what it is asked".to_string())?);
+            }
+            if let Some(megabytes) = env("DATABASE_SPLIT_MB") {
+                cluster.split_bytes = megabytes.parse::<u64>().ok().and_then(|megabytes| megabytes.checked_mul(1 << 20)).ok_or_else(|| "DATABASE_SPLIT_MB is not a number of megabytes; 0 splits no shard for its size".to_string())?;
+            }
+            if let Some(commits) = env("DATABASE_SPLIT_COMMITS") {
+                cluster.split_commits = commits.parse().map_err(|_| "DATABASE_SPLIT_COMMITS is not a number of commits a second; 0 splits no shard for its commits".to_string())?;
             }
         }
         config.cluster = Some(cluster);

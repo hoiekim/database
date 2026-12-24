@@ -3743,12 +3743,48 @@ that taking up is a few dozen requests made one after another ("What a
 cluster costs"), which at 20 ms a request is about a second; that was
 not run.
 
+These moves all went through the archive, as every move did then; a
+shard whose log other servers keep now moves by its log ("A move by
+the log").
+
 Before the fourth server starts, the three move shards among
 themselves, the busiest one at a time, each waiting for the server it
 gave to to say what it answers: they have stopped 40 to 50 s after the
 load begins, the last twenty of them with no shard moving. They end
 where no server answers a tenth more than the average, with three,
 three and two of the eight in every run.
+
+### A move by the log
+
+How long a shard refuses writes while it moves to another server, with
+the archive and the catalog in the stand-in store (`server/tests/common/store.rs`)
+holding each request 20 ms, as a store on another network does:
+`what_a_move_costs` in `server/tests/cluster.rs`, which says how to run
+it. A release build with `objects` on the 4-core machine of "Against
+rqlite", on `main` as of the faster take-up from a store and the
+analysis over servers (b726d74). A sharded database of two shards on
+one server of three (four, where the shard goes to a server that kept
+none of its log), each shard written to by two clients with no pause;
+the server gives one shard to another for its load. The time is the
+longest the shard that moved went without an answered write. Five runs
+each:
+
+| How it moved | Longest without a write | Before the faster take-up (283e264) |
+|---|---:|---:|
+| By its log, to a server that kept it | 440 to 456 ms | 929 to 967 ms |
+| By its log, to a server that kept none of it, made a follower first | 404 to 752 ms | 862 to 986 ms |
+| Through the archive (its log on one server, `DATABASE_COPIES=1`) | 515 to 541 ms | 1.14 to 1.27 s |
+
+Every answered write was there afterwards, in every run. By its log, a
+move writes nothing to the store while writes wait: the hold, the last
+commits sent to a server that has the rest, and one write of the
+record, which is a request. What is left is the server it goes to
+taking the shard up from the archive's pages (section 3 of
+`SCALING.md`; "What a cluster costs"), which the faster take-up halved,
+through the archive as by the log: under G7's second with room either
+way, and the move by the log no longer much the faster of the two at
+this store's 20 ms. One run of the five to a server that kept none of
+the log took 752 ms, the others 404 to 437.
 
 ### Growing in place
 
@@ -3786,6 +3822,64 @@ again from its start at each catching up, for the halves and the shard
 dropped while the shard was held, and for a page cache rebuilt whole
 under its lock for each database dropped. Each is done otherwise now
 (`SCALING.md`, section 7).
+
+### Shards split and merged by themselves
+
+A sharded database made with one shard, under load, and servers added
+afterwards: `what_growing_by_itself_costs` in `server/tests/cluster.rs`,
+which says how to run it. A release build on the 4-core machine of
+"Against rqlite", the servers in the test's process with the archive a
+directory on its disk, at their own settings: a look every five
+seconds, a shard split past 5,000 commits a second (or 1 GB). Eight
+writers of single-row inserts that each wait for their answer; once no
+shard has been split for twenty seconds, three servers are added.
+Three runs:
+
+| | |
+|---|---:|
+| Rows answered a second, one server | 31,600 to 38,700 while it splits; 44,200 to 50,500 once it no longer does |
+| Split from one shard to two | 16.7 to 17.0 s after the load began |
+| To four, eight, sixteen | 41.5 to 42.0 s, 76.6 to 77.3 s, 135.5 to 135.9 s |
+| Shards it has, at that load | 16 in every run, none split after |
+| The three servers added given their first shard | 0.3, 10.9 to 11.1 and 21.4 to 21.6 s after they were added |
+| Each of the four answering a fifth of the rows or more | 21.8 to 22.1 s after |
+| Longest a writer waited for a row, over the whole run | 139 to 196 ms |
+| Rows answered and not there afterwards | 0, of 10.8 to 11.6 million a run |
+
+So a database that began with one shard is spread over servers added
+later, each answering its share within a minute (G7), with no number of
+shards given by anyone. The first split comes two looks after the load
+passes what splits a shard, and the splits after it one every seven or
+eight seconds: the next shard in order is hot too, and is split at the
+next look. Each takes as long as a split asked for (above, "Growing
+in place"). The three servers added are given shards one after another,
+each when the server given to before has said what it answers since.
+A shard counts its commits, which ran about a third above the rows its
+clients saw answered. Sixteen shards at about 35,000 commits a second
+is more than four cores need: the threshold is a shard's rate, not a
+server's, so that the shards are ready for the servers that come.
+
+Merging, by `what_a_merge_costs`, which says how to run it: two shards
+loaded with rows of 1,000 bytes on a server that does not look, then
+both taken up by one that does, merged under a quarter of what splits
+a shard, while one writer of single-row inserts waits for each answer.
+Two sizes, the larger the most two shards may hold to be merged at the
+default settings. Five runs at each:
+
+| | 10 MB | 250 MB |
+|---|---:|---:|
+| From both on the server to the map's change (twelve looks of a quarter second first; measured before a merge waited a minute from the server's first look at the map, which now adds that minute) | 3.30 to 3.37 s | 4.45 to 4.99 s |
+| Longest without a write | 131 to 142 ms | 302 to 326 ms |
+| Rows answered and not there afterwards | 0 | 0 |
+
+The merge copies the rows of the last shard and so grows with it, and
+is made only of small shards. Writes wait for less than either figure
+on the server: timed in five merges at 250 MB, both shards are held
+for 24 to 43 ms, their files let go in 23 to 31 ms more and the merged
+shard taken up in 7 to 13 ms. The rest, not timed apart, is the
+writer's way to the merged shard: its connections to the two close,
+and its next insert finds the shard it sends to gone or not yet taken
+up, and is asked again.
 
 ### A query that reads a whole table
 

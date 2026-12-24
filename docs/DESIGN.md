@@ -1386,9 +1386,10 @@ checkpoints it, cuts its power, hands it over, gives it bases, reads it
 where it lies, and damages each file, and compares each answer with the
 executor's, which reads rows.
 
-**What is not there.** A shard that is split makes its columns anew:
-each half removes the other's rows, and with a hash of the key that
-changes nearly every leaf. Nor are there columns of decimals, or a
+**What is not there.** A shard that is split, or merged with another,
+has its columns made anew: a half removes the other's rows and a
+merged shard is given them, and with a hash of the key that changes
+nearly every leaf. Nor are there columns of decimals, or a
 sum of them: the scan reads neither. A dump holds none.
 
 ## Full-text indexes (`fts.rs`, `text.rs`)
@@ -2229,12 +2230,19 @@ a server counts how many requests each of its databases was asked
 since it last looked, and says in its file how many it answers a
 second, where that has changed by an eighth; under ten a second it
 says none, and a server asked under two hundred reads nothing of the
-others. The server that answers the most, where that is a tenth more
+others (`ClusterConfig::worth_balancing`, which no setting of the
+server's changes: the tests of placement set it low and pace their
+load, so that what they check is what placement does with that load,
+whatever the machine's speed). The server that answers the most, where that is a tenth more
 than the servers do on average, gives the one that answers the fewest
 its busiest databases (`to_give`): each that leaves what it has given
 nearer to what takes it down to the average, and the other no further
 up than that. Only the busiest gives, so two do not give to one server
-at once and take it past the average between them; and it gives
+at once and take it past the average between them: the busiest of
+those with something to give, as a server whose every database stays
+where it is (given to it a moment ago, or one of two to be merged)
+says so in its file (`keeps all`, `Catalog::keeping`), and would else
+keep every other from giving while the least asked is given nothing; and it gives
 nothing more until the server it gave to has said what it answers
 since (`waits`), so what it gives is never given back at the next
 look. For a minute after, it counts the other as asked what it was
@@ -2242,7 +2250,11 @@ asked before and what it gave it together, at the least
 (`with_given`): what a server says it answers is over the moments
 before it says it, and one that has just taken a database up, from a
 store above all, has answered little of it yet, and would be given
-more than its share. Nor does the server it gave to give it away for a minute
+more than its share. But never as busier than the giver is now: it
+gave no further than the average, and what a shard was asked when it
+was given can be more than it is asked since, once it was split there
+and its halves are counted apart; a server counted busier than its
+giver would keep the giver from giving to any other. Nor does the server it gave to give it away for a minute
 (`Cluster::came`, `staying`): what the two say they answer lags, and
 the one given a database may read as the busier for a moment. Giving is letting go (`let_go_to`): the database's pages go to
 the archive first, while it answers; then it is held, what was written
@@ -2252,6 +2264,28 @@ between is sent there, so it is not taken up here again; and the
 server it is given to is asked for it at once. A writer in the middle
 of a transaction is waited for 200 ms and no longer: the database
 stays, and is looked at again.
+
+**A database whose log other servers keep is given by its log**
+(`cluster::hand_over`), not through the archive. If the server it is
+given to keeps none of its log, it is made a follower first, in place
+of one, while the database answers (`Following::replace`, which waits
+until it has the log). Then the database is held, its last commits
+synced, and the server it goes to waited for until it says it has the
+log as far as this server's disk does (`Following::until_kept_by`, two
+seconds at most); one swap of the record gives it the database in the
+next term, with this server among the followers in its place. From
+there this server is deposed for it: nobody is answered from its copy,
+and its commits wait for no follower (`hand_over`, as for one taken
+over). The server it went to is asked for it at once, and takes it up
+as a server that takes a database over does, from the archive's pages
+and the copy of the log it kept (`Engine::take_up_with`), as a history
+of its own; the old one's file is handed to the archive after the
+record is written, under the history the new one carries on. Nothing
+of the log goes to the archive while writes wait, which in an object
+store were requests one after another. An error before the record is
+written releases the database where it is, and it is given through the
+archive instead; a writer in the middle of a transaction is waited for
+200 ms as above, and the database stays.
 
 What is measured is requests, not processor: a server's own count,
 with nothing to read from the system. A request that costs much more
@@ -2446,7 +2480,13 @@ names no one shard is asked of every shard. For each, the server that
 answers for the database asks the server it last found the shard on,
 if it knows one; where that server no longer has it, or it knows none,
 it reads the shard's record in the catalog. If no server has the shard
-(the record says it is not taken up), the server opens the shard's
+(the record says it is not taken up, and names no server it is given
+to: one moved by its log, or taken over from a server that was lost,
+is named so while the server named takes it up from the copy of the
+log it kept, and the archive need hold none of its last commits; the
+shard's map is read the same way, `asleep::map_of`; two tests hold
+that moment open, `ClusterConfig::hold_take_up`, with the archive kept
+behind, and read every answered row in it), the server opens the shard's
 newest pages in the archive (`layer::Pages`: its layers over its base,
 through every history it carries on) as a data file that is only read
 (`asleep::Asleep`), and runs the shard's part of the query on it with
@@ -2569,6 +2609,26 @@ to the shards: a shard that was split is a database begun again under
 its name, and a write sent on a connection to the one before would be
 answered that the connection broke, as if it might have run.
 
+A statement for every shard names no key a shard could refuse, and by
+a map from before a split would reach the shard that was split, now one
+half, and not the other: a count would count half of its rows, and an
+update change half. So a server that answers for the database sends
+each shard's part of an entry of the order for the bits its map gives
+that shard (`Part::Of`), and a shard that holds another number of bits
+votes no, `WrongShard` (`run_part`), which aborts the entry; a change
+to the tables or the roles goes so too, and a batch of queries read at
+one place in the order: the shard answers `Read` with the same no
+(`read_at_entry`). A query for several shards is asked of each where
+it was, and then, on the same connection, which bits the shard holds;
+else on a connection of its own, asked the same (`ask_shard`,
+`read_held`): a connection is to one database, and a shard split or
+moved since closes it, so the answer is of the database that ran the
+query. A shard read where it lies, with no server to ask, is checked
+against the bits the database's record gives it, read after its pages:
+a shard is split or merged only where a server has it, which the
+record says first. Any way the server reads the map again and sends
+the statement once more by it.
+
 A log file is read while it is written: a read ends where the file
 ended when the read began, and once the next file is begun, nothing
 more is written to it, so it is read once more before the next
@@ -2587,6 +2647,96 @@ An order left by a making that was given up is dropped before the next
 (`leftover` at a start, and `make_here`). `split::shard` then asks
 `Shard::Split` of the shard of fewest bits, one at a time, until the
 database has as many as were asked.
+
+**A merge** (`split::merge`) is a split undone: the last shard of a
+database, of *b* bits, and its sibling, the one whose number differs
+from it in its highest bit, become the sibling with *b* − 1 bits. Both
+are on the server that runs it, in their turns, on a blocking thread.
+
+1. Both checkpoint and keep the archive. The merged shard is taken up
+   from the sibling's layers under a number no shard has while the last
+   is the last, and told it is the sibling with one bit fewer; the last
+   is taken up beside it from its own layers, under another such
+   number, and its rows of the tables split by a key are written into
+   the merged shard, 2,000 to a transaction (`Tx::take_rows`), the
+   counters of those tables going on from the higher of the two. This
+   is the one step that copies rows: those of the last shard, which is
+   merged only while it holds a quarter of what splits one.
+2. Each shard's log since its checkpoint is given to the merged shard
+   as a split gives a half the shard's: the sibling's whole
+   (`Tx::replay_merged`), the last's for the rows of its split tables
+   alone, with the writes of its votes kept until their outcomes and
+   made if they committed (`Tx::replay_other`); the tables, the roles
+   and the reference tables are the sibling's, and the same. A change
+   to the tables in either log stops the merge, which is made at a later
+   look: the rows taken were of the tables as they were.
+3. Once neither shard has a vote waiting and the order holds no entry
+   that touched either (its `ran` rows, which go once every shard of an
+   entry has its outcome), both are held, checked so again, given their
+   last commits, and one swap of the database's record is the merge:
+   the sibling's bits one fewer, the last shard gone from the map, its
+   next version, and `split <sibling> <history>` with `split <last>`
+   and no history. `finish_split` gives the sibling its record, and the
+   last a record that says it was dropped; the two files go, the last's
+   history is ended as a dropped database's is, and the merged shard is
+   taken up here. A transaction across shards that is given a place in
+   the order after the check, and comes to the shard that is gone, is
+   voted no there and goes nowhere.
+
+**Its name after a merge.** A client, or a server, may send a statement
+to the last shard by a map from before the merge. A greeting for a
+shard name the database's map has no shard of is answered by any
+server, with the database's password (`cluster::Admitted::Gone`;
+`order::Peers` reaches it at the server that asks): each statement is
+refused `WrongShard`, a part of an entry of the order is voted no for
+it, and what begins, ends or marks a transaction is answered, so that
+a transaction comes to its first statement and is refused there. The
+client reads the map again, and sends the statement where it now says.
+No client changed for it.
+
+**By themselves** (`cluster::grow`, at each look of `balancing`). A
+server counts what each shard it has holds (`Database::size`, its pages
+but the free ones) and commits a second (`Database::commits`), says
+both in its file in the catalog (`shard <name> <bytes> <commits>`)
+where either has changed by an eighth, and keeps, for each, how many
+looks in a row it was past what splits a shard (`DATABASE_SPLIT_MB`,
+`DATABASE_SPLIT_COMMITS`) and under a quarter of both.
+
+- **A split** is made where a shard of the fewest bits of its database
+  has been past either for two looks: of the next shard in order, the
+  one of fewest bits and of those the lowest number (`to_split`), by
+  this server or by the server that has it (`Shard::Split`). Shards
+  are split in that order alone, the order `database shard` splits
+  them in, so that every number below the count is a shard and every
+  map is one the clients already read. The shards of fewest bits hold
+  twice the keys of the others, and are the first that a load spread
+  by the hash makes hot. A hot shard of more bits splits nothing: its
+  load is a few keys', which no split spreads, and that bounds the
+  splits it can cause to a round of the fewest.
+- **A merge** is of the last shard and its sibling (`to_merge`), where
+  the last has been under a quarter of both for twelve looks, a
+  minute at five seconds a look, and the sibling is under them too: by
+  its own count where it is here, and else by what its server says,
+  to which the last is then given (`give`), to be merged there at its
+  looks. There the last, which came a moment ago beside a sibling
+  quiet for twelve looks, waits two looks of its own (the first counts
+  no commits), and the sibling is counted as come too from when the
+  last begins to arrive (from a store, that can take longer than a
+  look), so that placement does not give it away meanwhile. And either
+  of two to be merged, quiet for twelve looks, is left by placement
+  wherever it is (`Cluster::to_be_merged`): its pair is about to be
+  given to it, or it to its pair's server, and a server given one of
+  them, having both, would give the other to the giver that now has
+  nothing, and the two go back and forth. A quiet shard is little
+  load to place. Nothing is merged within
+  `WAIT_MOST` of the database's map changing, or of the server first
+  seeing it (`Growing::maps`): shards just split are quiet while their
+  writers wait on another's split or move, and a merge then would undo
+  the split. Merged, the two hold half of what splits one, at the most:
+  the shard must double before it is split again, which is the margin
+  that keeps them from being split and merged back and forth.
+- A shard that a split or a merge made here was not given by another
+  server (`Cluster::made_here`): placement may give it away at once.
 
 **A server on its own that joins a cluster** needs nothing of its own:
 `begin` enters each database it has in the catalog as its own
@@ -2616,7 +2766,12 @@ answered for. A build without `cluster` has no such field.
 
 **The server that has the database, its primary,** answers that call
 (`Leading::keep`): it notes how far the log is wanted, and waits until
-enough followers have said they have it, one of two. A task for each
+enough followers have said they have it, one of two. A server dropped
+without `stop` (a test's, or one an embedding program lets go of)
+refuses what still waits there (`Following::abandon`): its tasks and
+connections are gone, and a commit, or a split or merge it began by
+itself on a thread of its own, would wait for good, and the runtime it
+ran on with it. Refused, nothing is said committed that was not. A task for each
 follower sends what the primary's disk has and the follower lacks, a
 megabyte at a time, as `Follow::Append` with the file's number and the
 place in it, and reads from the answer where the follower's copy ends.
