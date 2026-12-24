@@ -2751,7 +2751,8 @@ tens of milliseconds for Amazon's S3 from within its region, by its
 own account, and not measured here, where there was none to reach. So
 this counts requests, which are the same wherever it runs, against the
 stand-in store of the tests (`what_a_cluster_costs`, built with
-`cluster,objects`):
+`cluster,objects`), and times them with each request held as long as a
+store takes:
 
 | | Requests of the store | And the database's bytes |
 |---|---:|---|
@@ -2759,65 +2760,182 @@ stand-in store of the tests (`what_a_cluster_costs`, built with
 | A connection to a database that is awake | 2 | none |
 | A request to a database that is awake | 0 | none |
 | A database let go | 9 or 10 | the last of its log written |
-| Woken from the file its server kept | 18 | none, at any size |
-| Woken from the archive, 1 MB | 39 | the pages its first request reads |
-| Woken from the archive, 98 MB | 61 | the same |
+| Woken from the file its server kept | 17 or 18 | none, at any size |
+| Woken from the archive, 1 MB | 30 | the pages its first request reads |
+| Woken from the archive, 98 MB | 51 | the same |
+| Woken from the archive, 980 MB | 53 | the same |
 
-A wake's requests are made one after another, so its time is their
-number times what the store takes. At 20 ms a request, a database
-woken from its kept file is back in about a third of a second, and one
-woken from the archive in about a second: where a directory has them
-back in 4 and 5 ms. That is the price of servers that share nothing,
-and it is paid only by the connection that wakes a database: a
-database that is awake asks the store for nothing as it serves, and
-its log goes to the archive at checkpoints as it does to a directory.
+What a wake costs is how many of its requests wait on one another, not
+how many there are. Each request of the stand-in was held 20 ms here
+before it was answered, as a store across a network takes, while the
+databases were let go, woken and read (`CLUSTER_STORE_MS=20`); each
+database was let go and woken five times, each wake carrying on the
+history of the one before; the middle of the five, and the least and
+the most:
 
-A wake from the archive copies nothing, so its requests do not grow
-with the database. They grow with what there is to open: the wake
-lists each history the database was carried on through, and asks for
-each of their layers, a request each, once to take the database up
-and once more as the database it then is. Each of the five wakes
-measured carries on the one before, and the larger database had twelve
-layers from its load: that is why it takes 61 where the smaller takes
-39. A history holds a few dozen layers at the most (`DESIGN.md`,
-"Pages in the archive"), and a base ends the chain of histories.
-Before the archive held pages, a database was copied when it woke: 25
-requests for the megabyte and 55 for the 98, one for every 8 MB read
-and one for every 8 MB written, and more with every megabyte. So a
-small database now takes more requests to wake from the archive than
-it did, and a large one fewer.
+| Woken, and a row read, each request held 20 ms | Before | Now |
+|---|---:|---:|
+| From the archive, 1 MB | 832 ms (625 to 997) | 357 ms (317 to 360) |
+| From the archive, 98 MB | 1,293 ms (1,084 to 1,460) | 360 ms (320 to 363) |
+| From the archive, 980 MB | 1,433 ms (1,276 to 1,603) | 359 ms (322 to 364) |
+| From the file its server kept, 1 MB or 98 MB | 355 ms | 315 ms |
+| Let go, a database whose server keeps none of it | 129 to 131 ms | 128 to 130 ms |
+
+So a database taken up by a server that has none of it answers its
+first request within G1's half second (`SCALING.md`) against a store
+that takes 20 ms a request, at any size measured, where it took 0.8 to
+1.4 s and more with every layer and every history it was carried
+through. Before, the wake's requests were made one after another: the
+catalog's record read twice, the servers' records one by one, each
+history listed and each of its layers and its base opened in turn,
+twice (once to take the database up, once by the database it then
+was), a log file read twice, and the new history's three files written
+in turn. Now it waits on 17 requests one after another, six of them in
+the archive, however many layers and histories there are (`DESIGN.md`,
+"Pages in the archive" and "What servers share, in an object store").
+Where the store answers at once, its requests are made one after
+another, as before, and nothing is lost: 6.6 to 7.6 ms and 10.1 to 10.9
+ms at 1 and 98 MB against the stand-in, where the build before took 9.2
+to 12.1 and 13.6 to 15.1 ms, two runs of each in turn; and 9.6 and 9.7
+ms with the archive in a directory, against 9.7 and 9.2.
+
+What is read after the wake, with each request held 20 ms, at 980 MB:
+
+| | Before | Now |
+|---|---:|---:|
+| 2,000 rows by their keys, from all over it, the first time | 0.09 ms each | 0.21 ms each |
+| The same rows again | 0.06 ms each | 0.05 ms each |
+| Every row counted | 1.1 s | 1.1 to 1.2 s, three runs |
+
+These rows are a kilobyte of one letter, which packs to almost nothing:
+every layer is under 8 MiB, and the build before fetched each whole as
+it opened it, in the wake. Now a file of 8 MiB or less is fetched
+whole at its first read, so that the first reads of each layer pay
+what the wake did, and the wake does not; a larger one is read 128 KiB
+at a time where it is read here and there, and 8 MiB at a time where it
+is read in order. Before, every read of a larger file fetched 8 MiB:
+at tens of megabytes a second from S3, a page read would have taken
+longer than its request. Rows that pack as real rows do were not
+measured against a store here.
+
+The wake from the archive copies nothing, so its requests do not grow
+with the database; they grow with what there is to open, a request for
+each layer and two for one that may be larger than 128 KiB, made at
+once. Each of the five wakes measured carries on the one before, and
+the larger databases have more layers from their load: that is why the
+980 MB takes 53 requests where the megabyte takes 30. Before the archive held
+pages, a database was copied when it woke: 25 requests for the
+megabyte and 55 for the 98, one for every 8 MB read and one for every
+8 MB written, and more with every megabyte.
 
 Placing a database used to read every database's record, to count
 what each server had: unnoticed in a directory, and with a store 46
 requests of the 74 a wake then made in a cluster of 23 databases, more
 with every database. Each server now says how many it has, in its own
-record, and a router reads those: the count above does not grow with
-the cluster.
+record, and a router reads those, at once: the count above does not
+grow with the cluster, nor its time with the servers.
 
-Against the stand-in, in the same process, with nothing to wait for
-but the hashing of what is sent: 6 ms to wake 1 MB from the archive
-and 11 ms to wake 98 MB, against 4.5 and 5.3 ms with a directory. A
-wake sends nothing of the database's, so it has no body of that size
-to sign. A checkpoint does: every body sent is hashed with SHA-256,
-by code that is written for size and does about 250 MB a second, and
-that is paid on what the pages pack to.
+A checkpoint sends what the pages pack to, and every body sent is
+hashed with SHA-256, by code that is written for size and does about
+250 MB a second. A wake sends nothing of the database's, so it has no
+body of that size to sign.
 
-The builds, by `cargo build --release --locked -p hoie-database`:
+The builds, by `cargo build --release --locked -p hoie-database`, before
+a wake asked the store what it could at once and since:
 
-| Features | Server binary |
-|---|---:|
-| none | 3,214,456 B |
-| `objects` | 3,309,712 B |
-| `cluster` | 5,136,472 B |
-| `cluster,objects` | 5,240,704 B |
-| `tls,cluster` | 7,157,288 B |
-| `tls,cluster,objects` | 7,266,216 B |
+| Features | Before | Now |
+|---|---:|---:|
+| none | 3,214,672 B | 3,214,640 B |
+| `objects` | 3,309,928 B | 3,311,608 B |
+| `cluster` | 5,716,576 B | 5,796,992 B |
+| `cluster,objects` | 5,821,528 B | 5,921,632 B |
+| `tls,cluster` | 7,880,672 B | 7,959,984 B |
+| `tls,cluster,objects` | 7,996,384 B | 8,099,304 B |
 
-A build without the feature was 1.2 kB larger than before it existed:
-the words it refuses an `s3://` place with. The feature is about 95 kB
-on a server of its own, 104 kB in a cluster's and 109 kB with TLS: the
-requests, their signing, and reading the answers. It adds no
-dependency.
+A build without `cluster` is what it was, to 32 bytes. With it, the
+wake that asks at once is 80 kB: the opening of a history's pages by
+listing and opening all at once (15 kB of code), the threads it runs
+them on, the new history's files written together, and the files a
+layer is read from when first asked. With `objects`, 20 kB more: an
+object's end fetched with its beginning, a listing that stops at a
+name, the stretches an object keeps and how long its requests take, of
+which a server with `objects` and no cluster has 1.7 kB.
+
+When `objects` came in, a build without the feature was 1.2 kB larger
+than before it existed: the words it refuses an `s3://` place with.
+The feature is about 95 kB on a server of its own, 104 kB in a
+cluster's and 109 kB with TLS: the requests, their signing, and reading
+the answers. It adds no dependency.
+
+### On machines of their own: G1 and G2, ready to run
+
+G1 and G2 of `SCALING.md` cannot be shown on one machine: G1 asks for a
+terabyte in one database, on servers whose volumes hold a tenth of it,
+with the archive in an object store; G2 for the durable write rate of
+twelve servers against three, with clients that are not what limits
+them. `bench/cluster/run.sh` makes both runs, from one machine that
+reaches the others by ssh:
+
+```sh
+cp bench/cluster/machines.env.example bench/cluster/machines.env   # and fill it in
+bench/cluster/run.sh build && bench/cluster/run.sh deploy
+bench/cluster/run.sh all     # g2 3, g2 12, the ratio, then g1 12
+```
+
+Each step starts a cluster of its own under a prefix of its own in the
+bucket: servers with `DATABASE_ARCHIVE` and `DATABASE_CLUSTER` in the
+store, `DATABASE_WARM_MB=0` (a shard let go is not kept), placement by
+load off (`DATABASE_BALANCE_SECONDS=0`, so that nothing moves while it
+is measured), the log of each part on three servers (`DATABASE_COPIES`,
+3 by default); and a router on each client machine.
+
+- **G2** (`g2 3`, `g2 12`, `ratio`): the database `bench` of 128 shards
+  (42 or 43 on each of 3 servers, 10 or 11 on each of 12), YCSB's
+  records loaded once from the first client machine, then workloads A
+  and F from every client machine at once (`bench-standard --ycsb
+  --only sharded` with `BENCH_ROUTER`, `BENCH_YCSB_LOADED=1`, and
+  `BENCH_CLIENT` to give each machine its own draw of records). Half of
+  each workload's requests are writes, each durable on a majority of
+  three servers before it is answered; `ratio` adds the machines'
+  rates and prints the writes a second at twelve against three, where
+  G2 asks 3.2 times.
+- **G1** (`g1 12`): `bench-standard --big` (`big.rs`) makes the
+  database `big` of 64 shards, loads `G1_GB` gigabytes of rows of a
+  kilobyte that differ, on servers that keep `PAGES_MB` of pages each;
+  then lets three shards go, one at a time, and times a connection to
+  each through the router and its first row: G1's take-up, on a server
+  that has none of it; then 2,000 rows read by their number from all
+  over the database, the first time and again; then every row counted,
+  on every server at once. And each server's volume afterwards.
+
+**What it needs**, for the figures G1 and G2 name:
+
+| | How many | Each |
+|---|---:|---|
+| Servers | 12, the first 3 of which are the cluster of 3 | 4 cores, 16 GB, a volume of 100 GB or more at `DATA_DIR` (an SSD; on AWS, m6i.xlarge with 100 GB of gp3, or m6id.xlarge with its own) |
+| Client machines | 4 | 8 cores (c6i.2xlarge), a router and the benchmark each |
+| An object store | 1 bucket | S3 in the machines' region (or anything that speaks it: `DATABASE_OBJECTS_ENDPOINT`), holding up to 1.5 TB during the run |
+| A key | 1 | may list, read, write and delete under the bucket's prefix, and abort multipart uploads; given as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN` for one that expires, which must outlast the run: G1's load is about an hour) |
+| A network | 1 | every machine in one region and one zone, each reaching the servers on `PORT` and the routers on `ROUTER_PORT`; this machine reaching every one by ssh, without a password |
+
+With `G1_GB=1000` and `PAGES_MB=80000`, each server keeps at most 80
+GB of the terabyte's pages, beside its log. `run.sh` writes the key to
+a file only its user reads on each machine, and never on a command
+line. Results are kept in `bench/cluster/results`, which is not
+committed: their figures go here, with the machines and the versions.
+
+**Checked here, at a small scale.** `bench/cluster/check-here.sh` runs
+every step of `run.sh` on this one machine, each machine a process with
+a port and a directory of its own, against a MinIO server started
+here: G2 on two servers and on four, the ratio, and G1 with 0.3 GB on
+four servers keeping 100 MB each. Every step ran and printed its
+figures: three shards let go and woken in 42 to 85 ms, 2,000 rows read
+at 1.2 ms each the first time and 0.16 ms again, every row counted in
+0.6 s, and 78 to 102 MB on each server's volume. The figures are of
+four cores shared by everything and say nothing of G1 or G2: G2's ratio
+was 0.35 there, four servers doing less than two on the same cores.
+What it showed is that the run is one command. The measurement itself
+has not been made, for want of the machines.
 
 ### Against what a serverless database is asked for
 
@@ -3024,7 +3142,8 @@ on one machine, the 4-core machine of "Against rqlite", with client and
 servers on the same cores, commits synced, and each server at the
 settings above: this server's 32 MB page cache, Postgres 16 with
 `shared_buffers=64MB` at read committed, CockroachDB 26.4.2 as it
-ships. TiDB has no target yet (see "What is left" below). Median of
+ships. TiDB was not run here (see "TiDB, spoken to by the benchmark"
+below). Median of
 three runs taken in turn, the least and most in brackets.
 
 ```sh
@@ -3155,14 +3274,65 @@ times Postgres's. Neither was looked into further here.
 - **CockroachDB as a cluster.** The `cockroach` target starts a single
   node; against several it needs a way to be pointed at a cluster
   started apart, which it does not have.
-- **TiDB.** It speaks MySQL's protocol, and the benchmark has no client
-  for it: one is a dependency of the benchmark, added with the run that
-  uses it.
+- **TiDB**, on servers of its own. The benchmark speaks to it now
+  ("TiDB, spoken to by the benchmark"), and against one process of it
+  on this machine its figures are no comparison.
 - **More warehouses.** Four fit in this machine's memory beside the
   servers. The design's comparisons are of hundreds, where the data no
   longer fits in a cache and each warehouse is a shard's worth.
 - **Limits in `bench/thresholds.json`**, once runs on those machines
   have shown how much the figures move.
+
+### TiDB, spoken to by the benchmark
+
+TiDB speaks MySQL's protocol. `bench-standard` has a client of it of
+its own (`bench/src/bin/bench-standard/mysql.rs`, nothing but `tokio`,
+as its Postgres targets have `tokio-postgres`): the handshake with
+`mysql_native_password`, or `caching_sha2_password` where the password
+is empty or cached, and statements sent as text with their values
+written into them, each answered with its rows or how many it changed.
+TPC-C and YCSB run on it as they run on Postgres, statement by
+statement, with three differences of dialect: no `RETURNING`, so a row
+an `UPDATE` changes is read by the same transaction after it, which
+holds it (a round trip more in New-Order, Payment and Delivery); casts
+written `CAST(… AS SIGNED)`; and text an index holds is a
+`varchar(64)`, the rest `varchar(500)`. TiDB keeps no plan for a
+statement sent as text unless told: each connection turns on
+`tidb_enable_non_prepared_plan_cache` where TiDB has it. A transaction
+it refuses for a conflict or a deadlock is run again and counted.
+
+The target `tidb` is the TiDB servers `BENCH_TIDB` names (`host:port`,
+of a TiDB server or of a balancer in front of several, with
+`BENCH_TIDB_USER` and `BENCH_TIDB_PASSWORD`), in a database `bench` made
+anew; nothing of their footprint is measured from here, since they are
+not this machine's. Without `BENCH_TIDB`, it is one `tidb-server`
+(`BENCH_TIDB_BINARY`, or on the PATH) started on this machine with its
+store in its own process (`-store unistore`), which is how the client
+was checked here: TiDB v8.5.1, built from its source, on the 4-core
+machine of "Against rqlite", with the benchmark on the same cores.
+
+```sh
+BENCH_TIDB_BINARY=tidb-server BENCH_TPCC_WAREHOUSES=1 BENCH_TPCC_SECONDS=20 target/release/bench-standard --tpcc --only tidb
+BENCH_TIDB_BINARY=tidb-server BENCH_YCSB_RECORDS=20000 BENCH_YCSB_OPERATIONS=20000 target/release/bench-standard --ycsb --only tidb
+```
+
+| One run each, one TiDB process | |
+|---|---:|
+| TPC-C, 1 warehouse, 16 terminals, 20 s: New-Orders a minute | 6,314 |
+| All five transactions a minute | 14,119 |
+| Cores kept busy; New-Orders a minute for each | 2.95; 2,141 |
+| New-Order, median and 99th percentile | 32.9 ms, 94.7 ms |
+| Consistency conditions 1 to 12 after the run | all hold |
+| YCSB, 20,000 records, 16 connections: A, B, C, F, requests a second | 7,566, 14,379, 17,680, 5,358 |
+| Memory idle, and the most held | 331 MB, 1,972 MB |
+| Binary | 239,640,448 B |
+
+These say the client speaks to TiDB and that TPC-C's conditions hold
+on it, and are no comparison: TiDB is made to run as servers that
+parse and plan (`tidb-server`), stores (TiKV) and a placement driver
+(PD) on machines of their own, and its store in its own process is for
+trying it out. The comparison G3 asks for is TiDB on the machines the
+others run on, as `BENCH_TIDB` reaches it.
 
 ### Transactions across shards: what the order costs a shard
 
@@ -3300,7 +3470,9 @@ quarter of its memory under load, a tenth idle and a tenth of its
 binary: an 18th, a 135th and a 69th (the binary as it is built now,
 with `cluster`; the runs were made with one of 4,910,056 B). The
 other comparator G3 names,
-TiDB, was not run: the benchmark has no client for MySQL's protocol.
+TiDB, was not run on three servers: the benchmark speaks to it now,
+and the run on machines of their own is to come ("TiDB, spoken to by
+the benchmark").
 
 **What three copies cost.** Kept on three servers, the log costs a
 fifth of the New-Orders (0.82) and a quarter of what a busy core does
@@ -3447,6 +3619,94 @@ and 40,160 requests a second with one shard, 40,333 and 43,729 with
 two, 39,894 and 40,846 with four, 33,506 and 41,123 with eight. The
 machine, not the number of writers, sets that rate.
 
+### A transaction across shards in each client
+
+Every client runs a transaction of a sharded database on its shards
+itself, as the Rust client did first. It begins the transaction on each
+shard a statement comes to, with that statement in the same round trip
+(`Shard::BeginWith`, protocol version 12), and the shard's answer gives
+it the ticket its part will be sealed under. It sends each later
+statement straight there. It commits on one shard there or, on several,
+sends the seals (`Shard::Seal`) and the commit that names their tickets
+(`Shard::Commit`) at once: a shard brought the commit before its seal
+waits for the seal. Before, the TypeScript, Python, Go, Java, C# and
+C++ clients sent every statement of a transaction to the server they
+were connected to, which did all that on their behalf over connections
+of its own; the Rust client began each shard in a round trip of its
+own, and sealed the shards one after another before the commit.
+
+`bench/clients/across.py` measured it: each client of `main` against a
+server built from `main`, and the same client with this change against
+a server built with it. One connection, 2,000 transactions one after
+another after 300 to warm up, nine rounds taken in turn and the middle
+given. Two shapes: one that reads two accounts in two shards and writes
+both, and one that reads and writes one account. Swift was not measured
+(no toolchain on the machine); it sends the same requests. The machine
+is a 4-core one with the servers, the router and the client on its
+cores, release builds, `DATABASE_BALANCE_SECONDS=0` so that no shard
+moved during a round.
+
+```sh
+python3 bench/clients/across.py --server target/release/database --server-of before=<main's server> --checkout before=<main> --checkout after=. --rounds 9
+python3 bench/clients/across.py --server target/release/database --server-of before=<main's server> --checkout before=<main> --checkout after=. --rounds 9 --servers 2
+```
+
+One server with all four shards, the client connected to it: the median
+of a transaction, before → after, and the CPU the server spent on one.
+
+| Client | two shards | its server | one shard | its server |
+|---|---:|---:|---:|---:|
+| Rust | 3,099 → 2,831 µs (0.91) | 2,404 → 2,404 µs | 451 → 374 µs (0.83) | 213 → 191 µs |
+| TypeScript | 3,652 → 3,482 µs (0.95) | 2,600 → 2,461 µs | 822 → 798 µs (0.97) | 339 → 252 µs |
+| Python | 3,427 → 3,510 µs (1.02) | 2,409 → 2,326 µs | 752 → 882 µs (1.17) | 304 → 265 µs |
+| Go | 2,838 → 2,843 µs (1.00) | 2,257 → 2,209 µs | 576 → 504 µs (0.88) | 304 → 217 µs |
+| Java | 3,178 → 3,087 µs (0.97) | 2,474 → 2,487 µs | 655 → 552 µs (0.84) | 352 → 235 µs |
+| C# | 3,734 → 2,931 µs (0.78) | 2,487 → 2,148 µs | 646 → 549 µs (0.85) | 283 → 200 µs |
+| C++ | 2,207 → 2,303 µs (1.04) | 1,896 → 1,952 µs | 352 → 258 µs (0.73) | 196 → 130 µs |
+
+Two servers behind a router, the shards spread over them, the client
+connected through the router: the same, the CPU that of both servers
+and the router.
+
+| Client | two shards | the servers | one shard | the servers |
+|---|---:|---:|---:|---:|
+| Rust | 3,130 → 2,602 µs (0.83) | 2,513 → 2,300 µs | 517 → 410 µs (0.79) | 317 → 278 µs |
+| TypeScript | 4,944 → 3,917 µs (0.79) | 3,391 → 2,778 µs | 1,908 → 1,695 µs (0.89) | 809 → 574 µs |
+| Python | 5,035 → 4,544 µs (0.90) | 3,330 → 2,991 µs | 1,882 → 1,735 µs (0.92) | 878 → 596 µs |
+| Go | 4,300 → 3,326 µs (0.77) | 3,270 → 2,600 µs | 1,006 → 685 µs (0.68) | 652 → 378 µs |
+| Java | 4,727 → 3,692 µs (0.78) | 3,657 → 3,013 µs | 1,412 → 1,172 µs (0.83) | 852 → 539 µs |
+| C# | 5,278 → 4,192 µs (0.79) | 3,609 → 2,991 µs | 1,450 → 1,142 µs (0.79) | 761 → 457 µs |
+| C++ | 4,552 → 3,418 µs (0.75) | 3,565 → 2,874 µs | 1,228 → 659 µs (0.54) | 787 → 396 µs |
+
+**These figures move from run to run.** The machine is shared, and its
+speed changed by up to a half between runs; within a run the two sides
+take turns, and their ratio is what to read. Two copies of this change
+in one run, the Python client with one server, took 4,934 and 4,672 µs
+on two shards: a twentieth apart for the same code. Over the other runs
+of this change on the same machine, nine rounds or five, the two-shard
+ratio with one server was 0.90 to 0.98 for Rust, 0.89 to 0.96 for
+TypeScript, 0.92 to 1.09 for Python, 0.95 to 1.04 for Go, 0.96 to 0.97
+for Java, 0.89 to 0.92 for C# and 0.85 to 1.04 for C++; Python's one
+shard 0.87 to 1.00, against 1.17 above.
+
+**On one shard** a transaction is that shard's, in one round trip less
+than before: the begin goes with its first statement. Its server spends
+a tenth to a third less on it with one server, and the servers an
+eighth to a half less with two.
+
+**On two shards** the client makes five round trips one after another,
+as the server that carried the transaction made for it before: the two
+statements on each shard, the first of each with its shard's begin, and
+the seals and the commit together. With two servers every client takes
+0.75 to 0.90 of the time, at 0.80 to 0.92 of the servers' CPU: the hop
+through the server the client was connected to is gone. With one server
+that hop cost little, and the client now does what that server did:
+reads the map, sends to three connections where it sent to one, and
+reads three answers where it read one. Where the client's own work on a
+request is cheap that comes to at most what it was, and less; for
+Python, whose own work on a request is the most, it is about even (0.92
+to 1.09 over the runs, 1.02 above).
+
 ### A server added under load
 
 `what_a_server_added_costs` in `server/tests/cluster.rs`: a database
@@ -3501,29 +3761,30 @@ the archive and the catalog in the stand-in store (`server/tests/common/store.rs
 holding each request 20 ms, as a store on another network does:
 `what_a_move_costs` in `server/tests/cluster.rs`, which says how to run
 it. A release build with `objects` on the 4-core machine of "Against
-rqlite", on `main` as of the log copies replaced and zones (283e264),
-before the take-up from a store was made faster. A sharded database of
-two shards on one server of three (four, where the shard goes to a
-server that kept none of its log), each shard written to by two clients
-with no pause; the server gives one shard to another for its load. The
-time is the longest the shard that moved went without an answered
-write. Five runs each:
+rqlite", on `main` as of the faster take-up from a store and the
+analysis over servers (b726d74). A sharded database of two shards on
+one server of three (four, where the shard goes to a server that kept
+none of its log), each shard written to by two clients with no pause;
+the server gives one shard to another for its load. The time is the
+longest the shard that moved went without an answered write. Five runs
+each:
 
-| How it moved | Longest without a write |
-|---|---:|
-| By its log, to a server that kept it | 929 to 967 ms |
-| By its log, to a server that kept none of it, made a follower first | 862 to 986 ms |
-| Through the archive (its log on one server, `DATABASE_COPIES=1`) | 1.14 to 1.27 s |
+| How it moved | Longest without a write | Before the faster take-up (283e264) |
+|---|---:|---:|
+| By its log, to a server that kept it | 440 to 456 ms | 929 to 967 ms |
+| By its log, to a server that kept none of it, made a follower first | 404 to 752 ms | 862 to 986 ms |
+| Through the archive (its log on one server, `DATABASE_COPIES=1`) | 515 to 541 ms | 1.14 to 1.27 s |
 
 Every answered write was there afterwards, in every run. By its log, a
 move writes nothing to the store while writes wait: the hold, the last
 commits sent to a server that has the rest, and one write of the
 record, which is a request. What is left is the server it goes to
-taking the shard up from the archive's pages, requests one after
-another (section 3 of `SCALING.md`; "What a cluster costs"), which is
-most of the second. Under G7's second, then, but narrowly; a faster
-take-up from a store makes a move by the log faster by as much, and was
-not measured with it.
+taking the shard up from the archive's pages (section 3 of
+`SCALING.md`; "What a cluster costs"), which the faster take-up halved,
+through the archive as by the log: under G7's second with room either
+way, and the move by the log no longer much the faster of the two at
+this store's 20 ms. One run of the five to a server that kept none of
+the log took 752 ms, the others 404 to 437.
 
 ### Growing in place
 
@@ -3669,9 +3930,9 @@ reads the table into DuckDB and asks it TPC-H's own SQL of the two. At
 DuckDB's: the same groups and counts, and every sum and average within
 a part in a billion, which is what adding the same floats in another
 order changes. With one figure changed by a part in a million the
-script names it and fails. TPC-H's other twenty queries join tables
-this benchmark does not make, and are not compared. The total over
-servers is the next section's.
+script names it and fails. TPC-H's other queries, over all eight of
+its tables, are "TPC-H's other queries" below. The total over servers
+is the next section's.
 
 Where a row's 50 ns go, by the count of instructions it takes (560
 for a row of the first query: 55 to find the rows in their leaf, 380
@@ -3683,6 +3944,47 @@ asked for a leaf ahead: memory that the scan's own work then waits
 for less. Left undone, each worth a few parts in a hundred: integers
 stepped over two to a word, and reads that do not ask where the page
 ends.
+
+**Where the time went, and what changed.** The table above is of the
+scan as first built. Sampled since by the processor's clock (`perf`,
+on a machine whose counters of instructions cannot be read), one
+thread reading the first query: a fifth of the time in finding the
+rows of a leaf, and of that half on one instruction, the 128 asks for
+the next leaf's memory made at once, where a processor follows a dozen
+or so and stops at the next until one is done; a fourteenth comparing
+every row's key with the end of its run, which only the last leaf of a
+run can pass; a tenth looking a leaf up in the page cache, which is
+not changed here; and of the walk, the integers stepped over one by
+one. Three changes, each measured against the code without it in one
+process, query by query in turn, the best of fifteen (runs from one
+process to the next differed by more than they did): the end is
+compared with a leaf's last key, and with each row's only in the leaf
+that holds it, 3 to 7 parts in a hundred; the next leaf is asked for a
+part before each step of the walk, about 9, and into the processor's
+second level rather than its first, within what runs differ by; and up
+to four integers side by side are stepped over together, from 32 bytes
+looked at at once, 10 to 20 (`DESIGN.md`,
+"Counting and grouping a whole table"). Tried and left out: a group
+found with no branch among the few there are, which was slower, and
+asks for fewer of the next leaf's lines, slower too.
+
+Measured again by `what_a_scan_costs`, three times with `main`'s scan
+and three with this, in turn, on a 4-core 2.1 GHz Xeon on another day
+(rows a second, the least time of seven runs):
+
+| | One thread, `main` | One thread, now | Four, `main` | Four, now |
+|---|---:|---:|---:|---:|
+| Q1 | 12.4, 15.5, 16.8M | 16.3, 16.4, 18.5M | 52.4, 59.8, 63.1M | 57.9, 58.1, 66.7M |
+| Q6 | 12.4, 12.7, 13.1M | 13.1, 20.3, 20.4M | 59.1, 67.6, 70.0M | 66.6, 70.9, 73.3M |
+
+That machine is slower than the table's: `main`'s scan reads the
+first query there at 12.4 to 16.8M on a thread, where the table has
+18.6 to 21.0, and its runs differ by a third. On one thread the scan
+now reads the first query at 16.3 to 18.5M there and the sixth at 13.1
+to 20.4M, against 12.4 to 16.8 and 12.4 to 13.1; on four, which share
+the memory, by less. Clear of G6's 20M a core on that machine it is
+not, and on the table's machine it was not measured again. The answers are the same as before, to the last bit:
+the order rows are added in is not changed.
 
 **An idle server.** The scan and the rest of phases 1 to 5 are 1.4 MB
 of code in a cluster's server that `main`'s does not have, and an idle
@@ -3748,16 +4050,105 @@ own measure: servers of their own have memory and a bus each, which
 these share, and nothing here says how it goes past four. And for a
 core it is 9.9 to 11.9M rows a second, about half the 20M G6 asks and
 two thirds of what the engine's scan reads on one core the same day.
-Where that third goes was not measured: each shard is asked an average
-as a sum and a count, so for more sums than the query has; a server's
-shards are read side by side on its one core; and each run is a
-request through the database to the shards.
+
+**Where the third went.** Sampled by the processor's clock on every
+core (`perf -a`) while the first query was asked over and over, after
+the same load. On one server of a core: nine tenths of its core in the
+scan's own work, in the shares the engine's own scan has (above); 6
+parts in a hundred in the checkpoint of the load, still packing its
+pages for the archive while the query was measured; the rest, the
+request, the answers put together and the threads that wait, 4. With
+four servers of a core each: 88 parts in a hundred of every core in
+the scan, and 9 idle, a server whose shard is read waiting for the
+slowest to be read; no checkpoint. None of the three things this
+section first suspected shows: an average asked as a sum and a count
+shares the sum the query asks of the same column, and its count is
+the group's rows, which the scan keeps anyway; a server's shards read
+side by side on its one core and the request through the database are
+in the 4. So a core through the servers read two thirds of the
+engine's scan for three reasons: the scan's own speed, which bounds
+both; on one server, a checkpoint that was not the query's; with four,
+a machine's memory shared by four processes, which costs the engine's
+own scan on four threads a tenth too (above), and the wait for the
+slowest. `what_an_analysis_over_servers_costs` now has the load
+checkpointed before it measures, as data at rest is, and the scan is
+faster (above).
+
+Five runs of `main`'s and five of this, in turn, on the machine of the
+second table above, the same day; `main`'s measure as it was, without
+the checkpoint first:
+
+| | Q1, `main` | Q1, now | for each server, `main` | now | of linear, `main` | now |
+|---|---:|---:|---:|---:|---:|---:|
+| One server, a core | 9.5 to 13.0M | 12.6 to 17.9M | | | | |
+| Two, a core each | 22.9 to 30.8M | 27.4 to 35.8M | 11.4 to 15.4M | 13.7 to 17.9M | 0.92 to 1.23 | 0.82 to 1.09 |
+| Four, a core each | 40.6 to 58.5M | 51.4 to 67.7M | 10.2 to 14.6M | 12.9 to 16.9M | 0.88 to 1.32 | 0.72 to 1.34 |
+| One server, every core | 44.1 to 51.6M | 51.2 to 61.5M | | | | |
+
+| | Q6, `main` | Q6, now | for each server, `main` | now | of linear, `main` | now |
+|---|---:|---:|---:|---:|---:|---:|
+| One server, a core | 11.8 to 14.2M | 18.3 to 19.8M | | | | |
+| Two, a core each | 25.9 to 34.5M | 28.4 to 39.1M | 13.0 to 17.2M | 14.2 to 19.6M | 1.07 to 1.32 | 0.78 to 1.03 |
+| Four, a core each | 46.2 to 56.7M | 54.8 to 77.1M | 11.6 to 14.2M | 13.7 to 19.3M | 0.90 to 1.01 | 0.72 to 1.03 |
+| One server, every core | 47.0 to 59.2M | 54.8 to 66.8M | | | | |
+
+One server of a core now reads the first query at 17.2 to 17.9M in
+four runs of five (12.6 in the other), what the engine's own scan reads
+on a thread there, 16.3 to 18.5M: through a server, nothing of the
+third is left. Four servers read it at 12.9 to 16.9M a core, where
+`main`'s read 10.2 to 14.6M; the middle of five is 0.90 of linear,
+where `main`'s was 0.94, the ratio moving with one server's figure as
+much as with four's. That is still not G6's 20M a core, and not on
+servers of their own. What is left between a core and 20M is the scan:
+half its time is the walk along each row to its eleventh column, past
+the columns the query does not read, and near a fifth is waiting for
+memory, the next leaf's and the page cache's to find it, which with
+columns stored apart would be the query's columns alone (`SCALING.md`, "Open questions", "A row format for scans").
 
 The answers are one answer over one server, two, four and every core,
 but for the rounding of their sums: each shard's tree
 is shaped by the order its rows were written in, eight inserts at a
 time, and so is the order its runs are added in. From one run to the
 next on the same rows, they are the same to the last bit.
+
+### TPC-H's other queries
+
+G6 asks every TPC-H answer to be DuckDB's; seventeen of the twenty-two
+queries are now asked and compared, and the other five are not
+answered yet (`SCALING.md`, section 6, "TPC-H's queries").
+`bench/tpch_tables.py
+generate` writes the benchmark's eight tables as its own generator
+draws them (TPC-H 3.0.1, section 4.2.3: the same keys, domains and
+relations between columns, from a generator of the script's own with a
+fixed seed; money as floats, as above). `tpch_over_servers`
+(`server/tests/cluster.rs`, which says how to run it) loads them into a
+sharded database of four shards on two servers, `orders` and
+`lineitem` split by the order's key and the other six reference tables,
+and asks the seventeen queries section 1's rules allow
+(`SCALING.md`, section 6, "TPC-H's queries"), with the parameters of
+the benchmark's validation run; `bench/tpch_tables.py compare` asks
+DuckDB 2.0.1 the benchmark's SQL of the same tables and compares. At
+scale factor 0.1, 599,562 lines: all seventeen are DuckDB's answers,
+the same rows in the same order, every text, date and integer the
+same, and every float within a part in a billion. With one figure
+changed by a part in a million the script names it and fails. Where
+the benchmark orders by keys two rows may share, both are given one
+more key (`c_custkey` in Q10, `ps_partkey` in Q11, `o_orderkey` in
+Q18), so that there is one order to compare.
+
+Each took 0.01 to 0.6 s there, but Q18, 3.6 s, on the 2.1 GHz machine
+above: the executor's, all but the first and
+sixth, which are the scan's, joining by a lookup for each row. Q11 as
+the benchmark writes it did not finish within the client's minute for
+a statement: the executor works the subquery in its `having` out again
+for each group, though it reads nothing of the group. It is asked in
+two statements, its subquery first. Q16's `not in` a subquery's list
+is asked as a join that leaves those suppliers out; and Q18's `in` the orders of
+large quantities as a `having` over its own groups, each one order,
+where a subquery for each order took 21 s once and more than a minute
+once. Both give the same rows (`SCALING.md`, section 6).
+Q17's and Q22's subqueries, which read rows by a key their table is not
+split by, are each refused.
 
 ### A query over shards that sleep
 
@@ -3796,6 +4187,23 @@ of the rule that takes a shard up when it is read again soon after: as
 much as taking it up cost before. A count of awake shards makes 128
 requests of the store on both builds alike, two for each shard; what
 they are was not looked into here.
+
+Since then a take-up asks the store what it can at once ("In an object
+store"), where the store is slow enough for that to be worth a thread
+(`DESIGN.md`, "Pages in the archive"). The same test on the build
+before that change (`main`) and after it, on one machine, the two run
+in turn, four runs each:
+
+| | before | after |
+|---|---:|---:|
+| A count over 64 shards asleep | 30.0 to 34.0 ms, 792 requests | 26.5 to 39.0 ms, 744 to 747 requests |
+| The same count again at once: taken up | 291.7 to 333.9 ms, 3,200 requests | 269.2 to 307.3 ms, 2,484 to 2,494 requests |
+| Awake | 1.6 to 2.3 ms, 128 requests | 1.5 to 2.1 ms, 128 requests |
+
+The stand-in answers in the same process, so nothing here is made at
+once: what the read where they lie saves is a request for each shard
+whose layers' ends came with their beginnings, and the take-up a fifth
+of its requests.
 
 ### Queries at one moment
 
@@ -3989,6 +4397,7 @@ BENCH_TLS=1 BENCH_WORKLOADS=session ./target/release/bench --only ours   # this 
 ./target/release/bench-standard --ycsb --only ours,postgres   # YCSB A, B, C, F: BENCH_YCSB_RECORDS and BENCH_YCSB_OPERATIONS (100,000)
 BENCH_TPCC_BATCH=1 ./target/release/bench-standard --tpcc --only ours   # TPC-C's writing transactions sent to this server as batches
 ./target/release/bench-standard --order   # transactions across shards, on a model of the cluster's order: see BENCH_ORDER_* in bench/src/bin/bench-standard/order.rs
+python3 bench/clients/across.py --server <a server built with cluster> --server-of before=<that checkout's server> --checkout before=<a checkout> --checkout after=.   # what a transaction across shards costs each client: --servers 2 for two behind a router
 ./target/release/bench --accounts      # one user's account list, over the rows and from a summary index
 BENCH_SERVER_LOG=server.log ./target/release/bench --only ours
 BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each server on one CPU, under 256 MB

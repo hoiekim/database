@@ -12,7 +12,7 @@ import { DbError, ErrorCode, errorCodeFromWire } from "./errors.js";
 import { MAX_SCALE, type WireValue } from "./values.js";
 
 /** The version of the protocol this client speaks. */
-export const PROTOCOL_VERSION = 11;
+export const PROTOCOL_VERSION = 12;
 /** The largest frame either side accepts. */
 export const MAX_FRAME = 256 * 1024 * 1024;
 /** How deep expressions, queries, lists and list types may nest. */
@@ -1141,6 +1141,28 @@ function putShard(w: Writer, s: ast.ShardRequest): void {
       putTable(w, s.def);
       w.varint(fits(s.key, 0xffff_ffff));
       return w.flag(s.ifNotExists);
+    case "begin":
+      w.u8(6);
+      w.flag(s.at !== null);
+      if (s.at !== null) w.zigzag(s.at);
+      return;
+    case "begin_with":
+      w.u8(13);
+      w.flag(s.at !== null);
+      if (s.at !== null) w.zigzag(s.at);
+      w.flag(s.statement !== null);
+      if (s.statement !== null) putRequest(w, s.statement);
+      return;
+    case "seal":
+      return w.u8(7);
+    case "commit":
+      w.u8(8);
+      w.varint(s.parts.length);
+      for (const [shard, ticket] of s.parts) {
+        w.varint(fits(shard, 0xffff_ffff));
+        w.blob(ticket);
+      }
+      return;
   }
 }
 

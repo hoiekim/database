@@ -1149,7 +1149,9 @@ admin.admin().shard_database("shop", 4, &[("orders", &["customer"]), ("items", &
   statement of theirs for a second shard is refused (`SeveralShards`).
   Where `transaction` has gone over to an exclusive run after
   conflicts and is refused so, it runs optimistically again, up to 24
-  runs in all, and then gives the last `Conflict`. A reading
+  runs in all, and then gives the last `Conflict`; a run that came to
+  several shards and conflicted is never followed by an exclusive one,
+  but by those runs. A reading
   transaction reads each shard as it was when it first came to it, so
   what it reads on two shards may be of two moments. A savepoint
   stands on every shard the transaction comes to.
@@ -1164,11 +1166,27 @@ trip, as on any database; what reads only reference tables goes to the
 shards in turn, and anything else to the server it is connected to,
 which sends it on. A shard that has been split since says so, and the
 client reads the map again and sends that statement the long way once.
-A transaction is begun on each shard it comes to by the Rust client;
-the TypeScript, Python, Go, Java, C#, Swift and C++ clients send a
-transaction's statements to the server they are connected to, which
-does the same: one round trip more inside the cluster for each, and
-nothing else differs. Their names for the
+Every client begins a transaction on each shard it comes to, and sends
+each statement of it straight to its shard, so a statement inside a
+transaction is one round trip as well. The beginning on a shard goes
+with the transaction's first statement there, in the same round trip,
+unless savepoints stand, which the shard is given first, or the
+transaction only reads, when the shard is begun on its own. An
+optimistic transaction's beginning on a shard also gives it the ticket
+its part will be sealed under. One that stayed on one shard commits
+there; one that came to several seals its part on each and is committed
+by the server it is connected to, all in one round trip: the seals and
+the commit that names their tickets go at once, and a shard that is
+brought the commit first waits for its seal. A rollback, and a
+savepoint, go to every shard at once too. A shard that
+has been split since the transaction began says so, and the transaction
+conflicts, to be run again by the map as it is now. A shard whose server
+let it go since the client last used it (a move does) closed the
+connections kept to it: the transaction's beginning there, refused so
+with `Connection`, is sent once more on a new connection, which finds
+the shard where it is now; what went with it was undone with the
+connection. The
+other clients' names for the
 four requests: `createShardedDatabase`, `createShardedTable`,
 `createReferenceTable` and `shardDatabase` in TypeScript, Java and
 Swift, `CreateShardedDatabase`, `CreateShardedTable`,

@@ -87,9 +87,10 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
   `UInt64`: a number past its field does not compile. `seconds`,
   `minutes`, `hours` and `days` throw a `ValueError` for a span that 64
   bits of microseconds do not hold.
-- **It greets the server with protocol version 11** (`protocolVersion`),
-  so it needs a server that speaks it: one released with sharded databases
-  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
+- **It greets the server with protocol version 12** (`protocolVersion`),
+  so it needs a server that speaks it: one that begins a
+  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
+  version 12) or later. An older server refuses the
   greeting with `.protocolMismatch`, which `connect` throws; the client
   does not fall back to an older version. Upgrade the server first: a
   server answers every older client as before.
@@ -103,11 +104,8 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
 - **`moveDatabase(_:from:to:)` is a function of its own**, as in the
   Rust client, and needs no feature to be turned on: it works with any
   source server built with `cluster`.
-- **A transaction of a sharded database goes through the server the
-  client is connected to**, which sends each of its statements on: one
-  round trip more inside the cluster, where the Rust client runs it on
-  the shards itself. Outside a transaction a statement for one shard
-  goes straight to it, as with the Rust client: told by the server's
+- **A statement of a sharded database for one shard goes straight to
+  it**, as with the Rust client: told by the server's
   greeting that the database is sharded, the client reads its shard map
   (and its tables) once, and sends a query, insert, update, delete,
   prepared statement or batch whose rows are all one shard's by their
@@ -120,7 +118,9 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
   their own types, one of which is the shard key `eq` one value. A
   shard that refuses a statement with `.wrongShard` (the shards changed
   since the map was read) has the client read the map again and send
-  the statement to the database itself, that once.
+  the statement to the database itself, that once. A transaction is
+  begun on each shard a statement of it comes to, and each of its
+  statements goes straight to its shard, as the Rust client runs it.
 - **TLS is the system's**: OpenSSL on Linux, the Network framework on
   macOS (see "TLS" below).
 - **`serial(work)` begins a serial transaction** on a directory held in

@@ -272,6 +272,12 @@ pub struct ClusterConfig {
     /// split, as for `split_bytes`. Zero: never by its commits.
     #[cfg(feature = "cluster")]
     pub split_commits: u64,
+    /// A server that answers fewer requests a second than this gives no
+    /// database away for having more to do than another (200). Not an
+    /// operator's setting: a test of placement sets it low, so that what
+    /// it checks does not hang on how fast the machine answers.
+    #[cfg(feature = "cluster")]
+    pub worth_balancing: u64,
     /// The zone this server is in, as the cluster tells servers apart
     /// by what they fail with (a building, a rack, a cloud's zone): the
     /// copies of a part's log go to as many zones as there are, up to
@@ -306,6 +312,8 @@ impl ClusterConfig {
             split_bytes: 1 << 30,
             #[cfg(feature = "cluster")]
             split_commits: 5_000,
+            #[cfg(feature = "cluster")]
+            worth_balancing: 200,
             #[cfg(feature = "cluster")]
             zone: String::new(),
             #[cfg(feature = "cluster")]

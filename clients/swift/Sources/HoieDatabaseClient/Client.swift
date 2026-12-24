@@ -491,9 +491,13 @@ public class Db {
 /// which rolls it back.
 public final class Transaction: Db {
     private var lease: Lease?
+    /// In a sharded database: the transaction as it is on each shard it
+    /// has come to, in place of `lease`. Nil once it has ended.
+    private var across: Across?
     private let lock = NSLock()
     private var conflictSeen = false
     private var severalShardsSeen = false
+    private var spannedSeen = false
     /// How to begin it, while it has not begun on the server: its first
     /// statement takes the begin along.
     private var pending: (kind: TxnKind, lockWaitMs: UInt64)?
@@ -501,6 +505,20 @@ public final class Transaction: Db {
     init(_ lease: Lease, pending: (kind: TxnKind, lockWaitMs: UInt64)? = nil) {
         self.lease = lease
         self.pending = pending
+    }
+
+    /// A transaction of a sharded database, which has begun nowhere: it
+    /// begins on each shard its statements come to.
+    init(_ across: Across) {
+        self.across = across
+    }
+
+    /// Whether, in a sharded database, it has come to more than one shard:
+    /// no run of its work can then be the only writer.
+    var spanned: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return spannedSeen
     }
 
     /// Whether the server has ended the transaction because a commit made
@@ -533,6 +551,15 @@ public final class Transaction: Db {
     override func exchange(_ request: Request) throws -> Response {
         lock.lock()
         defer { lock.unlock() }
+        if let across = across {
+            defer { spannedSeen = spannedSeen || across.spans }
+            do {
+                return try across.call(request)
+            } catch {
+                note(error)
+                throw error
+            }
+        }
         guard let current = lease, let conn = current.conn else {
             throw endedError()
         }
@@ -564,6 +591,16 @@ public final class Transaction: Db {
     private func finish(_ request: Request) throws {
         lock.lock()
         defer { lock.unlock() }
+        if let ending = across {
+            across = nil
+            do {
+                try ending.finish(commit: request == .commit)
+            } catch {
+                note(error)
+                throw error
+            }
+            return
+        }
         let taken = lease
         lease = nil
         guard let current = taken, let conn = current.conn else {
@@ -595,7 +632,7 @@ public final class Transaction: Db {
     public var ended: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return lease == nil
+        return lease == nil && across == nil
     }
 
     /// Makes the transaction's changes permanent and visible. When this
@@ -844,6 +881,9 @@ public final class Client: Db {
 
     private func begin(_ kind: TxnKind) throws -> Transaction {
         let lease = try pool.acquire()
+        if let transaction = try beginAcross(kind, lease) {
+            return transaction
+        }
         do {
             guard let conn = lease.conn else {
                 throw lost("the connection is closed")
@@ -886,7 +926,25 @@ public final class Client: Db {
     /// and it reads and holds nothing.
     private func beginLater(_ kind: TxnKind) throws -> Transaction {
         let lease = try pool.acquire()
+        if let transaction = try beginAcross(kind, lease) {
+            return transaction
+        }
         return Transaction(lease, pending: (kind: kind, lockWaitMs: lockWaitMs))
+    }
+
+    /// In a sharded database, a transaction that has begun nowhere: it
+    /// begins on each shard its statements come to, and on none before.
+    /// `lease`, which found the database sharded, is given back first. Nil
+    /// for a database that is not sharded.
+    private func beginAcross(_ kind: TxnKind, _ lease: Lease) throws -> Transaction? {
+        guard lease.conn?.sharded == true else {
+            return nil
+        }
+        lease.release()
+        guard let shards = try pool.shards() else {
+            throw DbError(.internal, "the database is no longer sharded")
+        }
+        return Transaction(Across(pool, shards, kind, lockWaitMs: lockWaitMs))
     }
 
     /// Runs `work(tx)` in a writing transaction: commits if it returns,
@@ -919,9 +977,10 @@ public final class Client: Db {
     ///
     /// On a sharded database a transaction whose statements come to two
     /// shards cannot be the only writer of both, and is refused as one
-    /// with `.severalShards`. `work` is then run beside the other writers
-    /// again, after each conflict, until it commits or it has been run 24
-    /// times in all; after that the last conflict is thrown.
+    /// with `.severalShards`. Once a run has come to two, or has been
+    /// refused so, `work` is run beside the other writers again, after
+    /// each conflict, until it commits or it has been run 24 times in all;
+    /// after that the last conflict is thrown.
     public func transaction<T>(_ work: (Transaction) throws -> T) throws -> T {
         // Where conflicts are the rule, a run beside the others mostly
         // conflicts: a second such run is not made, and of the first runs
@@ -950,6 +1009,10 @@ public final class Client: Db {
                 if run == 0 {
                     contention.noteFirstRun(conflicted: true, stoodFor: 1)
                 }
+                // One that came to several shards cannot be their only writer.
+                if tx.spanned {
+                    return try acrossShards(work, made: runs, last: error)
+                }
                 continue
             }
             do {
@@ -958,6 +1021,9 @@ public final class Client: Db {
                 conflict = failure
                 if run == 0 {
                     contention.noteFirstRun(conflicted: true, stoodFor: 1)
+                }
+                if tx.spanned {
+                    return try acrossShards(work, made: runs, last: failure)
                 }
                 continue
             }
@@ -985,8 +1051,8 @@ public final class Client: Db {
     }
 
     /// The rest of `transaction` for one that spans shards of a sharded
-    /// database, whose run as the only writer was refused for it: `work`
-    /// is run beside the other writers, again after each conflict, until
+    /// database, which came to several or whose run as the only writer was
+    /// refused for it: `work` is run beside the other writers, again after each conflict, until
     /// it commits or `runsAcrossShards` runs were made in all, `made` of
     /// them before these. Then what the last conflict threw is thrown,
     /// which is `last` if none of these runs conflicted.
@@ -994,6 +1060,12 @@ public final class Client: Db {
         var runs = made
         var conflict = last
         while runs < runsAcrossShards {
+            if runs > 1 {
+                // After the second run each waits a moment first, more each
+                // time up to 10 ms, for the commits it conflicts with to be
+                // over.
+                Thread.sleep(forTimeInterval: Double(min(runs, 10)) / 1000)
+            }
             runs += 1
             let tx = try beginLater(.optimistic)
             let value: T

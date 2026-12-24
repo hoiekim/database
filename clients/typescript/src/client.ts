@@ -4,7 +4,7 @@ import type * as ast from "./ast.js";
 import { ColumnDef, Delete, IndexDef, Insert, Query, RIGHT_NAMES, type Rights, TableDef, TableDelete, TableQuery, TableUpdate, Update, rightsBits, type Arg } from "./builders.js";
 import { type Config, type Conn, type Connector, type Lease, Pool, configFromUrl } from "./conn.js";
 import { DbError, ErrorCode } from "./errors.js";
-import { Shards } from "./shards.js";
+import { Across, Shards } from "./shards.js";
 import { type ReadValue, Timestamp, type Value, type WireValue, fromWire, toWire } from "./values.js";
 
 function unexpected(what: string): DbError {
@@ -432,7 +432,8 @@ function ended(): DbError {
 /**
  * An open transaction. Statements run through it see each other's
  * effects; nobody else sees them until `commit`. It occupies one pooled
- * connection until it is committed or rolled back: end every transaction
+ * connection until it is committed or rolled back (in a sharded
+ * database, one to each shard it has come to): end every transaction
  * that is begun, or use `Client.transaction`, which does.
  *
  * After a statement fails, the transaction can only be rolled back, or
@@ -440,19 +441,23 @@ function ended(): DbError {
  */
 export class Transaction extends Db {
   private lease: Lease | null;
+  /** In a sharded database: the transaction as it is on each shard it has come to, in place of `lease`. */
+  private across: Across | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private didConflict = false;
   private didSpanShards = false;
+  private didSpan = false;
   /**
    * How to begin it, while it has not begun on the server: its first
    * statement takes the begin along.
    */
   private pending: { txn: ast.TxnKind; lockWaitMs: bigint } | null;
 
-  constructor(lease: Lease, pending: { txn: ast.TxnKind; lockWaitMs: bigint } | null = null) {
+  constructor(lease: Lease | null, pending: { txn: ast.TxnKind; lockWaitMs: bigint } | null = null, across: Across | null = null) {
     super();
     this.lease = lease;
     this.pending = pending;
+    this.across = across;
   }
 
   /**
@@ -473,8 +478,13 @@ export class Transaction extends Db {
     return this.didSpanShards;
   }
 
+  /** Whether, in a sharded database, it has come to more than one shard. */
+  get spansShards(): boolean {
+    return this.didSpan;
+  }
+
   get ended(): boolean {
-    return this.lease === null;
+    return this.lease === null && this.across === null;
   }
 
   /** One request at a time, in the order they were made. */
@@ -492,6 +502,14 @@ export class Transaction extends Db {
 
   call(request: ast.Request): Promise<ast.Response> {
     return this.inTurn(async () => {
+      const across = this.across;
+      if (across !== null) {
+        try {
+          return await across.call(request).catch((e) => this.note(e));
+        } finally {
+          this.didSpan ||= across.spans;
+        }
+      }
       const lease = this.lease;
       if (!lease) throw ended();
       const begin = this.pending;
@@ -519,6 +537,12 @@ export class Transaction extends Db {
 
   private finish(kind: "commit" | "rollback"): Promise<void> {
     return this.inTurn(async () => {
+      const across = this.across;
+      if (across !== null) {
+        this.across = null;
+        await across.finish(kind === "commit").catch((e) => this.note(e));
+        return;
+      }
       const lease = this.lease;
       if (!lease) throw ended();
       this.lease = null;
@@ -721,6 +745,10 @@ export class Client extends Db {
 
   private async beginWith(txn: ast.TxnKind): Promise<Transaction> {
     const lease = await this.pool.acquire();
+    if (this.pool.sharded) {
+      lease.release();
+      return this.across(txn);
+    }
     try {
       ok(await lease.conn.call({ kind: "begin", txn, lockWaitMs: BigInt(Math.trunc(this.config.lockWait * 1000)) }));
     } catch (e) {
@@ -738,7 +766,19 @@ export class Client extends Db {
    */
   private async beginLater(txn: ast.TxnKind): Promise<Transaction> {
     const lease = await this.pool.acquire();
+    if (this.pool.sharded) {
+      lease.release();
+      return this.across(txn);
+    }
     return new Transaction(lease, { txn, lockWaitMs: BigInt(Math.trunc(this.config.lockWait * 1000)) });
+  }
+
+  /**
+   * A transaction of a sharded database, which has begun nowhere: it
+   * begins on each shard its statements come to, and on none before.
+   */
+  private across(txn: ast.TxnKind): Transaction {
+    return new Transaction(null, null, new Across(this.shards, this.pool, txn, BigInt(Math.trunc(this.config.lockWait * 1000))));
   }
 
   /**
@@ -796,7 +836,8 @@ export class Client extends Db {
    * enough to notice when the conflicts are over.
    *
    * In a sharded database a transaction that comes to several shards
-   * cannot be the only writer. When that run is refused with
+   * cannot be the only writer. Once a run has come to several, or a run
+   * as the only writer is refused a second shard with
    * `ErrorCode.SeveralShards`, `work` is run beside the others again for
    * as long as it conflicts, up to 24 runs in all, and the conflict of
    * the last is then thrown.
@@ -817,6 +858,9 @@ export class Client extends Db {
     let across = false;
     let conflict: unknown;
     for (let run = 0; !across || run < RUNS_ACROSS; run++) {
+      // Runs across shards after the second wait a moment, more each
+      // time up to 10 ms, for the commits they conflict with to be over.
+      if (across && run > 1) await new Promise((resolve) => setTimeout(resolve, Math.min(run, 10)));
       if (!across && (run >= this.pool.config.optimisticRuns || (run === 0 ? first === null : this.pool.contended()))) {
         const tx = await this.beginLater("exclusive");
         let value: T;
@@ -834,7 +878,7 @@ export class Client extends Db {
         try {
           await tx.commit();
         } catch (e) {
-          if (!(e instanceof DbError && e.code === ErrorCode.SeveralShards)) throw e;
+          if (!(e instanceof DbError && e.code === ErrorCode.SeveralShards) && !tx.cameToSeveralShards) throw e;
           across = true;
           continue;
         }
@@ -849,6 +893,8 @@ export class Client extends Db {
         await tx.abandon();
         if (!conflicted) throw e;
         if (run === 0) this.pool.noteFirstRun(true, 1);
+        // One that came to several shards cannot be their only writer.
+        across ||= tx.spansShards;
         conflict = e;
         continue;
       }
@@ -857,6 +903,7 @@ export class Client extends Db {
       } catch (e) {
         if (!(e instanceof DbError && e.code === ErrorCode.Conflict)) throw e;
         if (run === 0) this.pool.noteFirstRun(true, 1);
+        across ||= tx.spansShards;
         conflict = e;
         continue;
       }

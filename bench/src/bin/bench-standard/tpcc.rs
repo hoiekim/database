@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use database_client::*;
 
+use crate::mysql::{MyConn, MyError, P};
 use crate::{PgConn, Target};
 
 /// Whether the target is a sharded database: its tables are then split
@@ -344,6 +345,38 @@ fn sql_schema() -> Vec<String> {
     statements
 }
 
+/// The tables, as a server that speaks MySQL's protocol takes them: text
+/// is a `varchar`, short where an index holds it, and the history's id is a number the
+/// server counts, which needs a key of its own.
+fn my_schema() -> Vec<String> {
+    let mut statements = Vec::new();
+    for table in TABLES {
+        let columns: Vec<String> = table
+            .columns
+            .iter()
+            .map(|(name, kind)| match kind {
+                Int => format!("{name} bigint NOT NULL"),
+                Money(precision, scale) => format!("{name} decimal({precision},{scale}) NOT NULL"),
+                // An index's key is at most 3,072 bytes, a character four.
+                Text if table.index.is_some_and(|(_, columns)| columns.contains(name)) => format!("{name} varchar(64) NOT NULL"),
+                Text => format!("{name} varchar(500) NOT NULL"),
+                Time => format!("{name} datetime(6) NOT NULL"),
+                IntOrNull => format!("{name} bigint"),
+                TimeOrNull => format!("{name} datetime(6)"),
+                Id => format!("{name} bigint NOT NULL AUTO_INCREMENT"),
+            })
+            .collect();
+        let mut keys = vec![format!("PRIMARY KEY ({})", table.key.join(", "))];
+        keys.extend(table.columns.iter().filter(|(_, kind)| matches!(kind, Id)).map(|(name, _)| format!("KEY ({name})")));
+        statements.push(format!("CREATE TABLE {} ({}, {})", table.name, columns.join(", "), keys.join(", ")));
+        if let Some((name, columns)) = table.index {
+            let columns: Vec<String> = columns.iter().map(|c| c.strip_prefix('-').map_or(c.to_string(), |c| format!("{c} DESC"))).collect();
+            statements.push(format!("CREATE INDEX {name} ON {} ({})", table.name, columns.join(", ")));
+        }
+    }
+    statements
+}
+
 // ---------------------------------------------------------------- load
 
 /// A value of a row to load.
@@ -517,10 +550,13 @@ async fn insert(target: &Target, worker: usize, table: &Table, rows: Vec<Vec<F>>
             }
             db.insert(insert).await.unwrap_or_else(|e| panic!("loading {}: {e}", table.name));
         }
-        Target::Pg(_) => {
+        Target::Pg(_) | Target::My(_) => {
             let values: Vec<String> = rows.iter().map(|row| format!("({})", row.iter().map(F::sql).collect::<Vec<_>>().join(","))).collect();
             let sql = format!("INSERT INTO {} ({}) VALUES {}", table.name, table.loaded().collect::<Vec<_>>().join(","), values.join(","));
-            target.pg(worker).batch_execute(&sql).await.unwrap_or_else(|e| panic!("loading {}: {e}", table.name));
+            match target {
+                Target::Pg(_) => target.pg(worker).batch_execute(&sql).await.unwrap_or_else(|e| panic!("loading {}: {e}", table.name)),
+                _ => target.my(worker).batch_execute(&sql).await.unwrap_or_else(|e| panic!("loading {}: {e}", table.name)),
+            }
         }
     }
 }
@@ -533,6 +569,11 @@ pub async fn load(target: &Target, warehouses: i64) {
         Target::Pg(_) => {
             for statement in sql_schema() {
                 target.pg(0).batch_execute(&statement).await.unwrap_or_else(|e| panic!("{statement}: {e}"));
+            }
+        }
+        Target::My(_) => {
+            for statement in my_schema() {
+                target.my(0).batch_execute(&statement).await.unwrap_or_else(|e| panic!("{statement}: {e}"));
             }
         }
     }
@@ -1194,6 +1235,153 @@ async fn stock_level_pg(pg: &PgConn, retried: &AtomicU64, w: i64, d: i64, thresh
     })
 }
 
+// The same five against a server that speaks MySQL's protocol (TiDB).
+// It has no `RETURNING`: a row an `UPDATE` changes is read after it, by
+// the same transaction, which holds it. And no `::` casts.
+
+const MY_D_NEXT: &str = "UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = $1 AND d_id = $2";
+const MY_D_NEXT_READ: &str = "SELECT d_tax, d_next_o_id - 1 FROM district WHERE d_w_id = $1 AND d_id = $2";
+const MY_ITEM: &str = "SELECT CAST(i_price * 100 AS SIGNED), i_name, i_data FROM item WHERE i_id = $1";
+const MY_OL_INS: &str = "INSERT INTO order_line (ol_w_id, ol_d_id, ol_o_id, ol_number, ol_i_id, ol_supply_w_id, ol_delivery_d, ol_quantity, ol_amount, ol_dist_info) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8 * 0.01, $9)";
+const MY_W_PAY: &str = "UPDATE warehouse SET w_ytd = w_ytd + $2 * 0.01 WHERE w_id = $1";
+const MY_W_PAY_READ: &str = "SELECT w_name, w_street_1, w_street_2, w_city, w_state, w_zip FROM warehouse WHERE w_id = $1";
+const MY_D_PAY: &str = "UPDATE district SET d_ytd = d_ytd + $3 * 0.01 WHERE d_w_id = $1 AND d_id = $2";
+const MY_D_PAY_READ: &str = "SELECT d_name, d_street_1, d_street_2, d_city, d_state, d_zip FROM district WHERE d_w_id = $1 AND d_id = $2";
+const MY_C_UPD: &str = "UPDATE customer SET c_balance = c_balance - $4 * 0.01, c_ytd_payment = c_ytd_payment + $4 * 0.01, c_payment_cnt = c_payment_cnt + 1 WHERE c_w_id = $1 AND c_d_id = $2 AND c_id = $3";
+const MY_C_UPD_BC: &str = "UPDATE customer SET c_balance = c_balance - $4 * 0.01, c_ytd_payment = c_ytd_payment + $4 * 0.01, c_payment_cnt = c_payment_cnt + 1, c_data = LEFT(CONCAT($5, c_data), 500) WHERE c_w_id = $1 AND c_d_id = $2 AND c_id = $3";
+const MY_H_INS: &str = "INSERT INTO history (h_c_id, h_c_d_id, h_c_w_id, h_d_id, h_w_id, h_date, h_amount, h_data) VALUES ($1, $2, $3, $4, $5, now(), $6 * 0.01, $7)";
+const MY_O_CARRIER: &str = "UPDATE orders SET o_carrier_id = $4 WHERE o_w_id = $1 AND o_d_id = $2 AND o_id = $3";
+const MY_O_CARRIER_READ: &str = "SELECT o_c_id FROM orders WHERE o_w_id = $1 AND o_d_id = $2 AND o_id = $3";
+const MY_OL_DELIVER: &str = "UPDATE order_line SET ol_delivery_d = now() WHERE ol_w_id = $1 AND ol_d_id = $2 AND ol_o_id = $3";
+const MY_OL_DELIVER_READ: &str = "SELECT CAST(ol_amount * 100 AS SIGNED) FROM order_line WHERE ol_w_id = $1 AND ol_d_id = $2 AND ol_o_id = $3";
+const MY_C_DELIVER: &str = "UPDATE customer SET c_balance = c_balance + $4 * 0.01, c_delivery_cnt = c_delivery_cnt + 1 WHERE c_w_id = $1 AND c_d_id = $2 AND c_id = $3";
+
+/// `pg_end`, for a server that speaks MySQL's protocol.
+pub(crate) async fn my_end(my: &MyConn, retried: &AtomicU64, what: &str, result: Result<Outcome, MyError>) -> Option<Outcome> {
+    let ended = match result {
+        Ok(Outcome::Committed) => my.batch_execute("COMMIT").await.map(|()| Outcome::Committed),
+        Ok(Outcome::RolledBack) => my.batch_execute("ROLLBACK").await.map(|()| Outcome::RolledBack),
+        Err(e) => Err(e),
+    };
+    match ended {
+        Ok(outcome) => Some(outcome),
+        Err(e) if e.retryable() => {
+            let _ = my.batch_execute("ROLLBACK").await;
+            retried.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        Err(e) => panic!("{what}: {e}"),
+    }
+}
+
+/// `pg_transaction`, for a server that speaks MySQL's protocol.
+macro_rules! my_transaction {
+    ($my:expr, $retried:expr, $what:expr, $body:expr) => {
+        loop {
+            $my.batch_execute("BEGIN").await.unwrap();
+            let result: Result<Outcome, $crate::mysql::MyError> = $body.await;
+            if let Some(outcome) = $crate::tpcc::my_end($my, $retried, $what, result).await {
+                break outcome;
+            }
+        }
+    };
+}
+pub(crate) use my_transaction;
+
+async fn my_customer(my: &MyConn, w: i64, d: i64, customer: &Customer) -> Result<i64, MyError> {
+    match customer {
+        Customer::Id(c) => Ok(*c),
+        Customer::Last(last) => {
+            let ids = my.query(PG_C_BY_NAME, &[P::I(w), P::I(d), P::S(last)]).await?;
+            assert!(!ids.is_empty(), "no customer is named {last}");
+            Ok(ids[(ids.len() - 1) / 2].int(0))
+        }
+    }
+}
+
+async fn new_order_my(my: &MyConn, retried: &AtomicU64, w: i64, d: i64, c: i64, lines: &[Line]) -> Outcome {
+    let all_local = i64::from(lines.iter().all(|line| line.supply == w));
+    let stock = pg_stock(d);
+    my_transaction!(my, retried, "a New-Order", async {
+        my.query_one(PG_W_TAX, &[P::I(w)]).await?;
+        my.execute(MY_D_NEXT, &[P::I(w), P::I(d)]).await?;
+        let o = my.query_one(MY_D_NEXT_READ, &[P::I(w), P::I(d)]).await?.int(1);
+        my.query_one(PG_C_NEW, &[P::I(w), P::I(d), P::I(c)]).await?;
+        my.execute(PG_O_INS, &[P::I(w), P::I(d), P::I(o), P::I(c), P::I(lines.len() as i64), P::I(all_local)]).await?;
+        my.execute(PG_NO_INS, &[P::I(w), P::I(d), P::I(o)]).await?;
+        for (n, line) in lines.iter().enumerate() {
+            let Some(item) = my.query(MY_ITEM, &[P::I(line.item)]).await?.into_iter().next() else {
+                return Ok(Outcome::RolledBack);
+            };
+            let price = item.int(0);
+            let row = my.query_one(&stock, &[P::I(line.supply), P::I(line.item)]).await?;
+            let quantity = row.int(0);
+            let dist = row.text(1).to_string();
+            let left = if quantity >= line.quantity + 10 { quantity - line.quantity } else { quantity - line.quantity + 91 };
+            my.execute(PG_S_UPD, &[P::I(line.supply), P::I(line.item), P::I(left), P::I(line.quantity), P::I(i64::from(line.supply != w))]).await?;
+            my.execute(MY_OL_INS, &[P::I(w), P::I(d), P::I(o), P::I(n as i64 + 1), P::I(line.item), P::I(line.supply), P::I(line.quantity), P::I(price * line.quantity), P::S(&dist)]).await?;
+        }
+        Ok(Outcome::Committed)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn payment_my(my: &MyConn, retried: &AtomicU64, w: i64, d: i64, c_w: i64, c_d: i64, customer: &Customer, amount: i64) -> Outcome {
+    my_transaction!(my, retried, "a Payment", async {
+        my.execute(MY_W_PAY, &[P::I(w), P::I(amount)]).await?;
+        let warehouse = my.query_one(MY_W_PAY_READ, &[P::I(w)]).await?;
+        my.execute(MY_D_PAY, &[P::I(w), P::I(d), P::I(amount)]).await?;
+        let district = my.query_one(MY_D_PAY_READ, &[P::I(w), P::I(d)]).await?;
+        let c = my_customer(my, c_w, c_d, customer).await?;
+        let row = my.query_one(PG_C_PAY, &[P::I(c_w), P::I(c_d), P::I(c)]).await?;
+        if row.text(10) == "BC" {
+            let data = format!("{c} {c_d} {c_w} {d} {w} {}", Decimal::new(amount as i128, 2));
+            my.execute(MY_C_UPD_BC, &[P::I(c_w), P::I(c_d), P::I(c), P::I(amount), P::S(&data)]).await?;
+        } else {
+            my.execute(MY_C_UPD, &[P::I(c_w), P::I(c_d), P::I(c), P::I(amount)]).await?;
+        }
+        let data = format!("{}    {}", warehouse.text(0), district.text(0));
+        my.execute(MY_H_INS, &[P::I(c), P::I(c_d), P::I(c_w), P::I(d), P::I(w), P::I(amount), P::S(&data)]).await?;
+        Ok(Outcome::Committed)
+    })
+}
+
+async fn order_status_my(my: &MyConn, retried: &AtomicU64, w: i64, d: i64, customer: &Customer) -> Outcome {
+    my_transaction!(my, retried, "an Order-Status", async {
+        let c = my_customer(my, w, d, customer).await?;
+        my.query_one(PG_C_OS, &[P::I(w), P::I(d), P::I(c)]).await?;
+        if let Some(order) = my.query(PG_O_LAST, &[P::I(w), P::I(d), P::I(c)]).await?.into_iter().next() {
+            let o = order.int(0);
+            assert!(!my.query(PG_OL_OS, &[P::I(w), P::I(d), P::I(o)]).await?.is_empty(), "order {w}/{d}/{o} has no lines");
+        }
+        Ok(Outcome::Committed)
+    })
+}
+
+async fn delivery_my(my: &MyConn, retried: &AtomicU64, w: i64, carrier: i64) -> Outcome {
+    my_transaction!(my, retried, "a Delivery", async {
+        for d in 1..=DISTRICTS {
+            let Some(oldest) = my.query(PG_NO_OLDEST, &[P::I(w), P::I(d)]).await?.into_iter().next() else { continue };
+            let o = oldest.int(0);
+            my.execute(PG_NO_DEL, &[P::I(w), P::I(d), P::I(o)]).await?;
+            my.execute(MY_O_CARRIER, &[P::I(w), P::I(d), P::I(o), P::I(carrier)]).await?;
+            let c = my.query_one(MY_O_CARRIER_READ, &[P::I(w), P::I(d), P::I(o)]).await?.int(0);
+            my.execute(MY_OL_DELIVER, &[P::I(w), P::I(d), P::I(o)]).await?;
+            let total: i64 = my.query(MY_OL_DELIVER_READ, &[P::I(w), P::I(d), P::I(o)]).await?.iter().map(|row| row.int(0)).sum();
+            my.execute(MY_C_DELIVER, &[P::I(w), P::I(d), P::I(c), P::I(total)]).await?;
+        }
+        Ok(Outcome::Committed)
+    })
+}
+
+async fn stock_level_my(my: &MyConn, retried: &AtomicU64, w: i64, d: i64, threshold: i64) -> Outcome {
+    my_transaction!(my, retried, "a Stock-Level", async {
+        let next = my.query_one(PG_D_NEXT_SL, &[P::I(w), P::I(d)]).await?.int(0);
+        my.query_one(PG_LOW_STOCK, &[P::I(w), P::I(d), P::I(next - 20), P::I(next), P::I(threshold)]).await?;
+        Ok(Outcome::Committed)
+    })
+}
+
 /// Draws a transaction of `kind` for a terminal of warehouse `w`, with
 /// its inputs as 2.4.1, 2.5.1, 2.6.1, 2.7.1 and 2.8.1 make them, and runs it.
 async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i64, warehouses: i64, batch: bool) -> Outcome {
@@ -1221,6 +1409,7 @@ async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i6
                 Target::Ours(db) if batch && !(SHARDED.load(Ordering::Relaxed) && lines.iter().any(|line| line.supply != w)) => new_order_batch(db, w, d, c, &lines).await,
                 Target::Ours(db) => new_order_ours(db, w, d, c, &lines).await,
                 Target::Pg(pg) => new_order_pg(target.pg(terminal), &pg.retried, w, d, c, &lines).await,
+                Target::My(my) => new_order_my(target.my(terminal), &my.retried, w, d, c, &lines).await,
             }
         }
         1 => {
@@ -1231,6 +1420,7 @@ async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i6
                 Target::Ours(db) if batch => payment_batch(db, w, d, c_w, c_d, &customer, amount).await,
                 Target::Ours(db) => payment_ours(db, w, d, c_w, c_d, &customer, amount).await,
                 Target::Pg(pg) => payment_pg(target.pg(terminal), &pg.retried, w, d, c_w, c_d, &customer, amount).await,
+                Target::My(my) => payment_my(target.my(terminal), &my.retried, w, d, c_w, c_d, &customer, amount).await,
             }
         }
         2 => {
@@ -1238,6 +1428,7 @@ async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i6
             match target {
                 Target::Ours(db) => order_status_ours(db, w, d, &customer).await,
                 Target::Pg(pg) => order_status_pg(target.pg(terminal), &pg.retried, w, d, &customer).await,
+                Target::My(my) => order_status_my(target.my(terminal), &my.retried, w, d, &customer).await,
             }
         }
         3 => {
@@ -1246,6 +1437,7 @@ async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i6
                 Target::Ours(db) if batch => delivery_batch(db, w, carrier).await,
                 Target::Ours(db) => delivery_ours(db, w, carrier).await,
                 Target::Pg(pg) => delivery_pg(target.pg(terminal), &pg.retried, w, carrier).await,
+                Target::My(my) => delivery_my(target.my(terminal), &my.retried, w, carrier).await,
             }
         }
         _ => {
@@ -1253,6 +1445,7 @@ async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i6
             match target {
                 Target::Ours(db) => stock_level_ours(db, w, d, threshold).await,
                 Target::Pg(pg) => stock_level_pg(target.pg(terminal), &pg.retried, w, d, threshold).await,
+                Target::My(my) => stock_level_my(target.my(terminal), &my.retried, w, d, threshold).await,
             }
         }
     }
@@ -1344,6 +1537,22 @@ async fn read(target: &Target, table: &Table, columns: &[&str], prefix: &[i64]) 
             let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = prefix.iter().map(|n| n as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
             let rows = target.pg(0).query(&sql, &params).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
             rows.iter().map(|row| (0..columns.len()).map(|n| row.get::<_, Option<i64>>(n)).collect()).collect()
+        }
+        Target::My(_) => {
+            let exprs: Vec<String> = columns
+                .iter()
+                .map(|c| match table.kind(c) {
+                    Int | IntOrNull => c.to_string(),
+                    Money(..) => format!("CAST({c} * 100 AS SIGNED)"),
+                    Time | TimeOrNull => format!("CASE WHEN {c} IS NULL THEN NULL ELSE 1 END"),
+                    kind => panic!("{c}: {kind:?}"),
+                })
+                .collect();
+            let filter: Vec<String> = table.key.iter().take(prefix.len()).enumerate().map(|(n, c)| format!("{c} = ${}", n + 1)).collect();
+            let sql = format!("SELECT {} FROM {} WHERE {}", exprs.join(", "), table.name, filter.join(" AND "));
+            let params: Vec<P> = prefix.iter().map(|n| P::I(*n)).collect();
+            let rows = target.my(0).query(&sql, &params).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            rows.iter().map(|row| (0..columns.len()).map(|n| row.opt_int(n)).collect()).collect()
         }
     }
 }

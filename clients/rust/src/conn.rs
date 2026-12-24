@@ -142,11 +142,14 @@ const KEPT_BUFFER: usize = 256 * 1024;
 const REMEMBERED_STATEMENTS: usize = 4 * KEPT_STATEMENTS;
 
 /// Calls `f` with each prepared statement a request holds: itself, a
-/// transaction's first statement, the statements of a batch.
+/// transaction's first statement (on a shard too), the statements of a
+/// batch.
 fn prepared_in(request: &mut Request, f: &mut dyn FnMut(u64, &mut Option<Arc<Request>>)) {
     match request {
         Request::Prepared { id, statement, .. } => f(*id, statement),
         Request::BeginWith { statement, .. } | Request::Explain(statement) => prepared_in(statement, f),
+        #[cfg(feature = "cluster")]
+        Request::Shard(Shard::BeginWith { statement: Some(statement), .. }) => prepared_in(statement, f),
         Request::Batch(items) => items.iter_mut().for_each(|item| prepared_in(&mut item.statement, f)),
         _ => {}
     }
@@ -830,5 +833,29 @@ impl PooledConn {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "cluster"))]
+mod tests {
+    use super::*;
+
+    // A shard begun with a prepared statement holds it as a transaction's
+    // first statement does: kept, it goes by its number alone.
+    #[test]
+    fn a_prepared_statement_a_shard_is_begun_with_is_found() {
+        let statement = Arc::new(Request::Ping);
+        let mut request = Request::Shard(Shard::BeginWith {
+            at: None,
+            statement: Some(Box::new(Request::Prepared { id: 7, statement: Some(statement), params: Vec::new() })),
+        });
+        let mut found = Vec::new();
+        prepared_in(&mut request, &mut |id, statement| found.push((id, statement.take().is_some())));
+        assert_eq!(found, [(7, true)]);
+        let Request::Shard(Shard::BeginWith { statement: Some(inner), .. }) = &request else { unreachable!() };
+        assert!(matches!(**inner, Request::Prepared { statement: None, .. }));
+        // Begun alone, it holds none.
+        let mut alone = Request::Shard(Shard::BeginWith { at: None, statement: None });
+        prepared_in(&mut alone, &mut |_, _| panic!("no statement"));
     }
 }

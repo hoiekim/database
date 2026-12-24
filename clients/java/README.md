@@ -79,19 +79,14 @@ tables. The bytes on the wire are `docs/PROTOCOL.md`.
   fields of `Explained` and `RoleRights` are methods; a missing value
   that Rust has as `None`, such as the table of rights held on every
   table, is `null`.
-- **It greets the server with protocol version 11**, so it needs a
-  server that speaks it: one released with sharded databases
-  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the greeting with
+- **It greets the server with protocol version 12**, so it needs a
+  server that speaks it: one that begins a
+  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
+  version 12) or later. An older server refuses the greeting with
   `ProtocolMismatch`, which `connect` (or a lazy client's first request)
   throws as a `DbException` of `ErrorCode.PROTOCOL_MISMATCH`; the client
   does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **A transaction of a sharded database goes through the server the
-  client is connected to**, which sends each of its statements on to its
-  shard: one round trip more inside the cluster, where the Rust client
-  begins the transaction on each shard itself. A statement outside a
-  transaction that is for one shard goes straight to that shard, as in
-  the Rust client (below).
 - `serial(work)` begins a serial transaction on a directory held in the
   application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).
@@ -484,9 +479,11 @@ db.createReferenceTable(items);                                   // copied whol
   column's own type (or `isNull()`), and one says each column of the
   shard key `eq` one value: such a filter fails on no row, so leaving
   out the other shards' rows changes nothing. A statement that reads
-  only reference tables goes to any shard. Everything else, every
-  transaction included, goes through the server the client is connected
-  to, which sends it on. A value given for the shard key counts only if
+  only reference tables goes to any shard. Everything else goes through
+  the server the client is connected to, which sends it on. A
+  transaction is begun on each shard a statement of it comes to, and
+  each of its statements goes to its shard so too: one that names no one
+  shard is refused (`ErrorCode.INVALID_REQUEST`). A value given for the shard key counts only if
   it is of its column's own type (a `Long` or another integer for an int
   column, never `"1"` or `1.0`); a statement given another goes to the
   database itself. A shard that says the map is old

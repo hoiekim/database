@@ -9,10 +9,11 @@
 // server's name in its answer to the greeting says so) asks once for its
 // map, which says how many shards there are and which columns of each
 // table decide a row's shard, and from then on sends a statement that
-// names those columns, outside a transaction, straight to its shard: it
-// then costs what it costs on any database. Whatever names no one shard,
-// and every transaction, still goes to the server the client is connected
-// to, which answers for the whole database.
+// names those columns straight to its shard: it then costs what it costs
+// on any database. Whatever names no one shard still goes to the server
+// the client is connected to, which answers for the whole database. A
+// transaction is begun on each shard a statement of it comes to, and its
+// statements go straight to their shards too (`Across`, below).
 //
 // A shard that is sent a row that is not its own, or a statement for rows
 // by a key that is not its own, refuses it (`WrongShard`): the map
@@ -184,6 +185,77 @@ private:
     std::map<std::uint32_t, std::shared_ptr<Pool>> pools_;
     /// Which shard is next asked what any shard can answer.
     std::atomic<std::uint32_t> next_{0};
+};
+
+class Lease;
+
+/// A transaction of a sharded database: begun on each shard a statement of
+/// it comes to, with the one clock, and ended on all of them at once.
+///
+/// A statement inside it names its shard, or reads tables every shard
+/// holds whole. A transaction that stays on one shard is that shard's, and
+/// commits there as on any database. One that came to several commits
+/// through the database's order: each shard seals its part (ends it
+/// without committing, keeping its requests), and a server that answers
+/// for the database has every shard run its part again at one place in
+/// the order, where each request must answer as it did.
+class Across {
+public:
+    /// `whole` is the connections to the database itself.
+    Across(std::shared_ptr<Pool> whole, std::shared_ptr<Shards> shards, TxnKind kind, std::int64_t lock_wait_ms);
+    ~Across();
+    Across(const Across&) = delete;
+    Across& operator=(const Across&) = delete;
+
+    /// Whether it has begun on more than one shard.
+    bool spans() const noexcept { return open_.size() > 1; }
+    codec::Response call(const codec::Request& request);
+    /// Commits the transaction, or rolls it back, on every shard it has
+    /// begun on.
+    void finish(bool commit);
+
+private:
+    std::uint32_t shard_for(const codec::Request& request);
+    Lease& on(std::uint32_t shard);
+    /// Refuses an exclusive transaction a second shard.
+    void second();
+    /// Whether the transaction is begun on `shard` with `request`, its
+    /// first statement there, in one round trip.
+    bool with_begin(std::uint32_t shard, const codec::Request& request) const;
+    /// Begins the transaction on `shard` with its first statement there,
+    /// and answers what the statement does.
+    codec::Response begin_with(std::uint32_t shard, const codec::Request& request);
+    /// Sends a shard the transaction's begin and its first statement there.
+    codec::Response first(std::uint32_t shard, std::unique_ptr<Lease> lease, const codec::RequestPtr& statement);
+    /// Begins the transaction on a shard's connection.
+    void begin(std::uint32_t shard, Lease& lease);
+    /// Takes the time and the ticket a shard answered an optimistic
+    /// transaction's beginning with.
+    void begun(std::uint32_t shard, const std::vector<codec::Response>& answers);
+    codec::Response savepoint(const codec::Request& request, const std::string& name);
+    codec::Response statement(const codec::Request& request);
+
+    std::shared_ptr<Pool> whole_;
+    std::shared_ptr<Shards> shards_;
+    TxnKind kind_;
+    std::int64_t lock_wait_ms_;
+    /// What `now()` reads in it, once it has begun somewhere.
+    std::optional<std::int64_t> time_;
+    /// The shards it has begun on, each with the connection it holds, in
+    /// the order it came to them.
+    std::vector<std::pair<std::uint32_t, std::unique_ptr<Lease>>> open_;
+    /// The ticket each shard gave an optimistic transaction when it began
+    /// there, for its part once sealed: the seals go with the commit that
+    /// names them.
+    std::vector<std::pair<std::uint32_t, Bytes>> tickets_;
+    /// The savepoints that stand, the oldest first: a shard it comes to
+    /// later is given them before anything else.
+    std::vector<std::string> savepoints_;
+    /// It was refused a second shard, as its first shard's only writer: it
+    /// can only be ended, and nothing of it takes effect.
+    bool refused_ = false;
+    /// A statement of it failed: only a rollback is left.
+    bool failed_ = false;
 };
 
 }  // namespace hoie::database::detail

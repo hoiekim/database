@@ -1096,4 +1096,218 @@ public sealed class ServersTests
             Assert.Equal(31, (await shop.QueryAsync(Query.Table("orders").Planned())).Count);
         });
     }
+
+    /// <summary>A forwarder to a server, which counts the requests each database is sent after the greeting.</summary>
+    private sealed class Counting : IDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly Dictionary<string, int> _asked = [];
+
+        public Counting(int port)
+        {
+            _listener.Start();
+            _ = AcceptAsync(port);
+        }
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        private async Task AcceptAsync(int port)
+        {
+            while (true)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync();
+                }
+                catch (Exception e) when (e is ObjectDisposedException or SocketException)
+                {
+                    return;
+                }
+                var upstream = new TcpClient();
+                await upstream.ConnectAsync(IPAddress.Loopback, port);
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await upstream.GetStream().CopyToAsync(client.GetStream());
+                    }
+                    catch (Exception e) when (e is IOException or ObjectDisposedException)
+                    {
+                    }
+                    client.Dispose();
+                });
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        Stream from = client.GetStream();
+                        Stream to = upstream.GetStream();
+                        string? database = null;
+                        byte[] length = new byte[4];
+                        while (true)
+                        {
+                            await from.ReadExactlyAsync(length);
+                            byte[] payload = new byte[BinaryPrimitives.ReadUInt32LittleEndian(length)];
+                            await from.ReadExactlyAsync(payload);
+                            if (database is null)
+                            {
+                                database = ((Request.Hello)Describe.DecodeRequest(payload, out _)).Database;
+                            }
+                            else
+                            {
+                                lock (_asked)
+                                {
+                                    _asked[database] = _asked.GetValueOrDefault(database) + 1;
+                                }
+                            }
+                            // In one piece, which a small write after another
+                            // would not be until the first was answered.
+                            await to.WriteAsync(length.Concat(payload).ToArray());
+                        }
+                    }
+                    catch (Exception e) when (e is IOException or EndOfStreamException or ObjectDisposedException)
+                    {
+                    }
+                    upstream.Dispose();
+                });
+            }
+        }
+
+        public int[] Of(params string[] databases)
+        {
+            lock (_asked)
+            {
+                return databases.Select(d => _asked.GetValueOrDefault(d)).ToArray();
+            }
+        }
+
+        public void Dispose() => _listener.Stop();
+    }
+
+    // R-O22: a transaction of a sharded database is begun on each shard it
+    // comes to, and its statements go straight to their shards; it commits
+    // on all of them or on none.
+    [Fact]
+    public async Task ATransactionsStatementsGoStraightToTheirShardsAndItCommitsOnAllOfThemOrOnNone()
+    {
+        await WithClusterAsync(1, async servers =>
+        {
+            await using DbClient admin = await servers[0].AdminAsync();
+            await admin.Admin.CreateShardedDatabaseAsync("bank", Server.Password, 4);
+            using var forwarder = new Counting(servers[0].Config("bank").Port);
+            await using DbClient bank = await DbClient.ConnectAsync(servers[0].Config("bank") with { Port = forwarder.Port });
+            await bank.CreateShardedTableAsync(new TableDef("accounts").Column(new ColumnDef("id", ColumnType.Int)).Column(new ColumnDef("balance", ColumnType.Int)).PrimaryKey(["id"]), ["id"]);
+            await bank.CreateReferenceTableAsync(Items());
+            await bank.InsertAsync(Insert.Into("items").Set("id", 1).Set("price", 5));
+            // Accounts 1, 2 and 9 are in shards 2, 1 and 0 of the four.
+            const long here = 1, there = 2, elsewhere = 9;
+            foreach (long id in new[] { here, there, elsewhere })
+            {
+                await bank.InsertAsync(Insert.Into("accounts").Set("id", id).Set("balance", 100));
+            }
+            static async Task<long> Balance(Db db, long id) => (await db.QueryOneAsync(Query.Table("accounts").Key([id]))).Get<long>("balance");
+            async Task<(long, long)> Balances() => (await Balance(bank, here), await Balance(bank, there));
+            static Update To(long id, object value) => Update.Table("accounts").Key([id]).Set("balance", value);
+            string[] databases = ["bank", "bank--0", "bank--1", "bank--2"];
+            int[] Since(int[] before) => forwarder.Of(databases).Zip(before, (now, then) => now - then).ToArray();
+
+            // Read on two shards, written on two, committed on both. Each
+            // shard is sent its statements alone, the first with the
+            // transaction's beginning, and its seal; the database, the
+            // commit of the two.
+            int[] before = forwarder.Of(databases);
+            long moved = await bank.TransactionAsync(async tx =>
+            {
+                long from = await Balance(tx, here), into = await Balance(tx, there);
+                long price = (await tx.QueryOneAsync(Query.Table("items").Key([1]))).Get<long>("price");
+                await tx.UpdateAsync(To(here, from - price));
+                await tx.UpdateAsync(To(there, into + price));
+                // It reads its own writes on each shard, and one clock on both.
+                Assert.Equal((95L, 105L), (await Balance(tx, here), await Balance(tx, there)));
+                async Task<object?> Clock(long id) => (await tx.QueryOneAsync(Query.Table("accounts").Key([id]).Select("at", Now()))).Get<object?>("at");
+                Assert.Equal(await Clock(here), await Clock(there));
+                return price;
+            });
+            // Shard 2: begin with a read, the item, an update, a read, the
+            // clock, the seal. Shard 1: begin with a read, an update, a read,
+            // the clock, the seal. The database: the commit.
+            Assert.Equal([1, 0, 5, 6], Since(before));
+            Assert.Equal((5L, (95L, 105L)), (moved, await Balances()));
+
+            // What it read on one shard is changed by another's commit before
+            // it commits: it conflicts as a whole, and its write on the other
+            // shard is not made.
+            Transaction tx = await bank.BeginOptimisticAsync();
+            long seen = await Balance(tx, there);
+            await tx.UpdateAsync(To(here, seen + 1000));
+            await bank.UpdateAsync(To(there, 0L));
+            await CodeAsync(ErrorCode.Conflict, () => tx.CommitAsync());
+            Assert.Equal((95L, 0L), await Balances());
+            // Rolled back, it leaves nothing on any shard, and the database
+            // itself is asked nothing.
+            before = forwarder.Of(databases);
+            tx = await bank.BeginOptimisticAsync();
+            await tx.UpdateAsync(To(here, 1L));
+            await tx.UpdateAsync(To(there, 1L));
+            await tx.RollbackAsync();
+            Assert.Equal([0, 0, 2, 2], Since(before));
+            Assert.Equal((95L, 0L), await Balances());
+            // A savepoint stands on every shard it comes to, before and after.
+            tx = await bank.BeginOptimisticAsync();
+            await tx.UpdateAsync(To(here, 96L));
+            await tx.SavepointAsync("s");
+            await tx.UpdateAsync(To(here, 1L));
+            await tx.UpdateAsync(To(there, 1L));
+            await tx.RollbackToAsync("s");
+            await tx.UpdateAsync(To(there, 2L));
+            await tx.CommitAsync();
+            Assert.Equal((96L, 2L), await Balances());
+
+            // On one shard it is that shard's transaction, of any kind, and
+            // the database itself hears nothing of it.
+            before = forwarder.Of(databases);
+            await bank.TransactionAsync(t => t.UpdateAsync(To(elsewhere, Col("balance").Add(1))));
+            await bank.ExclusiveAsync(t => t.UpdateAsync(To(elsewhere, Col("balance").Add(1))));
+            Assert.Equal([0, 4, 0, 0], Since(before));
+            Assert.Equal(102L, await Balance(bank, elsewhere));
+            // The only writer of one shard is not the only writer of two.
+            Transaction alone = await bank.BeginAsync();
+            await alone.UpdateAsync(To(here, 7L));
+            Assert.Contains("one shard", (await CodeAsync(ErrorCode.SeveralShards, () => alone.UpdateAsync(To(there, 7L)))).Message, StringComparison.Ordinal);
+            // Committed regardless, nothing of it takes effect.
+            await CodeAsync(ErrorCode.TransactionAborted, () => alone.CommitAsync());
+            Assert.Equal(96L, await Balance(bank, here));
+            // A statement inside a transaction says which shard it is for.
+            Transaction keyless = await bank.BeginOptimisticAsync();
+            Assert.Contains("names the shard key", (await CodeAsync(ErrorCode.InvalidRequest, () => keyless.UpdateAsync(Update.Table("accounts").Planned().Filter(Col("balance").Gt(0)).Set("balance", 0)))).Message, StringComparison.Ordinal);
+            await keyless.RollbackAsync();
+            // After a statement that failed, only a rollback is left, and a
+            // commit commits nothing.
+            Transaction failing = await bank.BeginOptimisticAsync();
+            await failing.UpdateAsync(To(here, 1L));
+            await failing.UpdateAsync(To(there, 1L));
+            await CodeAsync(ErrorCode.UniqueViolation, () => failing.InsertAsync(Insert.Into("accounts").Set("id", there).Set("balance", 1)));
+            await CodeAsync(ErrorCode.TransactionAborted, () => failing.UpdateAsync(To(here, 2L)));
+            await CodeAsync(ErrorCode.TransactionAborted, () => failing.CommitAsync());
+            Assert.Equal((96L, 2L, 102L), (await Balance(bank, here), await Balance(bank, there), await Balance(bank, elsewhere)));
+            // One that only reads reads each shard as it was when it came to
+            // it, and a statement of it that is refused leaves it reading.
+            Transaction reading = await bank.BeginReadAsync();
+            Assert.Equal(96L, await Balance(reading, here));
+            await bank.UpdateAsync(To(here, 97L));
+            Assert.Equal(96L, await Balance(reading, here));
+            await Assert.ThrowsAsync<DbException>(() => reading.UpdateAsync(To(here, 1L)));
+            Assert.Equal(2L, await Balance(reading, there));
+            await reading.CommitAsync();
+            // No shard was left holding the rows: the next transaction on
+            // them commits at once.
+            await bank.TransactionAsync(async t =>
+            {
+                await t.UpdateAsync(To(here, 90L));
+                await t.UpdateAsync(To(there, 10L));
+            });
+            Assert.Equal((90L, 10L), await Balances());
+        });
+    }
 }

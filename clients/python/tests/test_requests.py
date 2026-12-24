@@ -7,7 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import unittest
-from typing import List
+from typing import Any, List
 
 from hoie_database_client import (
     Batch,
@@ -179,6 +179,29 @@ class Administration(unittest.TestCase):
         # A sharded database names no tables.
         self.assertEqual(self.admin(codec.SHARD_DATABASE, "shop", 8, ()), hexed("e8 07 12 19 04 73 68 6f 70 08 00"))
         self.assertEqual(self.admin(codec.SHARD_DATABASE, "a", (1 << 32) - 1, ()), hexed("e8 07 12 19 01 61 ff ff ff ff 0f 00"))
+
+    def test_the_requests_of_a_transaction_across_shards(self) -> None:
+        # "Requests of version 11, byte by byte": the others a client sends.
+        def shard(*args: Any) -> bytes:
+            return encoded(codec.request(codec.SHARD, *args))
+
+        self.assertEqual(shard(codec.SHARD_BEGIN, None), hexed("e8 07 17 06 00"))
+        self.assertEqual(shard(codec.SHARD_BEGIN, 1_700_000_000_000_000), hexed("e8 07 17 06 01 80 80 f2 81 83 89 85 06"))
+        self.assertEqual(shard(codec.SHARD_SEAL), hexed("e8 07 17 07"))
+        parts = [(0, bytes(range(1, 17))), (3, bytes(range(17, 33)))]
+        self.assertEqual(
+            shard(codec.SHARD_COMMIT, parts),
+            hexed("e8 07 17 08 02 00 10 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 03 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20"),
+        )
+        # A shard's number is one the wire's 32 bits hold.
+        with self.assertRaises(ValueError):
+            shard(codec.SHARD_COMMIT, [(1 << 32, bytes(16))])
+        # "Requests of version 12, byte by byte": a shard begun with its
+        # first statement.
+        statement = codec.request(codec.PREPARED, 7, None, (1,))
+        self.assertEqual(shard(codec.SHARD_BEGIN_WITH, None, statement), hexed("e8 07 17 0d 00 01 13 07 00 01 03 02"))
+        self.assertEqual(shard(codec.SHARD_BEGIN_WITH, 1_700_000_000_000_000, statement), hexed("e8 07 17 0d 01 80 80 f2 81 83 89 85 06 01 13 07 00 01 03 02"))
+        self.assertEqual(shard(codec.SHARD_BEGIN_WITH, None, None), hexed("e8 07 17 0d 00 00"))
 
 
 def orders() -> TableDef:
@@ -402,3 +425,23 @@ class RefusedBeforeSending(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShardBegunWithAPreparedStatement(unittest.TestCase):
+    def test_a_prepared_statement_a_shard_is_begun_with_is_kept_and_goes_by_its_number_once_kept(self) -> None:
+        from hoie_database_client.conn import _with_statements
+
+        statement = codec.request(codec.PING)
+        begun = codec.request(codec.SHARD, codec.SHARD_BEGIN_WITH, None, codec.request(codec.PREPARED, 7, statement, ()))
+        seen: List[Any] = []
+
+        def note(id_: int, inner: Any) -> Any:
+            seen.append((id_, inner is not None))
+            return None
+
+        short = _with_statements(begun, note)
+        self.assertEqual(seen, [(7, True)])
+        self.assertEqual(short.args[2].args, (7, None, ()))
+        # Begun alone, it holds none.
+        alone = codec.request(codec.SHARD, codec.SHARD_BEGIN_WITH, None, None)
+        self.assertIs(_with_statements(alone, lambda *_: self.fail("no statement")), alone)

@@ -89,7 +89,7 @@ final class Codec {
     private Codec() {}
 
     /** The version of the protocol this client speaks. */
-    static final int PROTOCOL_VERSION = 11;
+    static final int PROTOCOL_VERSION = 12;
     /** The largest frame either side accepts. */
     static final int MAX_FRAME = 256 * 1024 * 1024;
     /**
@@ -123,6 +123,14 @@ final class Codec {
     static final int SHARD_MAP = 1;
     /** Under {@link #SHARD}: a table of a sharded database, made with how it is split. */
     static final int SHARD_CREATE_TABLE = 2;
+    /**
+     * Under {@link #SHARD}, of a transaction across shards: its beginning on
+     * a shard, at the time it began at on the first or, null, at the shard's
+     * own (answered with that time); the sealing of its part on a shard
+     * (answered with a ticket); and its commit by the database itself, from
+     * each shard's number and ticket.
+     */
+    static final int SHARD_BEGIN = 6, SHARD_SEAL = 7, SHARD_COMMIT = 8, SHARD_BEGIN_WITH = 13;
 
     static final int R_OK = 1, R_HELLO = 2, R_ROWS = 3, R_TABLES = 4, R_FLAG = 5, R_TIME = 6, R_NAMES = 7,
             R_TEXT = 8, R_CHUNK = 9, R_ERROR = 10;
@@ -1433,6 +1441,38 @@ final class Codec {
                 putTable(w, (TableSpec) args[1]);
                 w.varint((Long) args[2]);
                 w.flag((Boolean) args[3]);
+            }
+            case SHARD_BEGIN -> {
+                Long at = (Long) args[1];
+                w.flag(at != null);
+                if (at != null) {
+                    w.zigzag(at);
+                }
+            }
+            case SHARD_BEGIN_WITH -> {
+                // SHARD_BEGIN, which also gives the transaction the ticket
+                // its part will be sealed under, and its first statement on
+                // the shard if there is one (null: none), in one round trip.
+                // From protocol version 12.
+                Long at = (Long) args[1];
+                w.flag(at != null);
+                if (at != null) {
+                    w.zigzag(at);
+                }
+                w.flag(args[2] != null);
+                if (args[2] != null) {
+                    putRequest(w, (Request) args[2]);
+                }
+            }
+            case SHARD_SEAL -> {}
+            case SHARD_COMMIT -> {
+                @SuppressWarnings("unchecked")
+                List<Object[]> parts = (List<Object[]>) args[1];
+                w.varint(parts.size());
+                for (Object[] part : parts) {
+                    w.varint(Integer.toUnsignedLong((Integer) part[0]));
+                    w.blob((byte[]) part[1]);
+                }
             }
             default -> throw new IllegalArgumentException("nothing asked of a sharded database has the tag " + sub);
         }

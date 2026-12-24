@@ -31,14 +31,16 @@
 //! `--writing`, syncs it and renames it. Here the bytes written are an
 //! upload that nobody sees, in parts once there are enough of them, and
 //! the rename completes it under the file's own name: whole or not at
-//! all, as on a disk, without a copy. A file is read with ranged `GET`s,
-//! a few megabytes ahead of what was asked for, since both a base and a
-//! log file are read from front to back.
+//! all, as on a disk, without a copy. A file is read with ranged `GET`s:
+//! a few megabytes ahead of what was asked for where a read goes on from
+//! the one before, as a base or a log file is read from front to back,
+//! and a little beyond it anywhere else, as a page of a layer is read.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,8 +55,18 @@ const WRITING: &str = "--writing";
 /// The least an upload's part may be, but for the last: the interface's
 /// rule is 5 MiB. Parts are this size.
 const PART: usize = 8 << 20;
-/// How far ahead of a read the bytes are fetched.
+/// How far ahead of a read the bytes are fetched, where it goes on
+/// forward from the one before: a log file or a base read from front to
+/// back, or a layer's pages in their order.
 const AHEAD: u64 = 8 << 20;
+/// How much is fetched as a file is opened, and for a read anywhere
+/// else: a page of a layer or a base, which is read where it is asked
+/// for and not much beyond. At tens of megabytes a second from a store,
+/// fetching `AHEAD` for one page would take longer than the request.
+const NEAR: u64 = 128 << 10;
+/// A request that takes this long, in microseconds, on average lately,
+/// makes the store's requests worth making at once (`Objects::slow`).
+const SLOW_MICROS: u64 = 1000;
 /// How long a request may wait on the socket.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How many times a request is made again after an answer that says to
@@ -259,6 +271,9 @@ pub struct Objects {
     in_path: bool,
     /// Connections that were answered whole and not closed.
     idle: Mutex<Vec<Stream>>,
+    /// How long a request has taken lately, in microseconds: an average
+    /// that weighs the newest an eighth (`slow`).
+    took: AtomicU64,
     #[cfg(feature = "tls")]
     tls: Option<Arc<rustls::ClientConfig>>,
 }
@@ -320,6 +335,7 @@ impl Objects {
             secure,
             in_path,
             idle: Mutex::new(Vec::new()),
+            took: AtomicU64::new(0),
             #[cfg(feature = "tls")]
             tls,
         })
@@ -478,9 +494,24 @@ impl Objects {
         Ok(self.ask_again(request)?.0)
     }
 
+    /// Whether a request has taken long lately: a millisecond or more,
+    /// against which starting a thread to make several at once costs
+    /// little. A store in the same machine answers in less.
+    pub fn slow(&self) -> bool {
+        self.took.load(Ordering::Relaxed) >= SLOW_MICROS
+    }
+
     /// `ask`, and whether the request was sent more than once: the store
     /// may then have done it the first time, and be answering the second.
     fn ask_again(&self, request: Request) -> io::Result<(Answer, bool)> {
+        let began = std::time::Instant::now();
+        let answered = self.ask_again_untimed(request);
+        let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let _ = self.took.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |before| Some(before - before / 8 + took / 8));
+        answered
+    }
+
+    fn ask_again_untimed(&self, request: Request) -> io::Result<(Answer, bool)> {
         let mut again = false;
         let head = request.method == "HEAD";
         let mut wait = Duration::from_millis(100);
@@ -586,6 +617,29 @@ impl Objects {
         }
     }
 
+    /// The object's last `most` bytes, or all of it if it is shorter,
+    /// and its whole length. `None` if there is no such object.
+    #[cfg(feature = "cluster")]
+    pub fn end(&self, key: &str, most: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
+        let answer = self.ask(Request::new("GET", key).header("range", format!("bytes=-{}", most.max(1))))?;
+        match answer.status {
+            // `Content-Range: bytes 1134-1233/1234`.
+            206 => {
+                let len = answer.header("content-range").and_then(|range| range.rsplit_once('/')).and_then(|(_, len)| len.parse().ok());
+                let len = len.ok_or_else(|| io::Error::other(format!("the object store did not say how long {key} is")))?;
+                Ok(Some((answer.body, len)))
+            }
+            // The whole of it, from a store that gives no ranges.
+            200 => {
+                let len = answer.body.len() as u64;
+                Ok(Some((answer.body, len)))
+            }
+            404 => Ok(None),
+            416 => Ok(self.head(key)?.map(|len| (Vec::new(), len))),
+            _ => Err(answer.error(&format!("a read of {key}"))),
+        }
+    }
+
     /// The object's length, or `None` if there is no such object.
     pub fn head(&self, key: &str) -> io::Result<Option<u64>> {
         let answer = self.ask(Request::new("HEAD", key))?;
@@ -640,6 +694,13 @@ impl Objects {
     /// empty: the keys there, and the prefixes one part deeper, each
     /// without `prefix`, the latter without their slash.
     pub fn list(&self, prefix: &str) -> io::Result<(Vec<String>, Vec<String>)> {
+        self.list_before(prefix, None)
+    }
+
+    /// `list`, of the names that sort before `before` where one is
+    /// given: the listing is given in order, and no further page is
+    /// asked for once one reaches it.
+    pub fn list_before(&self, prefix: &str, before: Option<&str>) -> io::Result<(Vec<String>, Vec<String>)> {
         let (mut keys, mut deeper) = (Vec::new(), Vec::new());
         let mut token: Option<String> = None;
         loop {
@@ -660,6 +721,14 @@ impl Objects {
             }
             keys.extend(tags(&body, "Key").into_iter().filter_map(within));
             token = tag(&body, "NextContinuationToken").filter(|_| tag(&body, "IsTruncated").as_deref() == Some("true"));
+            if let Some(before) = before {
+                let reached = keys.last().is_some_and(|last| last.as_str() >= before) || deeper.last().is_some_and(|last| last.as_str() >= before);
+                if reached || token.is_none() {
+                    keys.retain(|key| key.as_str() < before);
+                    deeper.retain(|key| key.as_str() < before);
+                    return Ok((keys, deeper));
+                }
+            }
             if token.is_none() {
                 return Ok((keys, deeper));
             }
@@ -873,13 +942,28 @@ impl File for Upload {
     }
 }
 
+/// How many stretches of an object that were fetched are kept: one for
+/// each of several readers of it at once, as a count over a database's
+/// pages reads a layer from every core.
+const WINDOWS: usize = 4;
+
 /// An object, read.
 struct Object {
     objects: Arc<Objects>,
     key: String,
     len: u64,
-    /// The bytes last fetched, and where in the object they begin.
-    window: Mutex<(u64, Vec<u8>)>,
+    /// The stretches last fetched, each with where in the object it
+    /// begins, the newest first.
+    windows: Mutex<Vec<(u64, Vec<u8>)>>,
+    /// Its last bytes, where they were fetched as it was opened, and
+    /// where they begin.
+    tail: (u64, Vec<u8>),
+}
+
+impl Object {
+    fn new(objects: Arc<Objects>, key: String, len: u64, first: Vec<u8>, tail: (u64, Vec<u8>)) -> Object {
+        Object { objects, key, len, windows: Mutex::new(vec![(0, first)]), tail }
+    }
 }
 
 impl File for Object {
@@ -888,18 +972,43 @@ impl File for Object {
             return Ok(0);
         }
         let want = (buf.len() as u64).min(self.len - offset) as usize;
-        let mut window = self.window.lock().unwrap();
-        let within = offset >= window.0 && offset + want as u64 <= window.0 + window.1.len() as u64;
-        if !within {
-            let last = (offset + (want as u64).max(AHEAD)).min(self.len) - 1;
-            let bytes = self.objects.get(&self.key, Some((offset, last)))?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} went from the object store while it was read", self.key)))?;
-            if bytes.len() < want {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("the object store gave {} bytes of {} where {want} were asked for", bytes.len(), self.key)));
-            }
-            *window = (offset, bytes);
+        if offset >= self.tail.0 && offset + want as u64 <= self.tail.0 + self.tail.1.len() as u64 {
+            let at = (offset - self.tail.0) as usize;
+            buf[..want].copy_from_slice(&self.tail.1[at..at + want]);
+            return Ok(want);
         }
-        let at = (offset - window.0) as usize;
-        buf[..want].copy_from_slice(&window.1[at..at + want]);
+        let goes_on = {
+            let windows = self.windows.lock().unwrap();
+            let mut goes_on = false;
+            for (start, bytes) in windows.iter() {
+                let end = start + bytes.len() as u64;
+                if offset >= *start && offset + want as u64 <= end {
+                    let at = (offset - start) as usize;
+                    buf[..want].copy_from_slice(&bytes[at..at + want]);
+                    return Ok(want);
+                }
+                // Forward of what was fetched, and not far: a file read
+                // from front to back, or a layer's pages read in order
+                // with others' between.
+                goes_on |= offset >= *start && offset <= end.saturating_add(AHEAD);
+            }
+            goes_on
+        };
+        // An object no larger than what is fetched ahead is fetched
+        // whole: one request, as one for a part of it would be, and none
+        // after. Not held while the store is asked: other readers of the
+        // object read what is fetched already, or ask for their own.
+        let (from, ahead) = if self.len <= AHEAD { (0, self.len) } else if goes_on { (offset, AHEAD) } else { (offset, NEAR) };
+        let last = (offset + want as u64).max(from + ahead).min(self.len) - 1;
+        let bytes = self.objects.get(&self.key, Some((from, last)))?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} went from the object store while it was read", self.key)))?;
+        let at = (offset - from) as usize;
+        if bytes.len() < at + want {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("the object store gave {} bytes of {} where {} were asked for", bytes.len(), self.key, at + want)));
+        }
+        buf[..want].copy_from_slice(&bytes[at..at + want]);
+        let mut windows = self.windows.lock().unwrap();
+        windows.insert(0, (from, bytes));
+        windows.truncate(WINDOWS);
         Ok(want)
     }
 
@@ -935,9 +1044,37 @@ impl Vfs for ObjectVfs {
         // Its length, and with it the bytes a reader begins with: a
         // file of the archive is small more often than not, and is then
         // read whole by the request that found it.
-        match self.objects.begin(&key, AHEAD)? {
-            Some((first, len)) => Ok(Arc::new(Object { objects: self.objects.clone(), key, len, window: Mutex::new((0, first)) })),
+        match self.objects.begin(&key, NEAR)? {
+            Some((first, len)) => Ok(Arc::new(Object::new(self.objects.clone(), key, len, first, (len, Vec::new())))),
             None => Err(io::Error::new(io::ErrorKind::NotFound, format!("no object {key}"))),
+        }
+    }
+
+    /// Its first bytes and its last at once: two requests that take
+    /// about as long as one.
+    #[cfg(feature = "cluster")]
+    fn open_with_tail(&self, path: &Path, tail: u64, most: u64) -> io::Result<Arc<dyn File>> {
+        // What opening it fetches holds all of it; or the store answers
+        // at once, and its end is read when it is asked for.
+        if most <= NEAR || !self.objects.slow() {
+            return self.open(path, false);
+        }
+        let key = key_of(path)?;
+        let (first, last) = std::thread::scope(|scope| {
+            let last = scope.spawn(|| self.objects.end(&key, tail));
+            let first = self.objects.begin(&key, NEAR);
+            (first, last.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        });
+        // The end is only fetched ahead: where its request failed, it is
+        // read when it is asked for.
+        match (first?, last.ok().flatten()) {
+            (Some((first, len)), Some((last, also))) if also == len => {
+                let at = len - last.len() as u64;
+                Ok(Arc::new(Object::new(self.objects.clone(), key, len, first, (at, last))))
+            }
+            // Written again between the two: read as `open` reads it.
+            (Some((first, len)), _) => Ok(Arc::new(Object::new(self.objects.clone(), key, len, first, (len, Vec::new())))),
+            (None, _) => Err(io::Error::new(io::ErrorKind::NotFound, format!("no object {key}"))),
         }
     }
 
@@ -962,6 +1099,16 @@ impl Vfs for ObjectVfs {
 
     fn list_dirs(&self, dir: &Path) -> io::Result<Vec<String>> {
         Ok(self.objects.list(&prefix_of(dir)?)?.1)
+    }
+
+    #[cfg(feature = "cluster")]
+    fn list_before(&self, dir: &Path, before: &str) -> io::Result<Vec<String>> {
+        Ok(self.objects.list_before(&prefix_of(dir)?, Some(before))?.0)
+    }
+
+    #[cfg(feature = "cluster")]
+    fn slow(&self) -> bool {
+        self.objects.slow()
     }
 
     /// Nothing: a directory is the objects under its name.
@@ -1003,7 +1150,7 @@ mod tests {
     fn example() -> Objects {
         // The interface's own worked example of a signature.
         let config = ObjectsConfig { endpoint: None, region: "us-east-1".into(), access_key: "AKIAIOSFODNN7EXAMPLE".into(), secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(), session_token: None, ca: None };
-        Objects { config, bucket: "examplebucket".into(), host: "examplebucket.s3.amazonaws.com".into(), port: 443, secure: true, in_path: false, idle: Mutex::new(Vec::new()), #[cfg(feature = "tls")] tls: None }
+        Objects { config, bucket: "examplebucket".into(), host: "examplebucket.s3.amazonaws.com".into(), port: 443, secure: true, in_path: false, idle: Mutex::new(Vec::new()), took: AtomicU64::new(0), #[cfg(feature = "tls")] tls: None }
     }
 
     // 2013-05-24T00:00:00Z.

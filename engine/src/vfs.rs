@@ -71,6 +71,29 @@ pub trait Vfs: Send + Sync {
     /// the file lies there until it is written again. For a file system
     /// that keeps something for a file while it is written.
     fn abandon(&self, _path: &Path) {}
+    /// `list`, of the names that sort before `before` alone: a store
+    /// that lists names in order, a page at a time, stops at the first
+    /// page that reaches it.
+    #[cfg(feature = "cluster")]
+    fn list_before(&self, dir: &Path, before: &str) -> io::Result<Vec<String>> {
+        Ok(self.list(dir)?.into_iter().filter(|name| name.as_str() < before).collect())
+    }
+    /// Opens a file to read whose last `tail` bytes are read next, as a
+    /// layer's index is (`layer.rs`), and which is `most` bytes long at
+    /// the most. As `open`, where nothing is gained: a store across a
+    /// network fetches its beginning and its end at once, unless what it
+    /// fetches of the beginning would hold all of it.
+    #[cfg(feature = "cluster")]
+    fn open_with_tail(&self, path: &Path, _tail: u64, _most: u64) -> io::Result<Arc<dyn File>> {
+        self.open(path, false)
+    }
+    /// Whether what is asked of it waits long: an object store across a
+    /// network, whose requests are worth making at once. False of a
+    /// disk, which answers before a thread to ask it would start.
+    #[cfg(feature = "cluster")]
+    fn slow(&self) -> bool {
+        false
+    }
 }
 
 pub fn read_exact_at(file: &dyn File, buf: &mut [u8], offset: u64) -> io::Result<()> {

@@ -22,6 +22,7 @@
 #ifndef HOIE_DATABASE_CLIENT_HPP
 #define HOIE_DATABASE_CLIENT_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <chrono>
 #include <cstdint>
@@ -31,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -47,6 +49,7 @@ namespace hoie::database {
 namespace detail {
 class Pool;
 class Lease;
+class Across;
 struct Access;
 }  // namespace detail
 
@@ -291,6 +294,9 @@ public:
     /// as `begin` asks: the two travel as one request. Until then nothing
     /// has been sent, and it reads and holds nothing.
     Transaction(detail::Lease lease, codec::request::Begin begin);
+    /// A transaction of a sharded database, which has begun nowhere: it
+    /// begins on each shard its statements come to.
+    explicit Transaction(std::unique_ptr<detail::Across> across);
     Transaction(Transaction&&) noexcept;
     Transaction& operator=(Transaction&&) noexcept;
     ~Transaction() override;
@@ -316,6 +322,9 @@ public:
     /// a sharded database, as the only writer of the first: nothing of
     /// it took effect, and it can be run beside the other writers.
     bool came_to_several_shards() const noexcept;
+    /// Whether, in a sharded database, it has come to more than one shard:
+    /// no run of its work can then be the only writer.
+    bool spans_shards() const noexcept;
 
     /// Rolls back if still open, and reports nothing.
     void abandon() noexcept;
@@ -432,11 +441,12 @@ public:
     /// conflicts are over.
     ///
     /// On a sharded database a transaction that is the only writer is on
-    /// one shard. If the run as the only writer throws a `DbError` of code
-    /// `SeveralShards`, because `work` came to a second shard, `work` is
-    /// run beside the other writers again, and again each time it
-    /// conflicts, until it commits or 24 runs were made in all: the last
-    /// of them then throws its `ErrorCode::Conflict`.
+    /// one shard. Once a run has come to several shards, or the run as the
+    /// only writer throws a `DbError` of code `SeveralShards` because
+    /// `work` came to a second, `work` is run beside the other writers
+    /// again, and again each time it conflicts, until it commits or 24
+    /// runs were made in all: the last of them then throws its
+    /// `ErrorCode::Conflict`.
     ///
     /// The transaction begins on the server with its first statement, not
     /// when `work` is called: the two are sent as one request. What it
@@ -769,6 +779,11 @@ auto Client::transaction(Work&& work) -> std::invoke_result_t<Work&, Transaction
     // then on it is run beside the others, again after each conflict.
     bool across = false;
     for (std::size_t run = 0;; ++run) {
+        if (across && run > 1) {
+            // After the second run each waits a moment first, more each time
+            // up to 10 ms, for the commits it conflicts with to be over.
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::size_t>(run, 10)));
+        }
         if (!across && (run >= runs || (run == 0 ? first == 0 : contended()))) {
             Transaction only = begin_later(TxnKind::Exclusive);
             try {
@@ -815,6 +830,8 @@ auto Client::transaction(Work&& work) -> std::invoke_result_t<Work&, Transaction
             if (!conflicted || (across && run + 1 >= RUNS_ACROSS)) {
                 throw;
             }
+            // One that came to several shards cannot be their only writer.
+            across = across || tx.spans_shards();
         }
         if (run == 0) note_first_run(true, 1);
     }

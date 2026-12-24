@@ -554,9 +554,47 @@ impl Vfs for Counting {
     }
 }
 
+/// The archive's file system, said to wait long on each thing asked of
+/// it, as an object store across a network does: what it asks is asked
+/// at once (`Vfs::slow`).
+struct Slow(MemVfs);
+
+impl Vfs for Slow {
+    fn open(&self, path: &Path, create: bool) -> std::io::Result<Arc<dyn hoie_database_engine::vfs::File>> {
+        self.0.open(path, create)
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.0.remove(path)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.0.exists(path)
+    }
+    fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        self.0.list(dir)
+    }
+    fn list_dirs(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        self.0.list_dirs(dir)
+    }
+    fn remove_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.0.remove_dir(dir)
+    }
+    fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+        self.0.create_dir_all(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.0.sync_dir(dir)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.0.rename(from, to)
+    }
+    fn slow(&self) -> bool {
+        true
+    }
+}
+
 // R-O23: a server that takes a database up opens each layer of the
-// history it carries on once to do so, and once more for each database
-// opened on them: the one it then has, and before it the one that
+// history it carries on once to do so, and the database it then has
+// reads them as they were opened; once more only for the database that
 // applies a copy of the log, where there is one. In an object store
 // each is a request every time.
 #[test]
@@ -596,14 +634,12 @@ fn a_database_is_taken_up_with_each_layer_of_the_archive_opened_once() {
         let second = Engine::open_with(Arc::new(vfs.clone()), Path::new("/b"), options, None).expect("the engine starts");
         assert!(second.take_up_with(&history, "test", with_log.then_some(copy)).unwrap());
         let opened = layers_opened.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(opened, layers * 2, "with a copy of its log: {with_log}");
-        // And not again for all that is then read from it; but for
-        // the database that had a copy of the log applied, which was
-        // opened with what the other had brought, and reads the
-        // archive now for the first time.
+        let times = if with_log { 2 } else { 1 };
+        assert_eq!(opened, layers * times, "with a copy of its log: {with_log}");
+        // And not again for all that is then read from it.
         let taken = second.database("test").unwrap();
         verify(&taken, &model);
-        assert_eq!(layers_opened.load(std::sync::atomic::Ordering::Relaxed), layers * if with_log { 3 } else { 2 }, "with a copy of its log: {with_log}");
+        assert_eq!(layers_opened.load(std::sync::atomic::Ordering::Relaxed), layers * times, "with a copy of its log: {with_log}");
     }
 }
 
@@ -809,6 +845,92 @@ fn a_history_two_carry_on_is_ended_once_neither_needs_it() {
     assert!(!ended(), "the other half carries it still");
     engine.database("right").unwrap().base_copy().unwrap();
     assert!(ended(), "neither needs it");
+}
+
+// R-O23: the file that says which history a history taken up carries
+// on also names, in what it holds, every history under that one, each
+// with the log file it is read as of, so that whoever takes it up next
+// lists them all at once. What it names is only where to look: a file
+// an earlier build wrote names nothing, and one that names what the
+// histories do not lead to is passed over. The pages read are the same
+// whatever it names.
+#[test]
+fn a_history_names_each_it_carries_on_and_is_read_alike_whatever_it_names() {
+    for (named, slow) in ["as written", "nothing", "what is not there"].into_iter().flat_map(|named| [(named, false), (named, true)]) {
+        let vfs = MemVfs::new();
+        let (mut rng, mut model) = (Rng::new(37), Model::new());
+        let mut engine = server(&vfs, "/s0", 0);
+        let mut db = create(&engine);
+        add(&db, &mut model, &mut rng, 100);
+        db.checkpoint().unwrap();
+        // Carried on through four servers, rows added on each.
+        for n in 1..=4 {
+            let history = engine.detach_database(&db, false).unwrap();
+            drop(db);
+            let next = server(&vfs, &format!("/s{n}"), 0);
+            assert!(next.take_up(&history, "test").unwrap(), "{named}, slow: {slow}");
+            db = next.database("test").unwrap();
+            add(&db, &mut model, &mut rng, 50);
+            db.checkpoint().unwrap();
+            engine = next;
+        }
+        let history = engine.detach_database(&db, false).unwrap();
+        drop(db);
+        let archive = archive_of(&vfs);
+        // What each history carries on, in turn, as the listings say.
+        let mut chain = Vec::new();
+        let mut at = history.clone();
+        while let Some((generation, parent)) = archive.list(&at).unwrap().from {
+            chain.push((at, generation, parent.clone()));
+            at = parent;
+        }
+        assert_eq!(chain.len(), 4, "{named}, slow: {slow}");
+        let from_file = |history: &str| {
+            let dir = Path::new(ARCHIVE).join(history);
+            dir.join(vfs.list(&dir).unwrap().into_iter().find(|name| name.starts_with("from-")).expect("a history taken up says what it carries on"))
+        };
+        // Each names those under it, as the listings lead to them.
+        for (n, (history, ..)) in chain.iter().enumerate() {
+            let file = vfs.open(&from_file(history), false).unwrap();
+            let mut said = vec![0u8; file.len().unwrap() as usize];
+            hoie_database_engine::vfs::read_exact_at(&*file, &mut said, 0).unwrap();
+            let expected: String = chain[n..].iter().map(|(_, generation, parent)| format!("{generation} {parent}\n")).collect();
+            assert_eq!(String::from_utf8(said).unwrap(), expected, "{named}, slow: {slow}");
+        }
+        let say = |what: &[u8]| {
+            for (history, ..) in &chain {
+                let file = vfs.open(&from_file(history), true).unwrap();
+                file.set_len(0).unwrap();
+                file.write_at(what, 0).unwrap();
+            }
+        };
+        match named {
+            "nothing" => say(b""),
+            "what is not there" => say(format!("7 test.{}\nnot a line\n", "0".repeat(32)).as_bytes()),
+            _ => {}
+        }
+        // Taken up once more, with every history under it.
+        // Taken up once more, with every history under it: by a server
+        // whose archive is slow, which lists them at once from what the
+        // file names, or fast, which lists them in turn.
+        let mut options = layered(0);
+        options.archive_vfs = slow.then(|| -> Arc<dyn Vfs> { Arc::new(Slow(vfs.clone())) });
+        let last = Engine::open_with(Arc::new(vfs.clone()), Path::new("/s5"), options, None).expect("the engine starts");
+        assert!(last.take_up(&history, "test").unwrap(), "{named}, slow: {slow}");
+        let db = last.database("test").unwrap();
+        verify(&db, &model);
+        db.check().unwrap();
+        let pages = Pages::open(&archive, &last.history_of("test").unwrap(), None).unwrap().expect("its pages");
+        assert_eq!(pages.histories.len(), 6, "{named}, slow: {slow}");
+        // Opened by `open`, a history's pages say which log files the
+        // archive holds of it, though a take-up lists only as far as
+        // them: what reads it where it lies checks those for commits
+        // after its pages (`asleep.rs`).
+        let root = &chain.last().unwrap().2;
+        let logs = archive.list(root).unwrap().logs;
+        assert!(!logs.is_empty(), "{named}, slow: {slow}");
+        assert_eq!(Pages::open(&archive, root, None).unwrap().expect("its pages").logs, logs, "{named}, slow: {slow}");
+    }
 }
 
 // R-O32. A database that no server has is read where it lies: its layers, and

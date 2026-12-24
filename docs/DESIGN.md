@@ -754,9 +754,46 @@ header is brought, given a uuid of its own (`Store::rebrand`), and
 written to the archive as the first layer of the new history, beside
 a file that names the history it carries on and where. Its pages are
 its own layers' and, under them, the old history's as of that point.
-The old history's layers are opened once for all of that, and once
-more by the database it then is, when it first reads a page that is
-not here: in an object store each opening of a layer is a request.
+The old history's layers are opened once for all of that, and the
+database it then is reads them as they were opened, with its first
+layer as it was written: none is opened again.
+
+**A take-up asks the store what it can at once** (`Pages::open_listed`,
+`at_once`). In an object store each listing and each file opened is a
+request, of tens of milliseconds, and a take-up made them one after
+another: 40 for a database carried through two histories, about 0.8 s
+at 20 ms a request. Now the file that names the history carried on
+also holds, a line each, every history under that one and the log file
+each is read as of, so whoever takes the database up next lists them
+all at once, whatever the chain's length; every layer and the base of
+all of them are then opened at once, a layer's head and its index
+together where the layer may be longer than what a first read fetches
+(`Vfs::open_with_tail`; its name says how long it can be); the
+take-up's listings stop at the log files, whose names sort after the
+others' (`Archive::list_pages`), and the log files after the pages are
+looked for by name, two at a time. (`Pages::open` lists the first
+history whole: a read where it lies asks those log files whether any
+commit follows the pages.) And the
+three files of the new history are written at once; and what the
+archive holds of the new history's log is read after the first request
+is answered, by the engine's checkpoints, since there is no log file
+here to give it. A file that names nothing more, as an earlier build
+wrote it, is followed a history at a time, as before; what one names
+is only where to look, and the listings decide which histories are
+read. So a take-up waits on six requests one after another in
+the archive, whatever the database's size and history.
+
+**At once only where the store is slow** (`Vfs::slow`). What is made
+at once runs on threads, one for each request, and a thread costs more
+than a request that is answered in the same machine: against the tests'
+store, which answers in the process, reading 64 shards where they lie
+took a third longer on threads. So the store keeps how long its
+requests have taken lately (an average that weighs the newest an
+eighth), and they are made at once only while that is a millisecond or
+more; a disk, and a store that answers sooner, have them made one after
+another, and the file that names the histories under the one carried
+on is then not read, since it saves only time.
+
 So the invariant of the archive stands, that a database on another
 server is another history: whatever the server that had it may still
 write to the old one is not read. A history that has commits in its
@@ -1181,9 +1218,16 @@ to more, the scan answers nothing and the executor adds the rows.
 
 **A leaf at a time, a column at a time.** `Scan::rest_of_leaf` gives
 where each remaining row of the cursor's leaf lies in its page, and
-moves to the next leaf, asking the processor for the one after that:
-a leaf is some hundred lines of memory nothing has touched lately, and
-what is asked for a leaf ahead has arrived when it is read. Leaves are
+moves to the next leaf, finding the one after that (`Cursor::ahead`).
+A row's key is compared with the end of its run only in the leaf that
+holds the end: where a leaf's last key is before it, so is every
+other. A leaf is some hundred lines of memory nothing has touched
+lately, so the scan asks the processor for the leaf ahead while it
+reads the one before, a part before each step of the walk below and
+not all at once: a processor follows only so many such asks, and one
+past them waits until one is done, with nothing else done meanwhile.
+They are asked into the second level of its cache, and the first is
+left to the batch. Leaves are
 read past what a thread keeps at hand for its next lookup
 (`Pages::page_once`; `near.rs`), which a reader of every leaf would
 only fill and empty. The walk along a row, from its first column to
@@ -1194,7 +1238,13 @@ taken for every row of the leaf before the next step, so a column is
 read in a loop that does nothing else, by what it is known to be, and
 by what a row holds there only where that is something else. Numbers
 of several bytes are read eight bytes at once, with no loop
-(`number`). A row's end is asked once, after the last step: every
+(`number`), and up to four integers, dates or timestamps side by side
+that the query steps over are stepped over together, from 32 bytes
+looked at at once (`past_numbers`, on x86-64): a tag and a number's
+last byte are the bytes without their high bit, so four columns end
+at the eighth of those, and the first, third, fifth and seventh must
+each be the column's tag, or those columns are walked one at a time. A
+row's end is asked once, after the last step: every
 column takes a byte at least, so a walk along more columns than a row
 has ends past it.
 
@@ -2054,7 +2104,10 @@ a server counts how many requests each of its databases was asked
 since it last looked, and says in its file how many it answers a
 second, where that has changed by an eighth; under ten a second it
 says none, and a server asked under two hundred reads nothing of the
-others. The server that answers the most, where that is a tenth more
+others (`ClusterConfig::worth_balancing`, which no setting of the
+server's changes: the tests of placement set it low and pace their
+load, so that what they check is what placement does with that load,
+whatever the machine's speed). The server that answers the most, where that is a tenth more
 than the servers do on average, gives the one that answers the fewest
 its busiest databases (`to_give`): each that leaves what it has given
 nearer to what takes it down to the average, and the other no further
@@ -2165,8 +2218,8 @@ statement to the shard it is for, as the connection's role
 (`Shard::As`); a query that names no shard to all of them, and puts the
 rows together. A transaction of the connection is begun on each shard
 it comes to, over a connection the server keeps to that shard. A client
-that knows the shards (the Rust client) does the same itself and saves
-the hop.
+that knows the shards (every client in `clients/`) does the same itself
+and saves the hop.
 
 **A server knows of the database what the connection's role may.**
 The map and the tables it goes by are read from the first shard as
@@ -2256,10 +2309,13 @@ requests (an exclusive transaction) takes it only once nothing is set
 aside, and no further entry is voted on while it waits.
 
 **An optimistic transaction across shards** begins on each shard with
-one clock. At commit each shard **seals** its part: ends it without
-committing, and keeps its requests under a ticket. The entry appended
-to the order names the tickets, and each shard runs its requests again
-at the entry's place, where each must answer as it did (the digests an
+one clock, and each shard gives it a ticket as it begins there. At
+commit each shard **seals** its part: ends it without committing, and
+keeps its requests under that ticket. The entry appended to the order
+names the tickets, and may be sent with the seals: a shard brought the
+entry before its seal waits for it while the transaction is open on its
+connection, and votes no once it has ended unsealed. Each shard runs
+its requests again at the entry's place, where each must answer as it did (the digests an
 optimistic transaction is always held to). So it commits on every shard
 it touched as of one place in the order, or on none.
 
@@ -2766,10 +2822,30 @@ system and no more, and says so of anything else it is asked. A file
 being written is an upload nobody can see, sent in parts of 8 MiB as
 they fill, and the rename completes it under the file's own name: so
 "whole or not at all" is the store's own promise and costs no copy. A
-file is opened by reading its first 8 MiB, which says its length and
-is most files whole; a base is then read in pieces that size. The
-names are the archive's, so a history in a bucket is the directory it
-would have been, and the commands that read an archive read it.
+file is opened by reading its first 128 KiB, which says its length and
+is most files whole. A file of 8 MiB or less is fetched whole at its
+first read past that: one request, as one for a part of it would be.
+In a larger one, a read that goes on forward from what was fetched, by
+no more than 8 MiB, as a base or a log file is read from front to back
+or a layer's pages in their order, fetches 8 MiB ahead; a read anywhere
+else, as one page of a layer is read, fetches 128 KiB from where it is,
+since at tens of megabytes a second 8 MiB would take longer than the
+request. A file keeps the last four stretches it fetched, one for each
+of several readers, as a count reads a layer from every core; nothing
+is held while the store is asked, so readers wait on no one's request
+but their own. The names
+are the archive's, so a history in a bucket is the directory it would
+have been, and the commands that read an archive read it.
+
+**What a wake waits on is asked at once**, where the store is slow
+("Pages in the archive"). A router reads each server's record at the
+same time to choose one; the server it chooses
+asks only whether the database's record it has just read is still the
+newest (`Catalog::still`: one request, for the record after it, where
+reading the newest is two); and the take-up's requests in the archive
+are made together as "Pages in the archive" says. A wake from the
+archive then waits on seventeen requests one after another, at any
+size.
 
 **The catalog needed one thing said in another way.** Its protocol is
 a compare-and-swap made of "create this name only if nobody has". In a
@@ -2806,10 +2882,7 @@ the `tls` feature has already brought.
 
 **What is not there.** Credentials that renew themselves: a key is
 read from the environment once. Any store but those that speak this
-interface. And a wake that does not move the database's bytes twice:
-a database taken up from the archive is a new history, whose base is
-written back, which a directory hides and a store does not
-(`docs/PERFORMANCE.md`, "In an object store").
+interface.
 
 ## Moving a database between two servers (`client.rs`)
 

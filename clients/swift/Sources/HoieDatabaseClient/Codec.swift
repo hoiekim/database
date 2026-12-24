@@ -10,7 +10,7 @@
 import Foundation
 
 /// The version of the protocol this client speaks.
-public let protocolVersion: UInt32 = 11
+public let protocolVersion: UInt32 = 12
 /// The largest frame either side accepts.
 public let maxFrame: Int = 256 * 1024 * 1024
 /// How deep expressions, queries, lists and list types may nest.
@@ -1331,6 +1331,31 @@ private func putShard(_ w: Writer, _ s: ShardRequest) throws {
         try putTable(w, table)
         w.varint(UInt64(key))
         w.flag(ifNotExists)
+    case .begin(let at):
+        w.u8(6)
+        w.flag(at != nil)
+        if let at = at {
+            w.zigzag(at)
+        }
+    case .beginWith(let at, let statement):
+        w.u8(13)
+        w.flag(at != nil)
+        if let at = at {
+            w.zigzag(at)
+        }
+        w.flag(statement != nil)
+        if let statement = statement {
+            try putRequest(w, statement)
+        }
+    case .seal:
+        w.u8(7)
+    case .commit(let parts):
+        w.u8(8)
+        w.varint(UInt64(parts.count))
+        for part in parts {
+            w.varint(UInt64(part.shard))
+            w.blob(part.ticket)
+        }
     }
 }
 

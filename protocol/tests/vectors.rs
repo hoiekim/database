@@ -41,7 +41,7 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/vectors.js
 /// `PROTOCOL_VERSION`, which moves on when a later version adds requests:
 /// a server of a later version still reads every message of this one,
 /// and that is what the vectors hold it to.
-const VECTORS_VERSION: u32 = 11;
+const VECTORS_VERSION: u32 = 12;
 
 // The crate is at that version, or at a later one that still reads it.
 const _: () = assert!(PROTOCOL_VERSION >= VECTORS_VERSION);

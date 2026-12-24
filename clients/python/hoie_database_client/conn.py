@@ -11,7 +11,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Protocol, Set, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Protocol, Sequence, Set, Tuple, TypeVar, Union
 from urllib.parse import unquote_to_bytes
 
 from . import ast, codec
@@ -1048,6 +1048,10 @@ def _with_statements(request: ast.Request, change: Callable[[int, Optional[ast.R
         return ast.Request(kind, (tuple((_with_statements(statement, change), expect) for statement, expect in items),))
     if kind == codec.EXPLAIN:
         return ast.Request(kind, (_with_statements(args[0], change),))
+    if kind == codec.SHARD and args[0] == codec.SHARD_BEGIN_WITH and args[2] is not None:
+        # A shard begun with the transaction's first statement.
+        sub, at, statement = args
+        return ast.Request(kind, (sub, at, _with_statements(statement, change)))
     return request
 
 
@@ -1060,6 +1064,39 @@ def _greeting_database(config: Config) -> str:
     """What the greeting names: the database, and the role after it if
     the connection is a role's."""
     return config.database if config.role is None else f"{config.database}{_ROLE_SEPARATOR}{config.role}"
+
+
+def call_each(asks: Sequence[Tuple["Conn", ast.Request]]) -> List[Union[ast.Response, DbError]]:
+    """Sends each connection its request, every one before any answer is
+    read, then reads each answer: one request to each of several servers
+    takes the time of the slowest, not of all. An error is given in its
+    answer's place, not raised. For requests that carry no prepared
+    statement."""
+    sent: List[Optional[DbError]] = []
+    for conn, request in asks:
+        try:
+            conn.send(request, time.monotonic() + conn.patience)
+            sent.append(None)
+        except DbError as e:
+            sent.append(e)
+    answers: List[Union[ast.Response, DbError]] = []
+    for (conn, _), failed in zip(asks, sent):
+        if failed is not None:
+            answers.append(failed)
+            continue
+        try:
+            response = conn._answer(time.monotonic() + conn.patience)
+        except DbError as e:
+            answers.append(e)
+            continue
+        conn.settle()
+        if response.kind == codec.R_ERROR:
+            if response.value.code == ErrorCode.UNAVAILABLE:
+                conn.gone = True
+            answers.append(response.value)
+        else:
+            answers.append(response)
+    return answers
 
 
 class Conn:
@@ -1092,6 +1129,10 @@ class Conn:
         #: by number: those sent before with a request it took in.
         self.kept: Set[int] = set()
         self.last_used = time.monotonic()
+        #: What has been read from the socket and not yet taken: a read
+        #: takes all the socket holds, which is often a whole answer, or
+        #: several frames of one, in one call.
+        self._received = bytearray()
         self.sock: Union[socket.socket, _Answered]
         self.sock = _Answered(connector()) if connector is not None else _open(config, context)
         #: The database in this process keeps no prepared statement: each
@@ -1118,14 +1159,14 @@ class Conn:
             pass
 
     def _read(self, n: int, deadline: float) -> bytes:
-        chunks: List[bytes] = []
-        while n:
+        received = self._received
+        while len(received) < n:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise _lost("no answer in time")
             self.sock.settimeout(min(left, _LONGEST_WAIT))
             try:
-                chunk = self.sock.recv(min(n, 1 << 20))
+                chunk = self.sock.recv(max(n - len(received), 1 << 16))
             except socket.timeout:
                 if left > _LONGEST_WAIT:
                     continue
@@ -1134,9 +1175,14 @@ class Conn:
                 raise _lost(e) from None
             if not chunk:
                 raise _lost("the server closed the connection")
-            chunks.append(chunk)
-            n -= len(chunk)
-        return b"".join(chunks)
+            received += chunk
+        if len(received) == n:
+            out = bytes(received)
+            received.clear()
+            return out
+        out = bytes(received[:n])
+        del received[:n]
+        return out
 
     def send(self, request: ast.Request, deadline: Optional[float] = None) -> None:
         self.unsent = True

@@ -276,7 +276,7 @@ func (p *played) requests() []string {
 
 // client is a client of a pool of one connection to the played server,
 // through its socket.
-func (p *played) client(t *testing.T) *Client {
+func (p *played) client(t *testing.T, set ...func(*Config)) *Client {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "played")
 	if err != nil {
@@ -306,7 +306,13 @@ func (p *played) client(t *testing.T) *Client {
 					if _, err := io.ReadFull(c, payload); err != nil {
 						return
 					}
-					if _, err := c.Write(p.reply(payload, &greeted)); err != nil {
+					out := p.reply(payload, &greeted)
+					if out == nil {
+						// No answer: the connection is closed, as a
+						// server that lets the database go closes it.
+						return
+					}
+					if _, err := c.Write(out); err != nil {
 						return
 					}
 				}
@@ -316,6 +322,9 @@ func (p *played) client(t *testing.T) *Client {
 	config := NewConfig("played", 0, "test", "test")
 	config.PoolSize = 1
 	config.Socket = listener.Addr().String()
+	for _, f := range set {
+		f(&config)
+	}
 	return p.connect(t, config)
 }
 

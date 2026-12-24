@@ -31,7 +31,7 @@
 namespace hoie::database::codec {
 
 /// The version of the protocol this client speaks.
-inline constexpr std::uint32_t PROTOCOL_VERSION = 11;
+inline constexpr std::uint32_t PROTOCOL_VERSION = 12;
 /// The largest frame either side accepts.
 inline constexpr std::size_t MAX_FRAME = 256u * 1024u * 1024u;
 /// How deep expressions, queries, lists and list types may nest.
@@ -133,6 +133,12 @@ void put_table(Writer& w, const ast::TableSpec& t);
 ast::TableSpec get_table(Reader& r);
 
 // ------------------------------------------------------------ requests
+
+/// A request inside another (`Prepared`, `BeginWith`, `Batch`,
+/// `Explain`, `Shard::BeginWith`), shared: those that hold one never
+/// change it.
+struct Boxed;
+using RequestPtr = std::shared_ptr<const Boxed>;
 
 namespace request {
 struct Hello {
@@ -308,10 +314,10 @@ struct Admin {
                  CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach, CreateSharded, ShardDatabase>
         action;
 };
-/// What a sharded database is asked that another database is not. Of the
-/// kinds docs/PROTOCOL.md lists under "The request `Shard`", these are
-/// the ones the client sends: the others are for the transactions a
-/// client runs on the shards itself, and for the servers of a cluster.
+/// What a sharded database, or one of its shards, is asked that another
+/// database is not. Of the kinds docs/PROTOCOL.md lists under "The request
+/// `Shard`", these are the ones the client sends: the others are for the
+/// servers of a cluster.
 struct Shard {
     /// Asks for the shard map, which is answered as text: see "The shard
     /// map" in docs/PROTOCOL.md.
@@ -324,14 +330,34 @@ struct Shard {
         std::uint32_t key = 0;
         bool if_not_exists = false;
     };
-    std::variant<CreateTable, Map> asked;
+    /// Begins an optimistic transaction on a shard, its clock at `at`
+    /// (microseconds since the epoch, the time it began at on the first
+    /// shard it came to) or, with none, at the shard's own: answered with
+    /// that time.
+    struct Begin {
+        std::optional<std::int64_t> at;
+    };
+    /// `Begin`, which also gives the transaction the ticket its part will
+    /// be sealed under, and the transaction's first statement on the shard
+    /// if there is one (null: none), in one round trip: answered with the
+    /// time, the ticket, then the statement's answer. From protocol
+    /// version 12.
+    struct BeginWith {
+        std::optional<std::int64_t> at;
+        RequestPtr statement;
+    };
+    /// Ends a shard's part of a transaction across shards without
+    /// committing it: answered with a ticket of 16 bytes.
+    struct Seal {};
+    /// Asked of the database itself: commits a transaction across shards
+    /// from each shard's number and the ticket it sealed its part with, on
+    /// every shard or on none.
+    struct Commit {
+        std::vector<std::pair<std::uint32_t, Bytes>> parts;
+    };
+    std::variant<CreateTable, Map, Begin, Seal, Commit, BeginWith> asked;
 };
 }  // namespace request
-
-/// A request inside another (`Prepared`, `BeginWith`, `Batch`,
-/// `Explain`), shared: those that hold one never change it.
-struct Boxed;
-using RequestPtr = std::shared_ptr<const Boxed>;
 
 namespace request {
 /// A statement the connection keeps under `id`: sent with it the first

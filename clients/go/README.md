@@ -80,19 +80,13 @@ query, a table or an expression is on the wire.
 - **Builders are values:** each method returns a new builder and leaves
   the one it was called on as it was, so a query kept in a variable can
   be narrowed twice.
-- **It greets the server with protocol version 11** (`ProtocolVersion`),
-  so it needs a server that speaks it: one released with sharded databases
-  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
+- **It greets the server with protocol version 12** (`ProtocolVersion`),
+  so it needs a server that speaks it: one that begins a
+  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
+  version 12) or later. An older server refuses the
   greeting with `CodeProtocolMismatch`, which `Connect` returns; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **A transaction of a sharded database goes through the server the
-  client is connected to,** which sends each of its statements on to its
-  shard: one round trip more inside the cluster, where the Rust client
-  begins the transaction on each shard itself. A statement outside a
-  transaction that is for one shard goes straight to that shard, as in
-  the Rust client (below). Nothing else differs (`docs/CLIENT.md`, "A
-  sharded database").
 - `Serial(ctx, work)` begins a serial transaction on a directory held
   in the application's process, and is `Exclusive` over a server
   (`docs/CLIENT.md`).
@@ -419,8 +413,11 @@ where its filter is conditions joined by `And` alone, each comparing a
 column of its table with a value of the column's own type (or `IsNull`),
 and one says each column of the shard key `Eq` one value: such a filter
 fails on no row, so leaving out the other shards' rows changes nothing.
-A statement that reads only reference tables goes to any shard. Everything else, every transaction included, goes
+A statement that reads only reference tables goes to any shard. Everything else goes
 through the server the client is connected to, which sends it on. A
+transaction is begun on each shard a statement of it comes to, and each
+of its statements goes to its shard so too: one that names no one shard
+is refused (`CodeInvalidRequest`). A
 value given for the shard key counts only if it is of its column's own
 type (an `int64`, or another Go integer, for an int column, never `"1"`
 or `1.0`); a statement given another goes to the database itself. A

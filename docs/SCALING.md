@@ -317,9 +317,8 @@ server, so they are written once and not in every client. A client that
 knows none of this still has the whole database: it sends everything
 to a coordinator, which sends each statement on and carries the
 client's transactions as a client would, on connections of its own to
-the shards, at the price of that hop. The Rust client learns it; the
-clients in the other seven languages do not yet, and work through a
-coordinator.
+the shards, at the price of that hop. Every client learns it: the Rust
+client and the clients in the other seven languages alike.
 
 ### 3. Pages in the object store
 
@@ -693,8 +692,11 @@ and each shard's log holds what was done.
 shard its statements come to, as a fork there, and at its commit each
 shard **seals** its part: ends the fork without committing it and keeps
 its requests, each with a digest of its answer and with what it drew,
-under a ticket it gives the client. The client gives the tickets to a
-coordinator, which puts them in one entry. The parts were first written
+under a ticket it gave the client when the transaction began there. The
+client gives the tickets to a coordinator, which puts them in one entry,
+in the same round trip as the seals: a shard brought the entry before
+its part is sealed waits for the seal while the transaction is open on
+its connection, and votes no once it has ended unsealed. The parts were first written
 here as bytes the shard seals and the client carries, kept by the order,
 so that a new primary could run them. Kept by the shard, nothing a
 client could alter has to be trusted (the role the requests run as, what
@@ -1001,6 +1003,31 @@ key ranges uses every core of one database as well as data split into
   a shard only for a query that matches no row anywhere. Kept per page
   or per layer within a shard, such bounds could spare a scan its
   pages: that is open ("Open questions", "Bounds within a shard").
+- **TPC-H's queries.** With `orders` and `lineitem` split by the
+  order's key and the other six tables reference tables, seventeen of
+  the benchmark's twenty-two queries are within section 1's rules:
+  every join is on the order's key or to a reference table, and each
+  is answered as DuckDB answers it (`PERFORMANCE.md`, "TPC-H's other
+  queries"). Q11 is asked in two statements, its subquery first,
+  because the executor works an uncorrelated subquery in a `having` out
+  again for each group; Q16's `not in` a list of suppliers is a join to
+  the supplier that leaves them out, and Q18's `in` the orders of large
+  quantities a `having` of its own groups, which are each one order:
+  the same rows. The other five are not answered yet, so G6's last
+  part is not met:
+  - **Q17 and Q20** compare a line with the lines of its part, and
+    **Q22** a customer with its orders, in a subquery: rows of every
+    shard by a key the table is not split by. Sent between servers as
+    rows, that would be a shuffle ("Not goals"); answered from what
+    each shard works out for each key, put together where the query
+    was asked, it would not be. Not built: the database refuses such a
+    subquery.
+  - **Q13 and Q15** group the rows that a grouping gave: a table in
+    `from` that is a query, and a view. No query of the protocol does
+    that yet, on one database or on many. Q15's inner query, the
+    revenue of each supplier, a sharded database answers; Q13's joins
+    each customer to its orders, which are on every shard, by a key
+    `orders` is not split by, as Q22 does.
 - **Shards that sleep are read where they are,** from their layers in
   the object store, without being taken up. A query across 10,000
   sleeping tenants does not wake 10,000 shards. Built
@@ -1137,15 +1164,18 @@ wait. A shard with no copies of its log (a cluster of fewer than three
 servers, or `DATABASE_COPIES=1`) moves through the archive as any
 database does: its pages go there while it answers, then it is held,
 what was written meanwhile goes too, and the record gives it to the
-other server, which takes it up from there; 24 to 42 ms with the
-archive a local directory (`PERFORMANCE.md`, "A server added under
-load"). With the archive in the stand-in store holding each request
-20 ms, on `main` before the take-up from a store was made faster, a
-move by the log refuses writes for 862 to 986 ms, where through the
-archive it does for 1.14 to 1.27 s (`PERFORMANCE.md`, "A move by the
-log"): under G7's second, narrowly. What is left is the other server
-taking the shard up from the archive's pages, requests one after
-another, which is the take-up of section 3 and gets faster with it.
+other server in the same write that frees it, so a client that greets
+the old server in between is sent on and nothing takes it up there
+again; 24 to 42 ms with the archive a local directory (`PERFORMANCE.md`,
+"A server added under load"). In an object store the taking up waits on
+six requests of the archive one after another, and the catalog's few,
+made at once where they can be: against a store that takes 20 ms a
+request, a database let go is taken up and answers in about a third of
+a second ("What a cluster costs"). Moved by the log, against the same
+stand-in, a shard refuses writes for 440 to 456 ms (404 to 752 ms to a
+server that kept none of its log), and through the archive for 515 to
+541 ms (`PERFORMANCE.md`, "A move by the log"). What is left is the other server taking the shard up from the
+archive's pages.
 
 **Splitting a shard.** A shard with *d* bits splits into two with
 *d* + 1, on the server that has it (`server/src/split.rs`):
@@ -1365,8 +1395,10 @@ The names here are to be settled in each phase.
   percentile, memory per server idle and at its peak, binary size, disk
   per warehouse or per row, and CPU for the run (G5).
 - **Where.** Targets in `bench/`, as the comparisons with CockroachDB
-  and rqlite are now. Runs on several machines are made by hand at
-  first, with their machines described in `PERFORMANCE.md`. Their
+  and rqlite are now. The runs of G1 and G2 on several machines are
+  `bench/cluster/run.sh`, which starts the servers, the routers and
+  the clients over ssh and keeps the archive and the catalog in S3;
+  their machines are described in `PERFORMANCE.md` with their figures. Their
   limits go into `bench/thresholds.json` once their spread from run to
   run is known.
 
@@ -1383,7 +1415,7 @@ without those after it.
 | 3 | **Pages in the object store** (section 3): layers, the data file as a cache, cheap moves and reading shards that sleep | G1 met |
 | 4 | **Copies** (section 4): the replicated log and failover | G4 met; G3 and G5 measured at three copies |
 | 5 | **Analytics** (section 6): the specialized and parallel scans, merging, skipping, packed pages and log | G6 met; G5's disk |
-| 6 | **Placement and growth** (section 7) and routing in the clients of the other languages | G7 met; G8's cost of a read on one shard in every client |
+| 6 | **Placement and growth** (section 7) and routing in the clients of the other languages | G7 met; G8 met in every client, for its statements and its transactions |
 
 **Phase 0, as built.** `bench-standard --tpcc` runs TPC-C at its
 standard mix and checks its twelve consistency conditions after the
@@ -1391,9 +1423,12 @@ run; `bench-standard --ycsb` runs YCSB's workloads A, B, C and F. Each has targe
 server, the cluster's router in front of it, Postgres and a single
 node of CockroachDB, and their first figures, one node each on one
 machine, are in `PERFORMANCE.md` ("TPC-C and YCSB, one node each").
-What is left is the run the table names: three servers against
-CockroachDB and TiDB. TiDB speaks MySQL's protocol, for which the
-benchmark has no client; one is added with that run.
+`bench-standard` speaks MySQL's protocol to TiDB too (the target
+`tidb`): TPC-C, with its twelve conditions holding after the run, and
+YCSB ran against one TiDB process on one machine, as a check of the
+client and not a comparison (`PERFORMANCE.md`, "TiDB, spoken to by the
+benchmark"). What is left is the run the table names: three servers
+against CockroachDB and TiDB.
 
 **Phases 1 and 2, as built.** A sharded database is made by `database
 create --shards`, its tables by `create_sharded_table` and
@@ -1413,7 +1448,15 @@ as section 5 hoped: each shard reads a snapshot at the entry's place,
 with no turn and no vote (section 6, "One moment for the whole query"). A
 reading transaction reads each shard as of when it came to it. Left
 for a later phase: routing in the clients other than the Rust one
-(phase 6).
+(phase 6). G2, which phase 1 is done when, is not yet shown: on one machine
+the servers share its cores and its disk, and YCSB A stays flat from
+one shard to eight. The run that shows it, YCSB A and F on three
+servers of their own and on twelve, with clients on machines of their
+own and the log on three copies, is `bench/cluster/run.sh` (`g2 3`,
+`g2 12`, then `ratio`, which prints the durable writes a second of
+each and the one against the other), checked at a small scale on one
+machine and not made, for want of the machines (`PERFORMANCE.md`, "On
+machines of their own").
 
 **Phase 3, as built.** Section 3, as it now reads: a layer for each
 checkpoint, put together sixteen at a time; a data file that is a
@@ -1424,11 +1467,20 @@ copied (`DESIGN.md`, "Pages in the archive"). Measured
 server that has none of it answers its first request in 5 to 11 ms
 from a megabyte to 4.8 GB, where it took 3.7 s at a gigabyte; one of
 4.8 GB is served by servers that keep 400 MB of it. G1's terabyte was
-not run, for want of the disk. In an object store a wake is 39 to 61
-requests of it, made one after another, so about a second where a
-request takes 20 ms: G1's half a second is met with the archive in a
-directory, and not shown against a store. Compressed pages are phase
-5's, and so is reading a shard that sleeps where it lies (section 6).
+not run, for want of the disk. In an object store a wake asks the store
+what it can at once ("Pages in the archive" of `DESIGN.md`): it waits
+on 17 requests one after another, however large the database and
+however many histories it was carried through, where it made 40 to 69
+in turn. Against the tests' stand-in for a store, with each request
+held 20 ms, a database woken on a server that has none of it answers
+its first request in 357 to 360 ms in the middle of five wakes, from a
+megabyte to 980 MB, where it took 0.8 to 1.4 s (`PERFORMANCE.md`, "In
+an object store"). G1 itself is not yet shown: its terabyte, on
+servers of their own whose volumes hold a tenth of it, with the
+archive in S3, is the run that `bench/cluster/run.sh g1` makes
+(`PERFORMANCE.md`, "On machines of their own"), and it has not been
+made, for want of the machines. Compressed pages are phase 5's, and
+so is reading a shard that sleeps where it lies (section 6).
 
 **Phase 4, as built.** Section 4, as it now reads, which is not Raft's
 log: a server that takes a shard over begins a history of its own, so
@@ -1464,16 +1516,29 @@ under TPC-C then hold 0.94 of CockroachDB's bytes for the same
 warehouses, where they held 1.43 times (`PERFORMANCE.md`, "A sharded
 database on three servers"), which is G5's disk. Shards are skipped
 by the shard key (section 6), not by each column's bounds. TPC-H's
-first and sixth queries are answered as DuckDB answers them; the other
-twenty join tables the benchmark does not make, and are not compared.
-The total over servers, as far as one machine of four cores shows it,
-four servers each held to a core of its own (`PERFORMANCE.md`, "A query
-over the servers of a sharded database"): 39.7 to 47.7M rows a second
-on the first query, 0.72 to 1.06 of four times one such server, 0.86 in
-the middle of five runs, where G6 asks 0.8; but 9.9 to 11.9M for each
-core, about half of G6's 20M, the engine's own scan reading 15.6M on a
-core that day. And shards that sleep are read where they lie, from
-their pages in the archive, and taken up only when read again within
+eight tables are made, `orders` and `lineitem` split by the order's
+key, and seventeen of its twenty-two queries, those within section
+1's rules, are answered as DuckDB answers them; the other five are not
+answered yet (section 6, "TPC-H's queries"; `PERFORMANCE.md`, "TPC-H's
+other queries"). Through the servers a core
+read two thirds of what the engine's scan reads; measured, that was
+not the fan-out but a checkpoint of the load measured beside it, a
+machine's memory shared by every server and the wait for the slowest
+shard, and above all the scan's own speed. The scan is faster: on a
+slower machine than the one above, the first query at 16.3 to 18.5M
+rows a second on a thread, against `main`'s 12.4 to 16.8M; and there
+four servers each held to a core of its own read the first
+query at 51.4 to 67.7M rows a second, 12.9 to 16.9M a core, against
+`main`'s 10.2 to 14.6M; one server of a core reads it at what the
+engine's own scan reads on a thread, 17.2 to 17.9M in four runs of
+five; 0.90 of linear in the middle of five runs, where G6 asks 0.8
+(`PERFORMANCE.md`, "A query over the servers of a sharded database").
+So G6's 20M a core is not met through the servers on that machine, and
+was not measured on servers of their own. What is left is the scan's:
+half of it the walk along each row past the columns a query does not
+read, which is the open question of a row format for scans. And
+shards that sleep are read where they lie, from their pages in the
+archive, and taken up only when read again within
 the time a server keeps a database nobody uses (section 6): a count
 over 64 sleeping shards in 35 to 41 ms and about 790 requests of the
 stand-in store, with none taken up, against 306 to 330 ms and 3,074
@@ -1491,8 +1556,8 @@ G7's share within a minute, and ends with two of the eight; each of
 the two shards that move refuses writes for 24 to 42 ms, where G7
 asks under a second, and no shard moves more than once (measured when
 every move went through the archive, a local directory). In an object
-store, a move by the log is shown under a second, narrowly (section
-7). And growing in
+store held to 20 ms a request, a move refuses writes for 404 to 752 ms
+by the log and 515 to 541 ms through the archive (section 7). And growing in
 place (section 7): a server on its own joins a cluster with its
 directory as it is (R-O28), and a database of the cluster is made
 sharded where it is and its shards split (R-O29), with every answered
@@ -1514,13 +1579,21 @@ written to, writes waiting at most 131 to 142 ms at 10 MB and 302 to
 C#, Swift and C++ clients read the map as the Rust client does and send
 a statement for one shard straight to it by the same rules, each ported
 with the same cases as tests and shown against a cluster to reach that
-shard alone; their transactions still go through the server they are
-connected to. A read so sent is the request the Rust client sends, and
-costs the shard's server what it does (G8). And moves by a follower
-that takes over (section 7; R-O35): measured against the stand-in
-store holding each request 20 ms, before the take-up from a store was
-made faster, writes are refused for 862 to 986 ms, against 1.14 to
-1.27 s through the archive.
+shard alone. A read so sent is the request the Rust client sends, and
+costs the shard's server what it does. Their transactions are run on
+the shards as the Rust client runs them: begun on each shard a
+statement comes to, with that statement in the same round trip
+(`Shard::BeginWith`), the savepoints that stand given to a shard reached
+later, committed on one shard there or sealed on every shard and
+committed by the database in one round trip, and run again as the Rust client's are, up to 24 runs;
+each client has the Rust client's cases as tests and one against a
+cluster that shows a transaction's statements reaching their shards
+alone and committing on all of them or on none. G8 is met in every
+client (`PERFORMANCE.md`, "A transaction across shards in each
+client"). And moves by a follower that takes over (section 7; R-O35):
+measured against the stand-in store holding each request 20 ms, writes
+are refused for 440 to 456 ms, and for 515 to 541 ms through the
+archive.
 
 What the first figures say for the phases after:
 
@@ -1657,7 +1730,14 @@ What they say now stays true until the phase that changes it:
   file that is not pages at their places.
 - **A row format for scans**: columns stored apart, for data no longer
   written, against the measured gap to Parquet (848 MB against 146 MB
-  with zstd).
+  with zstd). Measured for G6: half of what a core spends on TPC-H's
+  first query is the walk along each row past the columns the query
+  does not read, and near a fifth waiting for memory, a leaf's and the
+  page cache's; a core reads the first query at 12.6 to 17.9M rows a
+  second through the servers on a 2.1 GHz machine, where G6 asks 20M
+  (`PERFORMANCE.md`, "A query over the servers of a sharded
+  database"). Columns apart would leave the walk and most of that
+  memory out.
 - **Bounds within a shard:** the least and greatest value of each
   column, per page or per layer, so that a scan under a filter leaves
   out pages that cannot match. They skip nothing across shards, which

@@ -1697,6 +1697,11 @@ internal sealed class Conn
                     Request inner = Prepared(e.Statement, f);
                     return ReferenceEquals(inner, e.Statement) ? e : e with { Statement = inner };
                 }
+            case Request.Shard { Asked: ShardRequest.BeginWith { Statement: not null } b } s:
+                {
+                    Request inner = Prepared(b.Statement!, f);
+                    return ReferenceEquals(inner, b.Statement) ? s : s with { Asked = b with { Statement = inner } };
+                }
             case Request.Batch b:
                 return b with { Items = b.Items.Select(item => item with { Statement = Prepared(item.Statement, f) }).ToArray() };
             default:

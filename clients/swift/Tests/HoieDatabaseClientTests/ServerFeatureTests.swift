@@ -214,6 +214,176 @@ private final class CuttingForwarder {
     }
 }
 
+/// Reads exactly `count` bytes from `fd`; nil if it closes first.
+private func receive(_ fd: Int32, _ count: Int) -> [UInt8]? {
+    var out = [UInt8](repeating: 0, count: count)
+    var got = 0
+    while got < count {
+        let n: Int = out.withUnsafeMutableBytes { raw -> Int in
+            return recv(fd, raw.baseAddress!.advanced(by: got), count - got, 0)
+        }
+        if n < 0 && errno == EINTR {
+            continue
+        }
+        if n <= 0 {
+            return nil
+        }
+        got += n
+    }
+    return out
+}
+
+/// Sends all of `bytes` to `fd`; false if a call fails.
+private func sendAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
+    var sent = 0
+    while sent < bytes.count {
+        let m: Int = bytes.withUnsafeBytes { raw -> Int in
+            let start = raw.baseAddress!.advanced(by: sent)
+            #if os(Linux)
+            return send(fd, start, bytes.count - sent, Int32(MSG_NOSIGNAL))
+            #else
+            return send(fd, start, bytes.count - sent, 0)
+            #endif
+        }
+        if m < 0 && errno == EINTR {
+            continue
+        }
+        if m <= 0 {
+            return false
+        }
+        sent += m
+    }
+    return true
+}
+
+/// A TCP forwarder on 127.0.0.1 to a server's port, which counts the
+/// requests each database is sent after the greeting.
+private final class CountingForwarder {
+    let port: Int
+    private let lock = NSLock()
+    private var stopped = false
+    private var asked: [String: Int] = [:]
+
+    init(to onward: Int) throws {
+        let listener = socket(AF_INET, forwardedStream, 0)
+        if listener < 0 {
+            throw ForwarderError(message: String(cString: strerror(errno)))
+        }
+        var address = loopback(0)
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound: Int32 = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
+            return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw -> Int32 in
+                if bind(listener, raw, length) != 0 {
+                    return -1
+                }
+                return getsockname(listener, raw, &length)
+            }
+        }
+        if bound != 0 || listen(listener, 16) != 0 {
+            let why = String(cString: strerror(errno))
+            close(listener)
+            throw ForwarderError(message: why)
+        }
+        port = Int(UInt16(bigEndian: address.sin_port))
+        DispatchQueue.global().async {
+            while !self.isStopped {
+                var entry = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+                if poll(&entry, 1, 50) <= 0 {
+                    continue
+                }
+                let client = accept(listener, nil, nil)
+                if client < 0 {
+                    continue
+                }
+                DispatchQueue.global().async {
+                    self.forward(client, to: onward)
+                }
+            }
+            close(listener)
+        }
+    }
+
+    private var isStopped: Bool {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return stopped
+    }
+
+    /// Takes no more connections.
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    /// How many requests each of `databases` was sent.
+    func of(_ databases: [String]) -> [Int] {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return databases.map { asked[$0] ?? 0 }
+    }
+
+    private func forward(_ client: Int32, to onward: Int) {
+        let server = socket(AF_INET, forwardedStream, 0)
+        if server < 0 {
+            close(client)
+            return
+        }
+        var address = loopback(onward)
+        let connected: Int32 = withUnsafePointer(to: &address) { pointer -> Int32 in
+            return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw -> Int32 in
+                return connect(server, raw, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if connected != 0 {
+            close(server)
+            close(client)
+            return
+        }
+        noSignal(client)
+        noSignal(server)
+        let back = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            carry(from: server, to: client, limit: Int.max)
+            back.signal()
+        }
+        var database: String? = nil
+        while let length = receive(client, 4) {
+            let size = Int(length[0]) | Int(length[1]) << 8 | Int(length[2]) << 16 | Int(length[3]) << 24
+            guard size > 0, let payload = receive(client, size) else {
+                break
+            }
+            if database == nil {
+                // The greeting: its timeout_ms, its tag, the version, then
+                // the database.
+                let r = Reader(payload)
+                _ = try? r.varint()
+                _ = try? r.u8()
+                _ = try? r.u32()
+                database = (try? r.text()) ?? ""
+            } else if let database = database {
+                lock.lock()
+                asked[database, default: 0] += 1
+                lock.unlock()
+            }
+            // In one piece, which a small write after another would not be
+            // until the first was answered.
+            if !sendAll(server, length + payload) {
+                break
+            }
+        }
+        _ = shutdown(client, Int32(SHUT_RDWR))
+        _ = shutdown(server, Int32(SHUT_RDWR))
+        back.wait()
+        close(client)
+        close(server)
+    }
+}
+
 /// Tests that start servers of their own.
 class OwnServerCase: XCTestCase {
     func own(_ options: ServerOptions = ServerOptions()) throws -> Server {
@@ -880,6 +1050,155 @@ final class ClusterTests: OwnServerCase {
         XCTAssertEqual(try shop.query(Query.table("orders").planned()).count, 31)
         shop.close()
         try admin.admin.dropDatabase("shop")
+    }
+
+    // R-O22: a transaction of a sharded database is begun on each shard it
+    // comes to, and its statements go straight to their shards; it commits
+    // on all of them or on none.
+    func testATransactionsStatementsGoStraightToTheirShardsAndItCommitsOnAllOfThemOrOnNone() throws {
+        let server = try own(ServerOptions(cluster: true))
+        let admin = try self.admin(server)
+        try admin.admin.createShardedDatabase("bank", password: testPassword, shards: 4)
+        var config = server.config("bank")
+        let forwarder = try CountingForwarder(to: config.port)
+        defer {
+            forwarder.stop()
+        }
+        config.port = forwarder.port
+        let bank = try Client.connect(config)
+        defer {
+            bank.close()
+        }
+        try bank.createShardedTable(TableDef("accounts").column(ColumnDef("id", .int)).column(ColumnDef("balance", .int)).primaryKey(["id"]), key: ["id"])
+        try bank.createReferenceTable(TableDef("items").column(ColumnDef("id", .int)).column(ColumnDef("price", .int)).primaryKey(["id"]))
+        _ = try bank.insert(Insert.into("items").set("id", 1).set("price", 5))
+        // Accounts 1, 2 and 9 are in shards 2, 1 and 0 of the four.
+        let here: Int64 = 1, there: Int64 = 2, elsewhere: Int64 = 9
+        for id in [here, there, elsewhere] {
+            _ = try bank.insert(Insert.into("accounts").set("id", id).set("balance", 100))
+        }
+        func balance(_ db: Db, _ id: Int64) throws -> Int64 {
+            return try XCTUnwrap(try db.queryOne(Query.table("accounts").key([id]))["balance"].intValue)
+        }
+        func balances() throws -> [Int64] {
+            return [try balance(bank, here), try balance(bank, there)]
+        }
+        func to(_ id: Int64, _ value: any Expressible) -> Update {
+            return Update.table("accounts").key([id]).set("balance", value)
+        }
+        let databases = ["bank", "bank--0", "bank--1", "bank--2"]
+        func since(_ before: [Int]) -> [Int] {
+            return zip(forwarder.of(databases), before).map { $0 - $1 }
+        }
+
+        // Read on two shards, written on two, committed on both. Each shard
+        // is sent its statements alone, the first with the transaction's
+        // beginning, and its seal; the database, the commit of the two.
+        var before = forwarder.of(databases)
+        let moved = try bank.transaction { tx -> Int64 in
+            let from = try balance(tx, here)
+            let into = try balance(tx, there)
+            let price = try XCTUnwrap(try tx.queryOne(Query.table("items").key([1]))["price"].intValue)
+            _ = try tx.update(to(here, from - price))
+            _ = try tx.update(to(there, into + price))
+            // It reads its own writes on each shard, and one clock on both.
+            XCTAssertEqual([try balance(tx, here), try balance(tx, there)], [95, 105])
+            let clockHere = try tx.queryOne(Query.table("accounts").key([here]).select("at", now()))["at"]
+            let clockThere = try tx.queryOne(Query.table("accounts").key([there]).select("at", now()))["at"]
+            XCTAssertEqual(clockHere, clockThere)
+            return price
+        }
+        // Shard 2: begin with a read, the item, an update, a read, the
+        // clock, the seal. Shard 1: begin with a read, an update, a read,
+        // the clock, the seal. The database: the commit.
+        XCTAssertEqual(since(before), [1, 0, 5, 6])
+        XCTAssertEqual(moved, 5)
+        XCTAssertEqual(try balances(), [95, 105])
+
+        // What it read on one shard is changed by another's commit before
+        // it commits: it conflicts as a whole, and its write on the other
+        // shard is not made.
+        let tx = try bank.beginOptimistic()
+        let seen = try balance(tx, there)
+        _ = try tx.update(to(here, seen + 1000))
+        _ = try bank.update(to(there, 0))
+        failure(.conflict) { try tx.commit() }
+        XCTAssertEqual(try balances(), [95, 0])
+        // Rolled back, it leaves nothing on any shard, and the database
+        // itself is asked nothing.
+        before = forwarder.of(databases)
+        let rolled = try bank.beginOptimistic()
+        _ = try rolled.update(to(here, 1))
+        _ = try rolled.update(to(there, 1))
+        try rolled.rollback()
+        XCTAssertEqual(since(before), [0, 0, 2, 2])
+        XCTAssertEqual(try balances(), [95, 0])
+        // A savepoint stands on every shard it comes to, before and after.
+        let saved = try bank.beginOptimistic()
+        _ = try saved.update(to(here, 96))
+        try saved.savepoint("s")
+        _ = try saved.update(to(here, 1))
+        _ = try saved.update(to(there, 1))
+        try saved.rollbackTo("s")
+        _ = try saved.update(to(there, 2))
+        try saved.commit()
+        XCTAssertEqual(try balances(), [96, 2])
+
+        // On one shard it is that shard's transaction, of any kind, and the
+        // database itself hears nothing of it.
+        before = forwarder.of(databases)
+        try bank.transaction { t -> Void in
+            _ = try t.update(to(elsewhere, col("balance").add(1)))
+        }
+        try bank.exclusive { t -> Void in
+            _ = try t.update(to(elsewhere, col("balance").add(1)))
+        }
+        XCTAssertEqual(since(before), [0, 4, 0, 0])
+        XCTAssertEqual(try balance(bank, elsewhere), 102)
+        // The only writer of one shard is not the only writer of two.
+        let alone = try bank.begin()
+        _ = try alone.update(to(here, 7))
+        XCTAssertThrowsError(try alone.update(to(there, 7))) { error in
+            XCTAssertEqual((error as? DbError)?.code, .severalShards, "\(error)")
+            XCTAssertTrue((error as? DbError)?.message.contains("one shard") ?? false, "\(error)")
+        }
+        // Committed regardless, nothing of it takes effect.
+        failure(.transactionAborted) { try alone.commit() }
+        XCTAssertEqual(try balance(bank, here), 96)
+        // A statement inside a transaction says which shard it is for.
+        let keyless = try bank.beginOptimistic()
+        XCTAssertThrowsError(try keyless.update(Update.table("accounts").planned().filter(col("balance").gt(0)).set("balance", 0))) { error in
+            XCTAssertEqual((error as? DbError)?.code, .invalidRequest, "\(error)")
+            XCTAssertTrue((error as? DbError)?.message.contains("names the shard key") ?? false, "\(error)")
+        }
+        try keyless.rollback()
+        // After a statement that failed, only a rollback is left, and a
+        // commit commits nothing.
+        let failing = try bank.beginOptimistic()
+        _ = try failing.update(to(here, 1))
+        _ = try failing.update(to(there, 1))
+        failure(.uniqueViolation) { _ = try failing.insert(Insert.into("accounts").set("id", there).set("balance", 1)) }
+        failure(.transactionAborted) { _ = try failing.update(to(here, 2)) }
+        failure(.transactionAborted) { try failing.commit() }
+        XCTAssertEqual([try balance(bank, here), try balance(bank, there), try balance(bank, elsewhere)], [96, 2, 102])
+        // One that only reads reads each shard as it was when it came to
+        // it, and a statement of it that is refused leaves it reading.
+        let reading = try bank.beginRead()
+        XCTAssertEqual(try balance(reading, here), 96)
+        _ = try bank.update(to(here, 97))
+        XCTAssertEqual(try balance(reading, here), 96)
+        XCTAssertThrowsError(try reading.update(to(here, 1)))
+        XCTAssertEqual(try balance(reading, there), 2)
+        try reading.commit()
+        // No shard was left holding the rows: the next transaction on them
+        // commits at once.
+        try bank.transaction { t -> Void in
+            _ = try t.update(to(here, 90))
+            _ = try t.update(to(there, 10))
+        }
+        XCTAssertEqual(try balances(), [90, 10])
+        bank.close()
+        try admin.admin.dropDatabase("bank")
     }
 }
 

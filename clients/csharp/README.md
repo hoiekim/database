@@ -103,15 +103,15 @@ scans") to flag `.Whole()`, `.Planned()`, and unbounded
   namespace of its own needs nothing, but code inside a namespace that
   begins `Hoie.Database` reads `Client` as the namespace; there,
   `using DbClient = Hoie.Database.Client.Client;` names the type.
-- **It greets the server with protocol version 11** (`Protocol.Version`),
-  so it needs a server that speaks it: one released with sharded databases
-  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
+- **It greets the server with protocol version 12** (`Protocol.Version`),
+  so it needs a server that speaks it: one that begins a
+  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
+  version 12) or later. An older server refuses the
   greeting with `ProtocolMismatch`, which `ConnectAsync` throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **A transaction of a sharded database goes through one server.**
-  Outside a transaction a statement for one shard goes straight to it,
-  as with the Rust client: told by the server's greeting that the
+- **A statement of a sharded database for one shard goes straight to
+  it**, as with the Rust client: told by the server's greeting that the
   database is sharded, the client reads its shard map (and its tables)
   once, and sends a query, insert, update, delete, prepared statement or
   batch whose rows are all one shard's by their shard key to that
@@ -125,10 +125,9 @@ scans") to flag `.Whole()`, `.Planned()`, and unbounded
   refuses a statement with `ErrorCode.WrongShard` (the shards changed
   since the map was read) has the client read the map again and send
   the statement to the database itself, that once, so no caller is
-  told that code. A transaction, though, goes through the server the
-  client is connected to, which sends each of its statements on: one
-  round trip more inside the cluster, where the Rust client runs it on
-  the shards itself.
+  told that code. A transaction is begun on each shard a statement of
+  it comes to, and each of its statements goes straight to its shard,
+  as the Rust client runs it.
 
 `SerialAsync(work)` begins a serial transaction on a directory held in
 the application's process (below), and is `ExclusiveAsync` over a

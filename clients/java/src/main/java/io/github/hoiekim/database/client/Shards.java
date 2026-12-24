@@ -17,10 +17,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * answers for all of it, at the price of that server sending each statement
  * on. So a client whose greeting says the database is sharded asks once for
  * its map, which says how many shards there are and which columns of each
- * table decide a row's shard, and from then on sends a statement outside a
- * transaction that names those columns straight to its shard: it then costs
- * what it costs on any database. Whatever names no one shard, and every
- * transaction, still goes to the database itself.
+ * table decide a row's shard, and from then on sends a statement that names
+ * those columns straight to its shard: it then costs what it costs on any
+ * database. Whatever names no one shard still goes to the database itself.
+ * A transaction is begun on each shard a statement of it comes to, and its
+ * statements go straight to their shards too ({@link Across}).
  *
  * <p>A shard sent a statement for rows that are not its own refuses it with
  * {@link ErrorCode#WRONG_SHARD}, having run nothing: the map changed, as a

@@ -367,6 +367,18 @@ impl Catalog {
         Ok(self.newest(name)?.filter(|record| !record.dropped))
     }
 
+    /// `record`, read a moment ago, if it is still the newest of its
+    /// database, and else the newest as `read` gives it. A record is
+    /// only ever made as the one after the newest (`swap`), so where no
+    /// record has the number after this one, this is the newest: one
+    /// request to know that, where `read` makes two.
+    pub fn still(&self, name: &str, record: &Record) -> io::Result<Option<Record>> {
+        match self.shelf.text(name, record.epoch + 1)? {
+            None if !record.dropped => Ok(Some(record.clone())),
+            _ => self.read(name),
+        }
+    }
+
     /// Makes `to` the record after the one numbered `after` (0: the
     /// first of that name). False, with nothing changed, if a record
     /// after that one exists already: somebody else decided first.
@@ -510,11 +522,25 @@ impl Catalog {
     fn texts(&self) -> io::Result<Vec<String>> {
         Ok(match &self.shelf {
             Shelf::Dir(dir) => std::fs::read_dir(dir.join("nodes"))?.flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).filter_map(|entry| std::fs::read_to_string(entry.path()).ok()).collect(),
+            // Each server's record read at once: a request each, which
+            // made one after another would take as long as the servers
+            // are many.
             #[cfg(feature = "objects")]
             Shelf::Objects(objects, prefix) => {
+                let files = objects.list(&format!("{prefix}nodes/"))?.0;
+                let get = |file: &String| objects.get(&format!("{prefix}nodes/{file}"), None);
+                // On threads where the store's requests wait long: where it
+                // answers at once, a thread costs more than the request.
+                let read: Vec<io::Result<Option<Vec<u8>>>> = match objects.slow() {
+                    false => files.iter().map(get).collect(),
+                    true => std::thread::scope(|scope| {
+                        let reading: Vec<_> = files.iter().map(|file| scope.spawn(move || get(file))).collect();
+                        reading.into_iter().map(|read| read.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+                    }),
+                };
                 let mut texts = Vec::new();
-                for file in objects.list(&format!("{prefix}nodes/"))?.0 {
-                    if let Some(text) = objects.get(&format!("{prefix}nodes/{file}"), None)? {
+                for text in read {
+                    if let Some(text) = text? {
                         texts.push(String::from_utf8_lossy(&text).into_owned());
                     }
                 }
@@ -592,6 +618,9 @@ pub(crate) struct Cluster {
     /// When a shard is split, and two are merged (`ClusterConfig`).
     split_bytes: u64,
     split_commits: u64,
+    /// Under how many requests a second it gives nothing away
+    /// (`ClusterConfig::worth_balancing`).
+    worth_balancing: u64,
     /// The task that looks.
     balancing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The task that finishes what is left in the orders this server
@@ -723,6 +752,7 @@ impl Cluster {
             shards_said: Mutex::default(),
             split_bytes: config.split_bytes,
             split_commits: config.split_commits,
+            worth_balancing: config.worth_balancing,
             balancing: Mutex::new(None),
             sweeping: Mutex::new(None),
             peers: Default::default(),
@@ -955,7 +985,7 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     if record.sharded() {
         return Ok(Admitted::Sharded);
     }
-    attach(state, name, true, false).await?;
+    attach_known(state, name, true, false, Some(record)).await?;
     Ok(Admitted::Here)
 }
 
@@ -1031,6 +1061,12 @@ fn denied() -> DbError {
 /// would be of a database that is not there. With `force`, also when the record gives it to another
 /// server.
 pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force: bool) -> DbResult<()> {
+    attach_known(state, name, greeting, force, None).await
+}
+
+/// `attach`, by whoever has just read the database's record: it is
+/// read again only if a newer one has been made since.
+async fn attach_known(state: &Arc<State>, name: &str, greeting: bool, force: bool, known: Option<Record>) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
     if database_engine::engine::check_stored_name(name).is_err() {
         return Err(DbError::not_found(format!("no database {name:?}")));
@@ -1058,9 +1094,13 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
             crate::split::finish_split(cluster, database)?;
         }
         // Until the record gives the database to this server.
-        let mut record = None;
+        let (mut record, mut known) = (None, known);
         for _ in 0..16 {
-            let Some(now) = cluster.catalog.read(&name).map_err(io_error)? else { return Err(unknown()) };
+            let now = match known.take() {
+                Some(known) => cluster.catalog.still(&name, &known),
+                None => cluster.catalog.read(&name),
+            };
+            let Some(now) = now.map_err(io_error)? else { return Err(unknown()) };
             // A sharded database has no files of its own to take up.
             if now.sharded() {
                 return Err(sharded(&name));
@@ -1185,7 +1225,9 @@ const GIVE_WAIT: Duration = Duration::from_millis(200);
 /// asked something now and then writes nothing to the catalog for it.
 const WORTH_SAYING: u64 = 10;
 /// A server that answers fewer requests a second than this gives no
-/// database away for having more to do than another.
+/// database away for having more to do than another, unless its
+/// configuration says another (`ClusterConfig::worth_balancing`).
+#[cfg(test)]
 const WORTH_BALANCING: u64 = 200;
 /// How many databases a server gives away at one look, at the most.
 const GIVEN_AT_ONCE: usize = 4;
@@ -1203,10 +1245,10 @@ const GIVEN_AT_ONCE: usize = 4;
 /// It gives its busiest databases first, each one that leaves what it
 /// has given nearer to that than it was. So each one given leaves both
 /// servers nearer the average, and none is given back at the next look.
-pub(crate) fn to_give(me: &str, rates: &[(String, u64)], mine: &[(String, u64)]) -> Option<(String, Vec<String>)> {
+pub(crate) fn to_give(me: &str, rates: &[(String, u64)], mine: &[(String, u64)], worth: u64) -> Option<(String, Vec<String>)> {
     let (busiest, own) = rates.iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
     let mean = rates.iter().map(|(_, rate)| rate).sum::<u64>() / rates.len() as u64;
-    if busiest != me || *own < WORTH_BALANCING || *own * 10 <= mean * 11 {
+    if busiest != me || *own < worth || *own * 10 <= mean * 11 {
         return None;
     }
     let (least, has) = rates.iter().filter(|(node, _)| node != me).min_by_key(|(node, rate)| (*rate, node.as_str()))?;
@@ -1295,7 +1337,7 @@ pub(crate) fn with_given(rates: &mut [(String, u64)], gave: &Gave, own: u64) {
 /// said; and the servers it gave to as busy as what it gave them made
 /// them (`with_given`). A server that does not take a connection is
 /// passed over: one that was killed is listed still.
-fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given: &mut Option<Given>, gave: &Gave) -> Option<(String, Vec<String>, u64)> {
+fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given: &mut Option<Given>, gave: &Gave, worth: u64) -> Option<(String, Vec<String>, u64)> {
     let mut rates = catalog.rates().ok()?;
     if waits(given, &rates) {
         return None;
@@ -1305,7 +1347,7 @@ fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given:
     // This server as it is now, whatever it last said.
     rates.iter_mut().find(|(node, _)| node == me)?.1 = rate;
     for _ in 0..3 {
-        let (to, names) = to_give(me, &rates, mine)?;
+        let (to, names) = to_give(me, &rates, mine, worth)?;
         let said = rates.iter().find(|(node, _)| *node == to).map_or(0, |(_, rate)| *rate);
         if reachable(&to) {
             return Some((to, names, said));
@@ -1426,7 +1468,7 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
                 grow(&state, &mut growing, took).await;
             }
             let rate = cluster.rate.load(Ordering::Relaxed);
-            if rate < WORTH_BALANCING {
+            if rate < cluster.worth_balancing {
                 continue;
             }
             // An order stays where it is: it is asked by its shards'
@@ -1440,9 +1482,9 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
             };
             gave.retain(|_, (_, _, at)| at.elapsed() < WAIT_MOST);
             let asked: HashMap<String, u64> = movable.iter().cloned().collect();
-            let (catalog, me, counted) = (cluster.catalog.clone(), cluster.node.clone(), gave.clone());
+            let (catalog, me, counted, worth) = (cluster.catalog.clone(), cluster.node.clone(), gave.clone(), cluster.worth_balancing);
             let Ok((waiting, chosen)) = blocking(move || {
-                let chosen = choose(&catalog, &me, rate, &movable, &mut given, &counted);
+                let chosen = choose(&catalog, &me, rate, &movable, &mut given, &counted, worth);
                 (given, chosen)
             })
             .await
@@ -2570,6 +2612,25 @@ mod tests {
         (Catalog::open(&dir).unwrap(), dir)
     }
 
+    // A record read a moment ago is taken as it is while no record has
+    // been made after it, and the newest is read where one has: also
+    // one that says the database was dropped.
+    #[test]
+    fn a_record_read_a_moment_ago_is_known_for_the_newest_by_the_one_after_it() {
+        let (catalog, dir) = catalog();
+        let first = Record { node: "a:1".into(), history: "shop.00".into(), note: vec![7; 48], ..Record::default() };
+        assert!(catalog.swap("shop", 0, &first).unwrap());
+        let read = catalog.read("shop").unwrap().unwrap();
+        assert_eq!(catalog.still("shop", &read).unwrap(), Some(read.clone()));
+        let second = Record { node: "b:1".into(), ..read.clone() };
+        assert!(catalog.swap("shop", read.epoch, &second).unwrap());
+        let newest = catalog.still("shop", &read).unwrap().unwrap();
+        assert_eq!((newest.epoch, newest.node.as_str()), (read.epoch + 1, "b:1"));
+        assert!(catalog.swap("shop", newest.epoch, &Record { dropped: true, ..newest.clone() }).unwrap());
+        assert_eq!(catalog.still("shop", &newest).unwrap(), None, "dropped since");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_record_is_replaced_by_one_of_those_who_would() {
         let (catalog, dir) = catalog();
@@ -2922,7 +2983,7 @@ mod tests {
     #[test]
     fn the_busiest_server_gives_what_brings_it_and_the_other_nearest_to_the_average() {
         let of = |list: &[(&str, u64)]| list.iter().map(|(name, rate)| (name.to_string(), *rate)).collect::<Vec<_>>();
-        let given = |rates: &[(&str, u64)], mine: &[(&str, u64)]| to_give("x", &of(rates), &of(mine)).map(|(to, names)| (to, names.join(" ")));
+        let given = |rates: &[(&str, u64)], mine: &[(&str, u64)]| to_give("x", &of(rates), &of(mine), WORTH_BALANCING).map(|(to, names)| (to, names.join(" ")));
         let to = |node: &str, names: &str| Some((node.to_string(), names.to_string()));
         let mine = [("a", 400), ("b", 300), ("c", 200), ("d", 100), ("idle", 0)];
         // Alone, or not a tenth above the average, or not listed.
@@ -2967,7 +3028,7 @@ mod tests {
         assert_eq!(given(&[("x", 200), ("y", 0)], &[("a", 100), ("b", 100)]), to("y", "a"));
         // No more than four at one look.
         let many: Vec<(String, u64)> = (0..40).map(|n| (format!("d{n:02}"), 10)).collect();
-        assert_eq!(to_give("x", &of(&[("x", 400), ("y", 0)]), &many), Some(("y".to_string(), vec!["d00".to_string(), "d01".to_string(), "d02".to_string(), "d03".to_string()])));
+        assert_eq!(to_give("x", &of(&[("x", 400), ("y", 0)]), &many, WORTH_BALANCING), Some(("y".to_string(), vec!["d00".to_string(), "d01".to_string(), "d02".to_string(), "d03".to_string()])));
     }
 
     // R-O27: a server that gave databases gives none until the one it
@@ -3001,10 +3062,10 @@ mod tests {
         // and the two are even.
         let gave: Gave = HashMap::from([("y".to_string(), (0, 400, std::time::Instant::now()))]);
         let mut rates = of(&[("x", 400), ("y", 100)]);
-        assert!(to_give("x", &rates, &mine).is_some(), "as it says, it would be given another");
+        assert!(to_give("x", &rates, &mine, WORTH_BALANCING).is_some(), "as it says, it would be given another");
         with_given(&mut rates, &gave, 400);
         assert_eq!(rates, of(&[("x", 400), ("y", 400)]));
-        assert_eq!(to_give("x", &rates, &mine), None);
+        assert_eq!(to_give("x", &rates, &mine, WORTH_BALANCING), None);
         // What it says once it says more is what it is.
         let mut rates = of(&[("x", 400), ("y", 500)]);
         with_given(&mut rates, &gave, 400);
@@ -3019,7 +3080,7 @@ mod tests {
         let mut rates = of(&[("x", 600), ("y", 200), ("z", 0)]);
         with_given(&mut rates, &HashMap::from([("y".to_string(), (0, 1_500, std::time::Instant::now()))]), 600);
         assert_eq!(rates, of(&[("x", 600), ("y", 600), ("z", 0)]));
-        assert_eq!(to_give("x", &rates, &of(&[("a", 150), ("b", 150), ("c", 150), ("d", 150)])).map(|(to, _)| to), Some("z".to_string()));
+        assert_eq!(to_give("x", &rates, &of(&[("a", 150), ("b", 150), ("c", 150), ("d", 150)]), WORTH_BALANCING).map(|(to, _)| to), Some("z".to_string()));
     }
 
     // R-O27: a server that does not take a connection, as one that was

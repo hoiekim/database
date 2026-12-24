@@ -437,10 +437,9 @@ public sealed class ShardsTests
         await db.QueryAsync(Query.Table("items").Key([3]));
         await db.QueryAsync(Query.Table("items").Key([3]));
         // Everything else to the database itself: a statement for several
-        // shards, a batch for two, a transaction, and what is not a statement.
+        // shards, a batch for two, and what is not a statement.
         await db.QueryAsync(Query.Table("orders").Planned());
         await db.BatchAsync(new Batch().Add(Delete.From("orders").Key([1, 2])).Add(Delete.From("orders").Key([2, 2])));
-        await db.TransactionAsync(tx => tx.QueryAsync(Query.Table("orders").Key([1, 1])));
         await db.ExplainAsync(Query.Table("orders").Key([1, 1]));
         Assert.Equal(
         [
@@ -457,8 +456,6 @@ public sealed class ShardsTests
             ("shop--1", "Query"),
             ("shop", "Query"),
             ("shop", "Batch"),
-            ("shop", "BeginWith"),
-            ("shop", "Commit"),
             ("shop", "Explain"),
         ], cluster.Asked);
     }

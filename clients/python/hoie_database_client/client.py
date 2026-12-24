@@ -6,6 +6,7 @@ import datetime as _dt
 import enum
 import itertools
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Tuple, TypeVar, Union, overload
 
@@ -13,7 +14,7 @@ from . import ast, codec
 from .builders import ColumnDef, Delete, IndexDef, Insert, Query, TableDef, Update, _column, _index, _table
 from .conn import Config, Connector, Lease, Pool
 from .errors import DbError, ErrorCode
-from .shards import Shards
+from .shards import Across, Shards
 from .values import Timestamp
 
 T = TypeVar("T")
@@ -446,12 +447,17 @@ class Transaction(Db):
     the block raises. After a statement fails, the transaction can only be
     rolled back, or rolled back to a savepoint taken before the failure."""
 
-    def __init__(self, lease: Lease, kind: ast.TxnKind = ast.TxnKind.EXCLUSIVE, pending: Optional[int] = None) -> None:
+    def __init__(self, lease: Optional[Lease], kind: ast.TxnKind = ast.TxnKind.EXCLUSIVE, pending: Optional[int] = None, across: Optional[Across] = None) -> None:
         """``pending`` is the lock wait, in milliseconds, of a transaction
         that is still to begin on the server, with its first statement,
         as a transaction of ``kind``; ``None`` for one that has begun,
-        whatever its kind."""
+        whatever its kind. ``across`` is, in a sharded database, the
+        transaction as it is on each shard it has come to, in place of
+        ``lease``."""
         self._lease: Optional[Lease] = lease
+        self._across = across
+        #: Whether, in a sharded database, it has come to more than one shard.
+        self.spans_shards = False
         self._lock = threading.Lock()
         self._kind = kind
         self._pending = pending
@@ -472,6 +478,15 @@ class Transaction(Db):
 
     def _call(self, request: ast.Request) -> ast.Response:
         with self._lock:
+            across = self._across
+            if across is not None:
+                try:
+                    return across.call(request)
+                except DbError as e:
+                    self._note(e)
+                    raise
+                finally:
+                    self.spans_shards = self.spans_shards or across.spans
             lease = self._lease
             if lease is None or lease.conn is None:
                 raise _ended()
@@ -501,6 +516,14 @@ class Transaction(Db):
 
     def _finish(self, kind: int) -> None:
         with self._lock:
+            across, self._across = self._across, None
+            if across is not None:
+                try:
+                    across.finish(kind == codec.COMMIT)
+                except DbError as e:
+                    self._note(e)
+                    raise
+                return
             lease, self._lease = self._lease, None
             if lease is None or lease.conn is None:
                 raise _ended()
@@ -524,7 +547,7 @@ class Transaction(Db):
 
     @property
     def ended(self) -> bool:
-        return self._lease is None
+        return self._lease is None and self._across is None
 
     def commit(self) -> None:
         """Makes the transaction's changes permanent and visible. When
@@ -702,6 +725,9 @@ class Client(Db):
 
     def _begin(self, kind: ast.TxnKind) -> Transaction:
         lease = self._pool.acquire()
+        if self._pool.sharded:
+            lease.release()
+            return self._across(kind)
         try:
             assert lease.conn is not None
             _ok(lease.conn.call(codec.request(codec.BEGIN, kind, self._lock_wait_ms())))
@@ -715,7 +741,17 @@ class Client(Db):
         """A transaction that begins on the server with its first
         statement: the two travel as one request. Until then nothing has
         been sent, and it reads and holds nothing."""
-        return Transaction(self._pool.acquire(), kind, self._lock_wait_ms())
+        lease = self._pool.acquire()
+        if self._pool.sharded:
+            lease.release()
+            return self._across(kind)
+        return Transaction(lease, kind, self._lock_wait_ms())
+
+    def _across(self, kind: ast.TxnKind) -> Transaction:
+        """A transaction of a sharded database, which has begun nowhere:
+        it begins on each shard its statements come to, and on none
+        before."""
+        return Transaction(None, kind, across=Across(self._shards, self._pool, kind, self._lock_wait_ms()))
 
     def begin(self) -> Transaction:
         """Starts a transaction that is the database's only writer until
@@ -754,10 +790,11 @@ class Client(Db):
         for work that must run exactly once.
 
         In a sharded database, a transaction that comes to several shards
-        cannot be the only writer of them all: its run as the only writer
-        is refused (``ErrorCode.SEVERAL_SHARDS``), and ``work`` is then
-        run beside the other writers again for as long as it conflicts,
-        up to 24 runs in all, after which the last conflict is raised.
+        cannot be the only writer of them all. Once a run has come to
+        several, or its run as the only writer is refused a second shard
+        (``ErrorCode.SEVERAL_SHARDS``), ``work`` is run beside the other
+        writers again for as long as it conflicts, up to 24 runs in all,
+        after which the last conflict is raised.
 
         How many runs it gets beside the others is
         ``Config.optimistic_runs``, 2 unless set. While more than a third
@@ -779,6 +816,9 @@ class Client(Db):
         first = pool.first_run()
         runs = 0
         conflict: Optional[Exception] = None
+        # Whether a run came to several shards: none can then be the only
+        # writer.
+        across = False
         for run in range(self.config.optimistic_runs):
             if (first is None) if run == 0 else pool.contended():
                 break
@@ -805,21 +845,30 @@ class Client(Db):
                     return value
             if run == 0:
                 pool.note_first_run(True, 1)
-        tx = self._begin_later(ast.TxnKind.EXCLUSIVE)
-        try:
-            value = work(tx)
-            tx.commit()
-        except BaseException as e:
-            tx._abandon()
-            if not tx._several_shards or not isinstance(e, Exception):
-                raise
-        else:
-            return value
+            if tx.spans_shards:
+                across = True
+                break
+        if not across:
+            runs += 1
+            tx = self._begin_later(ast.TxnKind.EXCLUSIVE)
+            try:
+                value = work(tx)
+                tx.commit()
+            except BaseException as e:
+                tx._abandon()
+                if not tx._several_shards or not isinstance(e, Exception):
+                    raise
+            else:
+                return value
         # The transaction came to a second shard of a sharded database,
         # so no run of it can be the only writer: it is run beside the
         # others for as long as it conflicts, and the caller is given the
-        # last conflict once it has been run 24 times in all.
-        for _ in range(runs + 1, _RUNS_ACROSS_SHARDS):
+        # last conflict once it has been run 24 times in all. After the
+        # second run each waits a moment first, more each time up to
+        # 10 ms, for the commits it conflicts with to be over.
+        for run in range(runs, _RUNS_ACROSS_SHARDS):
+            if run > 1:
+                time.sleep(min(run, 10) / 1000)
             tx = self._begin_later(ast.TxnKind.OPTIMISTIC)
             try:
                 value = work(tx)

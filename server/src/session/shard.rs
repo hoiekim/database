@@ -35,6 +35,10 @@ pub(crate) struct Sealed {
 #[derive(Default)]
 pub(crate) struct KeptSealed {
     sealed: HashMap<[u8; 16], Arc<std::sync::Mutex<Sealed>>>,
+    /// The tickets given to transactions when they began on a shard,
+    /// still open there: each with what tells a server waiting for the
+    /// seal that the transaction has been sealed or has ended.
+    reserved: HashMap<[u8; 16], tokio::sync::watch::Receiver<()>>,
     /// The tickets in the order they were given, with when.
     given: std::collections::VecDeque<(Instant, [u8; 16], usize)>,
     bytes: usize,
@@ -45,8 +49,50 @@ const KEPT_FOR: Duration = Duration::from_secs(60);
 /// The most the requests of sealed transactions may take in memory.
 const KEPT_BYTES: usize = 64 * 1024 * 1024;
 
+/// A ticket given to a transaction when it began on a shard, for its part
+/// once sealed. The transaction holds it: a server brought the entry of
+/// the order that names it before the seal has come waits for the seal
+/// while the transaction is open, and the ticket names nothing once the
+/// transaction ends any other way, by a rollback, a failure or its
+/// connection closing.
+pub(crate) struct Reservation {
+    ticket: [u8; 16],
+    state: Arc<State>,
+    /// Dropped with it: what a waiting server is told.
+    _open: tokio::sync::watch::Sender<()>,
+}
+
+impl Reservation {
+    fn new(state: &Arc<State>) -> Option<Reservation> {
+        let cluster = state.cluster.as_ref()?;
+        let (ticket, open) = cluster.sealed.lock().unwrap().reserve();
+        Some(Reservation { ticket, state: state.clone(), _open: open })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(cluster) = &self.state.cluster {
+            cluster.sealed.lock().unwrap().reserved.remove(&self.ticket);
+        }
+    }
+}
+
 impl KeptSealed {
-    fn keep(&mut self, sealed: Sealed) -> DbResult<[u8; 16]> {
+    fn reserve(&mut self) -> ([u8; 16], tokio::sync::watch::Sender<()>) {
+        loop {
+            let ticket = database_engine::db::random_uuid();
+            if !self.sealed.contains_key(&ticket) && !self.reserved.contains_key(&ticket) {
+                let (open, waiting) = tokio::sync::watch::channel(());
+                self.reserved.insert(ticket, waiting);
+                return (ticket, open);
+            }
+        }
+    }
+
+    /// Keeps a sealed part under the ticket its transaction was given,
+    /// or under a new one.
+    fn keep(&mut self, sealed: Sealed, given: Option<[u8; 16]>) -> DbResult<[u8; 16]> {
         while self.given.front().is_some_and(|(at, _, _)| at.elapsed() > KEPT_FOR) {
             let (_, ticket, _) = self.given.pop_front().expect("there is one");
             self.forget(&ticket);
@@ -54,7 +100,13 @@ impl KeptSealed {
         if self.bytes + sealed.bytes > KEPT_BYTES {
             return Err(DbError::new(ErrorCode::Unavailable, "this server keeps as many transactions across shards waiting for their commit as it has room for: try again"));
         }
-        let ticket = database_engine::db::random_uuid();
+        let ticket = match given {
+            Some(ticket) => {
+                self.reserved.remove(&ticket);
+                ticket
+            }
+            None => database_engine::db::random_uuid(),
+        };
         self.bytes += sealed.bytes;
         self.given.push_back((Instant::now(), ticket, sealed.bytes));
         self.sealed.insert(ticket, Arc::new(std::sync::Mutex::new(sealed)));
@@ -78,6 +130,28 @@ enum Tried {
     /// The part waits for an earlier entry to have its outcome: that
     /// one set aside what this one touches.
     Aside,
+}
+
+/// The part a transaction sealed under `ticket`. One given the ticket
+/// when it began and not sealed yet is waited for, up to `wait`, while it
+/// is open: its seal is on its way, sent with the commit that brought the
+/// entry here.
+async fn sealed_part(cluster: &crate::cluster::Cluster, ticket: [u8; 16], wait: Duration) -> Option<Arc<std::sync::Mutex<Sealed>>> {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        let mut open = {
+            let kept = cluster.sealed.lock().unwrap();
+            if let Some(sealed) = kept.sealed.get(&ticket) {
+                return Some(sealed.clone());
+            }
+            kept.reserved.get(&ticket)?.clone()
+        };
+        // Told when the transaction is sealed or has ended: nothing is
+        // ever sent, the sender is dropped.
+        if tokio::time::timeout_at(until, open.changed()).await.is_err() {
+            return None;
+        }
+    }
 }
 
 fn into_db(e: database_engine::error::Error) -> DbError {
@@ -334,6 +408,49 @@ impl Session {
                 }
                 Ok(vec![Response::Time(fork.txn.now())])
             }
+            Shard::BeginWith { at, statement } => {
+                if self.txn.is_some() {
+                    return Err(already_open());
+                }
+                if self.state.cluster.is_none() {
+                    return Err(DbError::invalid("only a shard of a sharded database gives a transaction a ticket"));
+                }
+                let started = Instant::now();
+                // As `Request::BeginWith`: whatever this answers, the
+                // connection holds a transaction from here on, dead if
+                // anything was refused, and its client takes it so. Only
+                // a statement the connection does not keep is said before
+                // anything begins.
+                let statement = match statement.map(|statement| self.resolve(statement)) {
+                    Some(Err(e)) if e.code == ErrorCode::NotPrepared => return Err(e),
+                    Some(Ok(statement)) if !is_statement(&statement.request) => Some(Err(not_a_statement())),
+                    other => other,
+                };
+                let statement = match statement.transpose() {
+                    Ok(statement) => statement,
+                    Err(e) => {
+                        self.txn = Some(Txn::Dead(e.clone()));
+                        return Err(e);
+                    }
+                };
+                let time = match Box::pin(self.shard(Shard::Begin { at }, deadline)).await {
+                    Ok(mut time) => time.pop().expect("a begin answers the time"),
+                    Err(e) => {
+                        self.txn = Some(Txn::Dead(e.clone()));
+                        return Err(e);
+                    }
+                };
+                let Some(Txn::Fork(fork)) = &mut self.txn else { unreachable!("it has just begun") };
+                let reservation = Reservation::new(&self.state).expect("a server of a cluster");
+                let ticket = Response::Chunk(reservation.ticket.to_vec());
+                fork.reserved = Some(reservation);
+                let Some(statement) = statement else {
+                    return Ok(vec![time, ticket]);
+                };
+                let mut answer = self.timed(started, statement, deadline).await?;
+                answer.splice(0..0, [time, ticket]);
+                Ok(answer)
+            }
             Shard::Seal => {
                 let fork = match self.txn.take() {
                     Some(Txn::Fork(fork)) => fork,
@@ -347,7 +464,7 @@ impl Session {
                     in_place(move || drop(fork));
                     return Err(DbError::new(ErrorCode::TransactionAborted, "an earlier statement failed: the transaction can only be rolled back"));
                 }
-                let Fork { txn, steps, bytes, .. } = *fork;
+                let Fork { txn, steps, bytes, reserved, .. } = *fork;
                 let sealed = Sealed { shard: self.name.clone(), role: self.role.clone(), time: txn.now(), steps, bytes };
                 // Its pages go back: what it did is in its requests.
                 in_place(move || drop(txn));
@@ -356,7 +473,10 @@ impl Session {
                 if !database_engine::engine::sharded_of(&self.name).is_some_and(|database| self.name != database_engine::engine::order_name(database)) {
                     return Err(not_a_shard());
                 }
-                let ticket = cluster.sealed.lock().unwrap().keep(sealed)?;
+                let ticket = cluster.sealed.lock().unwrap().keep(sealed, reserved.as_ref().map(|reserved| reserved.ticket))?;
+                // Kept, the ticket names the part: a server that waits
+                // for it is told so.
+                drop(reserved);
                 Ok(vec![Response::Chunk(ticket.to_vec())])
             }
         }
@@ -378,7 +498,11 @@ impl Session {
         // A ticket of another shard's transaction, or of another
         // role's, is a ticket of nothing here: whoever commits names
         // tickets, and may name any.
-        let sealed = ticket.and_then(|ticket| cluster.sealed.lock().unwrap().sealed.get(&ticket).cloned()).filter(|sealed| {
+        let sealed = match ticket {
+            Some(ticket) => sealed_part(cluster, ticket, wait).await,
+            None => None,
+        }
+        .filter(|sealed| {
             let sealed = sealed.lock().unwrap();
             sealed.shard == self.name && sealed.role == role
         });

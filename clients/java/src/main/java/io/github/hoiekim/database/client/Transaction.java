@@ -10,12 +10,17 @@ package io.github.hoiekim.database.client;
  * behind. After a statement fails, the transaction can only be rolled
  * back, or rolled back to a savepoint taken before the failure.
  *
- * <p>A transaction holds one of the client's connections until it ends. One
- * that is never ended keeps it, and the server keeps the transaction open,
- * so always end it, as {@code try} does.
+ * <p>A transaction holds one of the client's connections until it ends (in a
+ * sharded database, one to each shard it has come to). One that is never
+ * ended keeps it, and the server keeps the transaction open, so always end
+ * it, as {@code try} does.
  */
 public final class Transaction extends Db implements AutoCloseable {
     private Lease lease;
+    /** In a sharded database: the transaction as it is on each shard it has come to, in place of {@code lease}. Null once ended. */
+    private Across across;
+    /** Whether it has come to more than one shard of a sharded database. */
+    private volatile boolean spanned;
     private volatile boolean conflicted;
     private volatile boolean severalShards;
     /**
@@ -34,6 +39,14 @@ public final class Transaction extends Db implements AutoCloseable {
         this.lockWaitMs = lockWaitMs;
         this.pending = later ? kind : null;
         lease.held = !later;
+    }
+
+    /** A transaction of a sharded database, which has begun nowhere: it begins on each shard its statements come to. */
+    Transaction(Across across, TxnKind kind) {
+        this.across = across;
+        this.kind = kind;
+        this.lockWaitMs = 0;
+        this.pending = null;
     }
 
     /**
@@ -60,6 +73,16 @@ public final class Transaction extends Db implements AutoCloseable {
 
     @Override
     synchronized Response call(Request request) {
+        if (across != null) {
+            try {
+                return across.call(request);
+            } catch (DbException e) {
+                note(e);
+                throw e;
+            } finally {
+                spanned |= across.spans();
+            }
+        }
         Conn conn = lease == null ? null : lease.conn();
         if (conn == null) {
             throw ended();
@@ -107,6 +130,17 @@ public final class Transaction extends Db implements AutoCloseable {
     private void finish(int kind) {
         Response response;
         synchronized (this) {
+            if (across != null) {
+                Across ending = across;
+                across = null;
+                try {
+                    ending.finish(kind == Codec.COMMIT);
+                } catch (DbException e) {
+                    note(e);
+                    throw e;
+                }
+                return;
+            }
             Lease ending = lease;
             lease = null;
             Conn conn = ending == null ? null : ending.conn();
@@ -137,7 +171,12 @@ public final class Transaction extends Db implements AutoCloseable {
 
     /** Whether the transaction was committed or rolled back. */
     public synchronized boolean isEnded() {
-        return lease == null;
+        return lease == null && across == null;
+    }
+
+    /** Whether, in a sharded database, it has come to more than one shard: no run of its work can then be the only writer. */
+    boolean spansShards() {
+        return spanned;
     }
 
     /**
