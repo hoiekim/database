@@ -101,11 +101,15 @@ const AT_ONCE: usize = 64;
 /// Something `at_once` runs, and what it gives.
 pub(crate) type Job<'a, T> = Box<dyn FnOnce() -> T + Send + 'a>;
 
-/// Runs `jobs` at once, each on a thread of its own but the first of
-/// every `AT_ONCE`, and returns what each gave, in their order. For what
-/// is read from an object store, where each is a request that waits on
-/// the network.
-pub(crate) fn at_once<'a, T: Send + 'a>(jobs: Vec<Job<'a, T>>) -> Vec<T> {
+/// Runs `jobs` and returns what each gave, in their order: at once,
+/// each on a thread of its own but the first of every `AT_ONCE`, where
+/// `slow` says each waits long on what it asks (an object store across
+/// a network, `Vfs::slow`), and else one after another, since a thread
+/// costs more than a request that is answered at once.
+pub(crate) fn at_once<'a, T: Send + 'a>(slow: bool, jobs: Vec<Job<'a, T>>) -> Vec<T> {
+    if !slow {
+        return jobs.into_iter().map(|job| job()).collect();
+    }
     let mut gave: Vec<Option<T>> = (0..jobs.len()).map(|_| None).collect();
     let runs: Vec<Box<dyn FnOnce() + Send + '_>> = jobs.into_iter().zip(gave.iter_mut()).map(|(job, slot)| -> Box<dyn FnOnce() + Send + '_> { Box::new(move || *slot = Some(job())) }).collect();
     run_at_once(runs);
@@ -460,7 +464,7 @@ impl Archive {
             Box::new(|| self.put(parent, &carried, &mut |_| Ok(())).map(|()| None)),
             Box::new(|| self.put(history, &from, &mut |file| Ok(file.write_at(said.as_bytes(), 0)?)).map(|()| None)),
         ];
-        let mut done = at_once(jobs).into_iter();
+        let mut done = at_once(self.slow(), jobs).into_iter();
         let layer = done.next().expect("three were written")?.expect("the layer's");
         for other in done {
             other?;
@@ -650,6 +654,7 @@ impl Pages {
     /// each history it carries on.
     pub fn open_listed(archive: &Archive, history: &str, upto: Option<u64>, listing: Listing) -> Result<Option<Pages>> {
         let logs = listing.logs.clone();
+        let slow = archive.slow();
         // What each history lists, from this one to the first with a
         // base: listed as they are found, or before, at what a history
         // said it carries on.
@@ -667,6 +672,10 @@ impl Pages {
             let Some((generation, parent)) = parent else { break };
             let next = match ahead.remove(&parent) {
                 Some(next) => next,
+                // Where the store answers at once, the histories are
+                // listed in turn: what this one says lies beyond its
+                // parent is one request more, which saves only time.
+                None if !slow => archive.list_pages(&parent)?,
                 None => {
                     // The next history listed, and at the same time what
                     // this one says lies beyond it.
@@ -675,7 +684,7 @@ impl Pages {
                         Box::new(|| Ok((Some(archive.list_pages(&parent)?), Vec::new()))),
                         Box::new(|| Ok((None, from.map(|from| archive.carried_through(&history, from)).unwrap_or_default()))),
                     ];
-                    let mut done = at_once(jobs).into_iter();
+                    let mut done = at_once(slow, jobs).into_iter();
                     let next = done.next().expect("two")?.0.expect("a listing");
                     let beyond = done.next().expect("two")?.1;
                     let beyond: Vec<String> = beyond.into_iter().map(|(_, history)| history).filter(|beyond| *beyond != parent && !chain.iter().any(|(listed, ..)| listed == beyond)).collect();
@@ -690,7 +699,7 @@ impl Pages {
                         .collect();
                     // One that cannot be listed now is listed again when
                     // it is come to, and fails there if it still cannot.
-                    ahead.extend(at_once(jobs).into_iter().filter_map(|(beyond, listed)| Some((beyond, listed.ok()?))));
+                    ahead.extend(at_once(slow, jobs).into_iter().filter_map(|(beyond, listed)| Some((beyond, listed.ok()?))));
                     next
                 }
             };
@@ -712,7 +721,7 @@ impl Pages {
             }
         }
         let mut pages = Pages { layers: Vec::new(), base: None, generation: 0, time: 0, pages: 0, histories: Vec::new(), uptos: Vec::new(), logs };
-        for opened in at_once(jobs) {
+        for opened in at_once(slow, jobs) {
             match opened {
                 Opened::Layer(layer) => pages.layers.push(layer?),
                 Opened::Base(opened) => {

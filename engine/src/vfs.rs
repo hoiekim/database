@@ -87,6 +87,13 @@ pub trait Vfs: Send + Sync {
     fn open_with_tail(&self, path: &Path, _tail: u64, _most: u64) -> io::Result<Arc<dyn File>> {
         self.open(path, false)
     }
+    /// Whether what is asked of it waits long: an object store across a
+    /// network, whose requests are worth making at once. False of a
+    /// disk, which answers before a thread to ask it would start.
+    #[cfg(feature = "cluster")]
+    fn slow(&self) -> bool {
+        false
+    }
 }
 
 pub fn read_exact_at(file: &dyn File, buf: &mut [u8], offset: u64) -> io::Result<()> {

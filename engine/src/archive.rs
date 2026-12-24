@@ -280,6 +280,12 @@ impl Archive {
         &*self.vfs
     }
 
+    /// Whether what is asked of the archive waits long (`Vfs::slow`).
+    #[cfg(feature = "cluster")]
+    pub(crate) fn slow(&self) -> bool {
+        self.vfs.slow()
+    }
+
     #[cfg(feature = "cluster")]
     pub(crate) fn vfs_arc(&self) -> Arc<dyn Vfs> {
         self.vfs.clone()

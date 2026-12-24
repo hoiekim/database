@@ -40,6 +40,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -63,6 +64,9 @@ const AHEAD: u64 = 8 << 20;
 /// for and not much beyond. At tens of megabytes a second from a store,
 /// fetching `AHEAD` for one page would take longer than the request.
 const NEAR: u64 = 128 << 10;
+/// A request that takes this long, in microseconds, on average lately,
+/// makes the store's requests worth making at once (`Objects::slow`).
+const SLOW_MICROS: u64 = 1000;
 /// How long a request may wait on the socket.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How many times a request is made again after an answer that says to
@@ -267,6 +271,9 @@ pub struct Objects {
     in_path: bool,
     /// Connections that were answered whole and not closed.
     idle: Mutex<Vec<Stream>>,
+    /// How long a request has taken lately, in microseconds: an average
+    /// that weighs the newest an eighth (`slow`).
+    took: AtomicU64,
     #[cfg(feature = "tls")]
     tls: Option<Arc<rustls::ClientConfig>>,
 }
@@ -328,6 +335,7 @@ impl Objects {
             secure,
             in_path,
             idle: Mutex::new(Vec::new()),
+            took: AtomicU64::new(0),
             #[cfg(feature = "tls")]
             tls,
         })
@@ -486,9 +494,24 @@ impl Objects {
         Ok(self.ask_again(request)?.0)
     }
 
+    /// Whether a request has taken long lately: a millisecond or more,
+    /// against which starting a thread to make several at once costs
+    /// little. A store in the same machine answers in less.
+    pub fn slow(&self) -> bool {
+        self.took.load(Ordering::Relaxed) >= SLOW_MICROS
+    }
+
     /// `ask`, and whether the request was sent more than once: the store
     /// may then have done it the first time, and be answering the second.
     fn ask_again(&self, request: Request) -> io::Result<(Answer, bool)> {
+        let began = std::time::Instant::now();
+        let answered = self.ask_again_untimed(request);
+        let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let _ = self.took.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |before| Some(before - before / 8 + took / 8));
+        answered
+    }
+
+    fn ask_again_untimed(&self, request: Request) -> io::Result<(Answer, bool)> {
         let mut again = false;
         let head = request.method == "HEAD";
         let mut wait = Duration::from_millis(100);
@@ -1031,8 +1054,9 @@ impl Vfs for ObjectVfs {
     /// about as long as one.
     #[cfg(feature = "cluster")]
     fn open_with_tail(&self, path: &Path, tail: u64, most: u64) -> io::Result<Arc<dyn File>> {
-        // What opening it fetches holds all of it.
-        if most <= NEAR {
+        // What opening it fetches holds all of it; or the store answers
+        // at once, and its end is read when it is asked for.
+        if most <= NEAR || !self.objects.slow() {
             return self.open(path, false);
         }
         let key = key_of(path)?;
@@ -1082,6 +1106,11 @@ impl Vfs for ObjectVfs {
         Ok(self.objects.list_before(&prefix_of(dir)?, Some(before))?.0)
     }
 
+    #[cfg(feature = "cluster")]
+    fn slow(&self) -> bool {
+        self.objects.slow()
+    }
+
     /// Nothing: a directory is the objects under its name.
     fn remove_dir(&self, _dir: &Path) -> io::Result<()> {
         Ok(())
@@ -1121,7 +1150,7 @@ mod tests {
     fn example() -> Objects {
         // The interface's own worked example of a signature.
         let config = ObjectsConfig { endpoint: None, region: "us-east-1".into(), access_key: "AKIAIOSFODNN7EXAMPLE".into(), secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(), session_token: None, ca: None };
-        Objects { config, bucket: "examplebucket".into(), host: "examplebucket.s3.amazonaws.com".into(), port: 443, secure: true, in_path: false, idle: Mutex::new(Vec::new()), #[cfg(feature = "tls")] tls: None }
+        Objects { config, bucket: "examplebucket".into(), host: "examplebucket.s3.amazonaws.com".into(), port: 443, secure: true, in_path: false, idle: Mutex::new(Vec::new()), took: AtomicU64::new(0), #[cfg(feature = "tls")] tls: None }
     }
 
     // 2013-05-24T00:00:00Z.

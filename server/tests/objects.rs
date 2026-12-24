@@ -93,6 +93,9 @@ fn a_store_does_what_is_asked_of_one() {
 fn a_file_is_read_as_far_ahead_as_how_it_is_read_asks() {
     let store = Store::new();
     let Some(faults) = store.faults.clone() else { return };
+    // Each request takes a few milliseconds, as across a network: what
+    // the store's requests take is what makes them worth making at once.
+    faults.latency.store(3000, Ordering::Relaxed);
     let objects = open(&store);
     let vfs = ObjectVfs::new(objects.clone());
     let at = |name: &str| format!("{}/{name}", store.prefix);

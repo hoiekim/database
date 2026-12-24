@@ -2761,7 +2761,7 @@ store takes:
 | A request to a database that is awake | 0 | none |
 | A database let go | 9 or 10 | the last of its log written |
 | Woken from the file its server kept | 17 or 18 | none, at any size |
-| Woken from the archive, 1 MB | 29 | the pages its first request reads |
+| Woken from the archive, 1 MB | 30 | the pages its first request reads |
 | Woken from the archive, 98 MB | 51 | the same |
 | Woken from the archive, 980 MB | 53 | the same |
 
@@ -2775,9 +2775,9 @@ the most:
 
 | Woken, and a row read, each request held 20 ms | Before | Now |
 |---|---:|---:|
-| From the archive, 1 MB | 832 ms (625 to 997) | 354 ms (313 to 355) |
-| From the archive, 98 MB | 1,293 ms (1,084 to 1,460) | 357 ms (316 to 358) |
-| From the archive, 980 MB | 1,433 ms (1,276 to 1,603) | 359 ms (317 to 363) |
+| From the archive, 1 MB | 832 ms (625 to 997) | 357 ms (317 to 360) |
+| From the archive, 98 MB | 1,293 ms (1,084 to 1,460) | 360 ms (320 to 363) |
+| From the archive, 980 MB | 1,433 ms (1,276 to 1,603) | 359 ms (322 to 364) |
 | From the file its server kept, 1 MB or 98 MB | 355 ms | 315 ms |
 | Let go, a database whose server keeps none of it | 129 to 131 ms | 128 to 130 ms |
 
@@ -2793,18 +2793,19 @@ was), a log file read twice, and the new history's three files written
 in turn. Now it waits on 17 requests one after another, six of them in
 the archive, however many layers and histories there are (`DESIGN.md`,
 "Pages in the archive" and "What servers share, in an object store").
-Where the store answers at once, nothing is lost: 8.8 and 12.1 ms at 1
-and 98 MB against the stand-in, where the same run of the build before
-took 9.8 and 14.2, and 9.6 and 9.7 ms with the archive in a directory,
-against 9.7 and 9.2.
+Where the store answers at once, its requests are made one after
+another, as before, and nothing is lost: 6.6 to 7.6 ms and 10.1 to 10.9
+ms at 1 and 98 MB against the stand-in, where the build before took 9.2
+to 12.1 and 13.6 to 15.1 ms, two runs of each in turn; and 9.6 and 9.7
+ms with the archive in a directory, against 9.7 and 9.2.
 
 What is read after the wake, with each request held 20 ms, at 980 MB:
 
 | | Before | Now |
 |---|---:|---:|
-| 2,000 rows by their keys, from all over it, the first time | 0.09 ms each | 0.19 ms each |
+| 2,000 rows by their keys, from all over it, the first time | 0.09 ms each | 0.21 ms each |
 | The same rows again | 0.06 ms each | 0.05 ms each |
-| Every row counted | 1.1 s | 1.1 s |
+| Every row counted | 1.1 s | 1.1 to 1.2 s, three runs |
 
 These rows are a kilobyte of one letter, which packs to almost nothing:
 every layer is under 8 MiB, and the build before fetched each whole as
@@ -2822,7 +2823,7 @@ with the database; they grow with what there is to open, a request for
 each layer and two for one that may be larger than 128 KiB, made at
 once. Each of the five wakes measured carries on the one before, and
 the larger databases have more layers from their load: that is why the
-980 MB takes 53 requests where the megabyte takes 29. Before the archive held
+980 MB takes 53 requests where the megabyte takes 30. Before the archive held
 pages, a database was copied when it woke: 25 requests for the
 megabyte and 55 for the 98, one for every 8 MB read and one for every
 8 MB written, and more with every megabyte.
@@ -3876,18 +3877,21 @@ requests of the store on both builds alike, two for each shard; what
 they are was not looked into here.
 
 Since then a take-up asks the store what it can at once ("In an object
-store"), and a read in place opens a history's layers the same way.
-Three runs of the same test after that change, on the same machine:
-counted where they lie in 42.9 to 49.7 ms with 806 to 816 requests;
-taken up in 295.7 to 332.3 ms with 2,547 to 2,564; awake in 1.4 to 2.1
-ms with 128. So taking the shards up asks a fifth fewer requests and
-takes a little less time, and reading them where they lie asks 2 to 4%
-more and takes a fifth longer here: each history taken up names, in a
-file of its own, the histories under it, and the read asks for that
-file too; and what it opens at once it opens on threads of its own,
-which cost more than they save where the stand-in answers each request
-in the same process. Where each request takes tens of milliseconds the
-opening at once is the faster, which was not measured for this read.
+store"), where the store is slow enough for that to be worth a thread
+(`DESIGN.md`, "Pages in the archive"). The same test on the build
+before that change (`main`) and after it, on one machine, the two run
+in turn, four runs each:
+
+| | before | after |
+|---|---:|---:|
+| A count over 64 shards asleep | 30.0 to 34.0 ms, 792 requests | 26.5 to 39.0 ms, 744 to 747 requests |
+| The same count again at once: taken up | 291.7 to 333.9 ms, 3,200 requests | 269.2 to 307.3 ms, 2,484 to 2,494 requests |
+| Awake | 1.6 to 2.3 ms, 128 requests | 1.5 to 2.1 ms, 128 requests |
+
+The stand-in answers in the same process, so nothing here is made at
+once: what the read where they lie saves is a request for each shard
+whose layers' ends came with their beginnings, and the take-up a fifth
+of its requests.
 
 ### Queries at one moment
 

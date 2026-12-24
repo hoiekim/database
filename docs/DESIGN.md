@@ -783,6 +783,17 @@ is only where to look, and the listings decide which histories are
 read. So a take-up waits on six requests one after another in
 the archive, whatever the database's size and history.
 
+**At once only where the store is slow** (`Vfs::slow`). What is made
+at once runs on threads, one for each request, and a thread costs more
+than a request that is answered in the same machine: against the tests'
+store, which answers in the process, reading 64 shards where they lie
+took a third longer on threads. So the store keeps how long its
+requests have taken lately (an average that weighs the newest an
+eighth), and they are made at once only while that is a millisecond or
+more; a disk, and a store that answers sooner, have them made one after
+another, and the file that names the histories under the one carried
+on is then not read, since it saves only time.
+
 So the invariant of the archive stands, that a database on another
 server is another history: whatever the server that had it may still
 write to the old one is not read. A history that has commits in its
@@ -2664,8 +2675,9 @@ but their own. The names
 are the archive's, so a history in a bucket is the directory it would
 have been, and the commands that read an archive read it.
 
-**What a wake waits on is asked at once.** A router reads each
-server's record at the same time to choose one; the server it chooses
+**What a wake waits on is asked at once**, where the store is slow
+("Pages in the archive"). A router reads each server's record at the
+same time to choose one; the server it chooses
 asks only whether the database's record it has just read is still the
 newest (`Catalog::still`: one request, for the record after it, where
 reading the newest is two); and the take-up's requests in the archive

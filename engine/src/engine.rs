@@ -882,7 +882,7 @@ impl Engine {
                             })
                         })
                         .collect();
-                    for read in crate::layer::at_once(jobs) {
+                    for read in crate::layer::at_once(archive.slow(), jobs) {
                         match read {
                             // Restored whole, as before.
                             Ok(found) if found > 0 => return Ok(None),

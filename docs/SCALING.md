@@ -1389,7 +1389,7 @@ on 17 requests one after another, however large the database and
 however many histories it was carried through, where it made 40 to 69
 in turn. Against the tests' stand-in for a store, with each request
 held 20 ms, a database woken on a server that has none of it answers
-its first request in 354 to 359 ms in the middle of five wakes, from a
+its first request in 357 to 360 ms in the middle of five wakes, from a
 megabyte to 980 MB, where it took 0.8 to 1.4 s (`PERFORMANCE.md`, "In
 an object store"). G1 itself is not yet shown: its terabyte, on
 servers of their own whose volumes hold a tenth of it, with the

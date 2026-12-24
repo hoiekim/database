@@ -493,10 +493,16 @@ impl Catalog {
             #[cfg(feature = "objects")]
             Shelf::Objects(objects, prefix) => {
                 let files = objects.list(&format!("{prefix}nodes/"))?.0;
-                let read: Vec<io::Result<Option<Vec<u8>>>> = std::thread::scope(|scope| {
-                    let reading: Vec<_> = files.iter().map(|file| scope.spawn(move || objects.get(&format!("{prefix}nodes/{file}"), None))).collect();
-                    reading.into_iter().map(|read| read.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
-                });
+                let get = |file: &String| objects.get(&format!("{prefix}nodes/{file}"), None);
+                // On threads where the store's requests wait long: where it
+                // answers at once, a thread costs more than the request.
+                let read: Vec<io::Result<Option<Vec<u8>>>> = match objects.slow() {
+                    false => files.iter().map(get).collect(),
+                    true => std::thread::scope(|scope| {
+                        let reading: Vec<_> = files.iter().map(|file| scope.spawn(move || get(file))).collect();
+                        reading.into_iter().map(|read| read.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+                    }),
+                };
                 let mut texts = Vec::new();
                 for text in read {
                     if let Some(text) = text? {
