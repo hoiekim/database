@@ -34,6 +34,8 @@
 //! database attach <name> [--force]     have a database of the cluster on this server
 //! database detach <name>               let a database go from this server, to the cluster's archive
 //! database where                       every database of the cluster, and the server that has it
+//! database last-copy <name> [--yes]    have a part whose log is left on one server taken up from that copy alone,
+//!                                      losing what only the lost copies held; without --yes, only say what it risks
 //! database create --shards <n> <name>  a database split into n shards: shop--0 and on, and shop--order
 //! ```
 //!
@@ -61,6 +63,8 @@
 //! | `DATABASE_WARM_MB` | `1024` | with a cluster: how much of the databases it has let go a server keeps the files of, to have them back at once |
 //! | `DATABASE_PAGES_MB` | `0` | with a cluster: how much of its databases' pages a server keeps on its disk, of those the archive holds too; the rest are read from the archive when asked for. `0`: all of them |
 //! | `DATABASE_COPIES` | `3` | with a cluster: on how many servers the log of each part of a sharded database made by this server is kept, where the cluster has three; `1`: on its own only |
+//! | `DATABASE_ZONE` | (none) | with a cluster: the zone this server is in (a building, a rack, a cloud's zone): the three copies of a part's log go to three zones where the cluster has three |
+//! | `DATABASE_REPLACE_SECONDS` | `30` | with a cluster: how long a server that keeps a copy of the log of a part this server has goes without answering before another server is given the copy |
 //! | `DATABASE_BALANCE_SECONDS` | `5` | with a cluster: how often a server looks at how many requests a second it answers, says so to the cluster, and gives some of its databases to the server that answers the fewest where it answers far more than the others; `0` never |
 //! | `DATABASE_SPLIT_MB` | `1024` | with a cluster: a shard of a sharded database that holds this much is split, at the server's looks; two that hold a quarter of it and commit a quarter of `DATABASE_SPLIT_COMMITS` are merged. `0`: no shard is split for its size |
 //! | `DATABASE_SPLIT_COMMITS` | `5000` | with a cluster: a shard that commits this many transactions a second is split, as for `DATABASE_SPLIT_MB`. `0`: no shard is split for its commits. Both `0`: no shard is split or merged by itself |
@@ -224,6 +228,16 @@ async fn serve() -> Result<(), String> {
                 Some("1") => 1,
                 Some(_) => return Err("DATABASE_COPIES is 3, or 1: the log of a sharded database's part is kept on three servers, or on its own only".to_string()),
             };
+            if let Some(zone) = env("DATABASE_ZONE") {
+                if zone.chars().any(char::is_control) {
+                    return Err("DATABASE_ZONE is a name on one line".to_string());
+                }
+                cluster.zone = zone;
+            }
+            if let Some(seconds) = env("DATABASE_REPLACE_SECONDS") {
+                let seconds = seconds.parse::<u64>().ok().filter(|seconds| (1..=86_400).contains(seconds)).ok_or_else(|| "DATABASE_REPLACE_SECONDS is a number of seconds from 1 to 86400".to_string())?;
+                cluster.replace_after = std::time::Duration::from_secs(seconds);
+            }
             if let Some(seconds) = env("DATABASE_BALANCE_SECONDS") {
                 cluster.balance = std::time::Duration::from_secs(seconds.parse().map_err(|_| "DATABASE_BALANCE_SECONDS is not a number of seconds; 0 gives no database to another server for what it is asked".to_string())?);
             }
@@ -539,8 +553,17 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
+        #[cfg(feature = "cluster")]
+        "last-copy" => {
+            let yes = take_flag(&mut args, "--yes");
+            let name = one_name(&args, "last-copy <name> [--yes]")?;
+            let cluster = env("DATABASE_CLUSTER").ok_or_else(|| "DATABASE_CLUSTER is not set: the directory the cluster's servers share".to_string())?;
+            let catalog = hoie_database::cluster::Catalog::at(std::path::Path::new(&cluster), None).map_err(|e| e.to_string())?;
+            print!("{}", hoie_database::cluster::last_copy(&catalog, &name, yes).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         #[cfg(not(feature = "cluster"))]
-        "move" | "route" | "attach" | "detach" | "shard" | "where" => Err(format!("`database {command}` is in a build with the cluster feature: cargo build --release -p hoie-database --features cluster")),
+        "move" | "route" | "attach" | "detach" | "shard" | "where" | "last-copy" => Err(format!("`database {command}` is in a build with the cluster feature: cargo build --release -p hoie-database --features cluster")),
         _ => Err("usage: database serve | ping | create [--shards <n>] <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace]".to_string()),
     }
 }

@@ -96,6 +96,12 @@ pub struct Record {
     /// and the history its record is to name, until it does
     /// (`split::finish_split`).
     pub split: Vec<(u32, String)>,
+    /// The number of the record in which an operator said that the one
+    /// copy of its log still there may take it up alone (`database
+    /// last-copy`), without the promise of another. Of that record only:
+    /// any record written after it, which copies this one's fields,
+    /// leaves it said of an earlier record, and so not said (`alone`).
+    pub alone: u64,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -125,7 +131,16 @@ impl Record {
         for (number, history) in &self.split {
             text.push_str(&format!("split {number} {history}\n"));
         }
+        if self.alone > 0 {
+            text.push_str(&format!("alone {}\n", self.alone));
+        }
         text
+    }
+
+    /// Whether an operator has said, of this very record, that the one
+    /// copy of the database's log still there may take it up alone.
+    pub fn alone(&self) -> bool {
+        self.alone > 0 && self.alone == self.epoch
     }
 
     /// Whether this is the record of a sharded database.
@@ -176,6 +191,10 @@ impl Record {
                 "split" => {
                     let (number, history) = value.split_once(' ')?;
                     record.split.push((number.parse().ok()?, history.to_string()));
+                    continue;
+                }
+                "alone" => {
+                    record.alone = value.parse().ok()?;
                     continue;
                 }
                 // What a later build wrote, and this one does not need.
@@ -399,12 +418,18 @@ impl Catalog {
     ///
     /// `shards` is what it says of each shard of a sharded database it
     /// has: its name, how many bytes it holds and how many transactions
-    /// a second it commits (`Said`).
-    pub fn register(&self, node: &str, held: usize, rate: Option<u64>, shards: &[Said]) -> io::Result<()> {
+    /// a second it commits (`ShardSaid`).
+    pub fn register(&self, node: &str, held: usize, rate: Option<u64>, zone: &str, shards: &[ShardSaid]) -> io::Result<()> {
         let mut text = match rate {
             Some(rate) => format!("{node}\n{held}\n{rate}\n"),
             None => format!("{node}\n{held}\n"),
         };
+        // On a line of its own after those, which a build that reads no
+        // zone takes for no rate where the rate is not said, and does
+        // not read where it is.
+        if !zone.is_empty() {
+            text.push_str(&format!("zone {zone}\n"));
+        }
         for said in shards {
             text.push_str(&format!("shard {} {} {}\n", said.name, said.bytes, said.commits));
         }
@@ -434,39 +459,47 @@ impl Catalog {
     /// The servers that take databases, and how many each said it has,
     /// in the order of their addresses.
     pub fn loads(&self) -> io::Result<Vec<(String, usize)>> {
-        Ok(self.said()?.into_iter().map(|(node, held, _)| (node, held)).collect())
+        Ok(self.said()?.into_iter().map(|(node, held, _, _)| (node, held)).collect())
+    }
+
+    /// The servers that take databases, and the zone each said it is
+    /// in (`DATABASE_ZONE`): empty for one that said none. In the order
+    /// of their addresses.
+    pub fn zones(&self) -> io::Result<Vec<(String, String)>> {
+        Ok(self.said()?.into_iter().map(|(node, _, _, zone)| (node, zone)).collect())
     }
 
     /// The servers that take databases and say how many requests a
     /// second they answer, and how many each said, in the order of
     /// their addresses.
     pub fn rates(&self) -> io::Result<Vec<(String, u64)>> {
-        Ok(self.said()?.into_iter().filter_map(|(node, _, rate)| Some((node, rate?))).collect())
+        Ok(self.said()?.into_iter().filter_map(|(node, _, rate, _)| Some((node, rate?))).collect())
     }
 
     /// What each server that takes databases says of the shards it has,
     /// with the server's address.
-    pub fn shards(&self) -> io::Result<Vec<(String, Said)>> {
+    pub fn shards(&self) -> io::Result<Vec<(String, ShardSaid)>> {
         Ok(self.texts()?.iter().filter_map(|text| {
             let node = text.lines().next().filter(|node| !node.is_empty())?.to_string();
             Some(text.lines().filter_map(|line| {
                 let mut words = line.strip_prefix("shard ")?.split(' ');
-                Some(Said { name: words.next()?.to_string(), bytes: words.next()?.parse().ok()?, commits: words.next()?.parse().ok()? })
+                Some(ShardSaid { name: words.next()?.to_string(), bytes: words.next()?.parse().ok()?, commits: words.next()?.parse().ok()? })
             }).map(|said| (node.clone(), said)).collect::<Vec<_>>())
         }).flatten().collect())
     }
 
     /// What each server that takes databases said of itself: its
-    /// address, how many it has and how many requests a second it
-    /// answers, where it says. In the order of their addresses.
-    fn said(&self) -> io::Result<Vec<(String, usize, Option<u64>)>> {
+    /// address, how many it has, how many requests a second it answers
+    /// where it says, and its zone. In the order of their addresses.
+    fn said(&self) -> io::Result<Vec<Said>> {
         let texts = self.texts()?;
-        let mut said: Vec<(String, usize, Option<u64>)> = texts
+        let mut said: Vec<Said> = texts
             .iter()
             .filter_map(|text| {
                 let mut lines = text.lines();
                 let node = lines.next().filter(|node| !node.is_empty())?;
-                Some((node.to_string(), lines.next().and_then(|held| held.parse().ok()).unwrap_or(0), lines.next().and_then(|rate| rate.parse().ok())))
+                let zone = text.lines().find_map(|line| line.strip_prefix("zone ")).unwrap_or("").to_string();
+                Some((node.to_string(), lines.next().and_then(|held| held.parse().ok()).unwrap_or(0), lines.next().and_then(|rate| rate.parse().ok()), zone))
             })
             .collect();
         said.sort_unstable();
@@ -499,11 +532,15 @@ impl Catalog {
 /// What a server says of a shard it has: its name, how many bytes it
 /// holds and how many transactions a second it commits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Said {
+pub struct ShardSaid {
     pub name: String,
     pub bytes: u64,
     pub commits: u64,
 }
+/// What a server says of itself in its file in the catalog: its address,
+/// how many databases it has, how many requests a second it answers
+/// where it says, and its zone.
+type Said = (String, usize, Option<u64>, String);
 
 /// This server's part in a cluster.
 pub(crate) struct Cluster {
@@ -548,7 +585,7 @@ pub(crate) struct Cluster {
     /// How many requests a second this server answers, as it last said.
     rate: AtomicU64,
     /// What it last said of each shard it has.
-    shards_said: Mutex<Vec<Said>>,
+    shards_said: Mutex<Vec<ShardSaid>>,
     /// When a shard is split, and two are merged (`ClusterConfig`).
     split_bytes: u64,
     split_commits: u64,
@@ -572,6 +609,8 @@ pub(crate) struct Cluster {
     /// The copies of logs this server keeps for others, and the logs it
     /// has kept by others (`follow.rs`).
     pub following: Arc<crate::follow::Following>,
+    /// The zone this server says it is in (`ClusterConfig::zone`).
+    pub zone: String,
 }
 
 /// What those who wait on a shard's part in its database's order are
@@ -686,7 +725,8 @@ impl Cluster {
             turned: Mutex::new(HashMap::new()),
             sealed: Mutex::default(),
             maps: Mutex::new(HashMap::new()),
-            following: Arc::new(crate::follow::Following::new(data, config.lead_after)?),
+            following: Arc::new(crate::follow::Following::new(data, config.lead_after, config.replace_after)?),
+            zone: config.zone.clone(),
         })
     }
 
@@ -1070,11 +1110,8 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         let followers = match record.copies {
             0 | 1 => Vec::new(),
             copies => {
-                let nodes: Vec<String> = cluster.catalog.nodes().map_err(io_error)?.into_iter().filter(|node| *node != cluster.node).collect();
-                let mut chosen: Vec<String> = record.followers.iter().filter(|node| nodes.contains(node)).cloned().collect();
-                chosen.extend(nodes.into_iter().filter(|node| !record.followers.contains(node)));
-                chosen.truncate(usize::from(copies) - 1);
-                chosen
+                let nodes: Vec<(String, String)> = cluster.catalog.zones().map_err(io_error)?.into_iter().filter(|(node, _)| *node != cluster.node).collect();
+                followers_for(&cluster.zone, usize::from(copies) - 1, &record.followers, &nodes)
             }
         };
         let loaded = Record { epoch: record.epoch + 1, loaded: true, history, followers, ..record.clone() };
@@ -1277,9 +1314,65 @@ fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given:
 /// Whether a server of the cluster takes a connection now: a database
 /// given to one that does not is served by nobody until a router has
 /// seen as much and given it to another.
-fn reachable(node: &str) -> bool {
+pub(crate) fn reachable(node: &str) -> bool {
     use std::net::ToSocketAddrs;
     node.to_socket_addrs().ok().and_then(|mut addresses| addresses.next()).is_some_and(|address| std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
+}
+
+/// `database last-copy`: for a part of a sharded database (or each part
+/// of one, given its name) whose log is left on one follower only, the
+/// two other servers that kept it lost, says what taking the part up
+/// from that copy alone risks, and with `yes` says so in the part's
+/// record, for that follower to do (`Following::take_over`). Nothing
+/// does this on its own: whether the others are lost for good is the
+/// operator's to know. Returns what it found, a line for each part.
+pub fn last_copy(catalog: &Catalog, name: &str, yes: bool) -> io::Result<String> {
+    let Some(record) = catalog.read(name)?.filter(|record| !record.dropped) else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("the cluster has no database {name:?}")));
+    };
+    let parts: Vec<String> = match record.sharded() {
+        true => catalog.all()?.into_iter().map(|(part, _)| part).filter(|part| database_engine::engine::sharded_of(part) == Some(name)).collect(),
+        false => vec![name.to_string()],
+    };
+    let mut said = String::new();
+    let mut left = false;
+    for part in parts {
+        let Some(record) = catalog.read(&part)?.filter(|record| !record.dropped) else { continue };
+        if record.copies <= 1 || record.followers.is_empty() || record.node.is_empty() {
+            said.push_str(&format!("{part}: its log is on no server but the one that has it, or it is in the archive: nothing to do\n"));
+            continue;
+        }
+        let copies: Vec<&String> = std::iter::once(&record.node).chain(&record.followers).collect();
+        let all = copies.iter().map(|node| node.as_str()).collect::<Vec<_>>().join(", ");
+        let answering: Vec<&String> = copies.iter().copied().filter(|node| reachable(node)).collect();
+        match answering[..] {
+            [] => said.push_str(&format!("{part}: none of the servers that keep its log ({all}) takes a connection: bring one of them back, or take it from the archive with `database attach --force {part}`, which loses what was committed since its last log file went there\n")),
+            [only] if *only == record.node => said.push_str(&format!("{part}: of the servers that keep its log ({all}), only {only} takes a connection, which has it: it holds every answered commit, and gives the lost copies to other servers itself\n")),
+            [only] => {
+                let lost: Vec<&str> = copies.iter().copied().filter(|node| *node != only).map(String::as_str).collect();
+                said.push_str(&format!(
+                    "{part}: of the servers that keep its log ({all}), only {only} takes a connection. Taken up from {only}'s copy alone, it keeps every commit that copy has, and loses any that was answered once {} had it and {only} did not yet. If {} is not lost but only cut off from here, what it answered meanwhile is lost too, and it serves the part no more once it hears of this.\n",
+                    lost.join(" and "),
+                    lost.join(" or "),
+                ));
+                if !yes {
+                    left = true;
+                    continue;
+                }
+                let marked = Record { epoch: record.epoch + 1, alone: record.epoch + 1, ..record.clone() };
+                if catalog.swap(&part, record.epoch, &marked)? {
+                    said.push_str(&format!("{part}: said: {only} takes it up from its copy within a few seconds\n"));
+                } else {
+                    said.push_str(&format!("{part}: its record changed as this was said, and nothing was: run this again\n"));
+                }
+            }
+            _ => said.push_str(&format!("{part}: {} of the servers that keep its log take a connection ({}): it is taken over, or its lost copy given to another server, with nobody acting\n", answering.len(), answering.iter().map(|node| node.as_str()).collect::<Vec<_>>().join(", "))),
+        }
+    }
+    if left {
+        said.push_str("Nothing was changed. Run again with --yes to take each such part up from its last copy.\n");
+    }
+    Ok(said)
 }
 
 /// At each look, for as long as the server runs: how many requests a
@@ -1463,7 +1556,7 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
         let now = db.commits();
         let rate = growing.commits.get(name).map_or(0, |before| now.saturating_sub(*before) * 1000 / took);
         commits.insert(name.clone(), now);
-        figures.push(Said { name: name.clone(), bytes: db.size(), commits: rate });
+        figures.push(ShardSaid { name: name.clone(), bytes: db.size(), commits: rate });
     }
     growing.commits = commits;
     growing.hot.retain(|name, _| figures.iter().any(|said| said.name == *name));
@@ -1474,7 +1567,7 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
         *growing.quiet.entry(said.name.clone()).or_default() = if quiet { growing.quiet.get(&said.name).copied().unwrap_or(0) + 1 } else { 0 };
     }
     // Said, rounded so that what barely moves is not written again.
-    let rounded: Vec<Said> = figures.iter().map(|said| Said { name: said.name.clone(), bytes: if said.bytes < 1 << 20 { 0 } else { said.bytes }, commits: if said.commits < WORTH_SAYING { 0 } else { said.commits } }).collect();
+    let rounded: Vec<ShardSaid> = figures.iter().map(|said| ShardSaid { name: said.name.clone(), bytes: if said.bytes < 1 << 20 { 0 } else { said.bytes }, commits: if said.commits < WORTH_SAYING { 0 } else { said.commits } }).collect();
     {
         let mut kept = cluster.shards_said.lock().unwrap();
         let moved = |a: u64, b: u64| a.abs_diff(b) * 8 >= a.max(b) && a != b;
@@ -1500,7 +1593,7 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
         if !record.sharded() {
             continue;
         }
-        let here: Vec<(u32, &Said)> = figures.iter().filter(|said| database_engine::engine::sharded_of(&said.name) == Some(database.as_str())).filter_map(|said| Some((number_of(&said.name)?, said))).collect();
+        let here: Vec<(u32, &ShardSaid)> = figures.iter().filter(|said| database_engine::engine::sharded_of(&said.name) == Some(database.as_str())).filter_map(|said| Some((number_of(&said.name)?, said))).collect();
         let hot: Vec<u32> = here.iter().filter(|(_, said)| growing.hot.get(&said.name).is_some_and(|looks| *looks >= HOT_LOOKS)).map(|(n, _)| *n).collect();
         let forget = |growing: &mut Growing| {
             for (_, said) in &here {
@@ -1668,7 +1761,7 @@ fn let_go_to(state: &Arc<State>, name: &str, record: bool, warm: bool, to: Optio
             // database (`route::placed`): if that server does not take
             // it up, a router gives it to another.
             let last = if keep { cluster.node.clone() } else { String::new() };
-            let free = Record { epoch: now.epoch + 1, node: to.unwrap_or_default().to_string(), loaded: false, history, note, dropped: false, roles, last, shards: Vec::new(), map: 0, copies: now.copies, followers: now.followers.clone(), term: now.term, split: Vec::new() };
+            let free = Record { epoch: now.epoch + 1, node: to.unwrap_or_default().to_string(), loaded: false, history, note, dropped: false, roles, last, shards: Vec::new(), map: 0, copies: now.copies, followers: now.followers.clone(), term: now.term, split: Vec::new(), alone: 0 };
             // Refused only if it was taken by force meanwhile: then the
             // record is the taker's.
             let _ = cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)?;
@@ -1789,7 +1882,7 @@ fn noted(state: &Arc<State>, name: &str, remove_here: bool) -> DbResult<bool> {
     let now = cluster.catalog.newest(name).map_err(io_error)?;
     // What the record says of where its log is kept stays as it is.
     let (copies, followers, term) = now.as_ref().filter(|now| !now.dropped).map_or((0, Vec::new(), 0), |now| (now.copies, now.followers.clone(), now.term));
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new(), shards: Vec::new(), map: 0, copies, followers, term, split: Vec::new() };
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new(), shards: Vec::new(), map: 0, copies, followers, term, split: Vec::new(), alone: 0 };
     // The one here is not the cluster's: it goes. If it carries on the
     // history the cluster's record names (this server was away while
     // the database was taken from it, and nobody has restored it
@@ -1856,7 +1949,7 @@ pub(crate) fn claim(state: &Arc<State>, name: &str) -> DbResult<bool> {
     // The log of a sharded database's part is kept on three servers,
     // where there are three and this server was not told otherwise.
     let copies = if database_engine::engine::sharded_of(name).is_some() && copies_for(cluster)? { 3 } else { 0 };
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, roles: Vec::new(), last: String::new(), shards: Vec::new(), map: 0, copies, followers: Vec::new(), term: 0, split: Vec::new() };
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, roles: Vec::new(), last: String::new(), shards: Vec::new(), map: 0, copies, followers: Vec::new(), term: 0, split: Vec::new(), alone: 0 };
     cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &mine).map_err(io_error)
 }
 
@@ -1865,6 +1958,59 @@ pub const MOST_SHARDS: u32 = 1024;
 
 /// Whether a part of a sharded database made now has its log on three
 /// servers: where this server is told so, and the cluster has three.
+/// The servers to keep a database's log beside one in zone `zone`,
+/// `count` of them, from `nodes` and the zone each is in: at each pick,
+/// one in a zone that none of the copies is in yet where there is one,
+/// so that the three are in three zones where the cluster has three;
+/// among those, one that `kept` names, which holds the log already, in
+/// its order there; and then by the order of `nodes`.
+pub(crate) fn followers_for(zone: &str, count: usize, kept: &[String], nodes: &[(String, String)]) -> Vec<String> {
+    let mut zones = vec![zone];
+    let mut left: Vec<&(String, String)> = nodes.iter().collect();
+    let mut chosen = Vec::new();
+    while chosen.len() < count {
+        let pick = left.iter().enumerate().min_by_key(|(at, (node, zone))| (zones.contains(&zone.as_str()), kept.iter().position(|kept| kept == node).unwrap_or(usize::MAX), *at)).map(|(at, _)| at);
+        let Some(pick) = pick else { break };
+        let (node, zone) = left.remove(pick);
+        zones.push(zone);
+        chosen.push(node.clone());
+    }
+    chosen
+}
+
+/// Of the followers of a database whose server is in zone `zone`, one
+/// to give its copy to a server in a zone none of the copies is in,
+/// where there is such a server among `nodes` and the follower shares
+/// its zone with the server or with the other follower: the copies are
+/// then in one zone more. None where they are in as many zones as they
+/// can be.
+pub(crate) fn out_of_place(zone: &str, followers: &[String], nodes: &[(String, String)]) -> Option<String> {
+    let zone_of = |node: &String| nodes.iter().find(|(named, _)| named == node).map_or("", |(_, zone)| zone.as_str());
+    let mut held = vec![zone];
+    held.extend(followers.iter().map(zone_of));
+    let elsewhere = nodes.iter().any(|(node, zone)| !followers.contains(node) && !held.contains(&zone.as_str()));
+    if !elsewhere {
+        return None;
+    }
+    // The last of those that share a zone: the first of two in one
+    // zone stays.
+    followers.iter().enumerate().rev().find(|(at, follower)| held[..*at + 1].contains(&zone_of(follower))).map(|(_, follower)| follower.clone())
+}
+
+/// Whether the copies of a log, one on a server in zone `zone` and the
+/// others on `after`, are in more zones than with the others on
+/// `before`; `nodes` gives each server's zone.
+pub(crate) fn in_more_zones(zone: &str, before: &[String], after: &[String], nodes: &[(String, String)]) -> bool {
+    let zones = |followers: &[String]| {
+        let mut held: Vec<&str> = followers.iter().map(|follower| nodes.iter().find(|(node, _)| node == follower).map_or("", |(_, zone)| zone.as_str())).collect();
+        held.push(zone);
+        held.sort_unstable();
+        held.dedup();
+        held.len()
+    };
+    zones(after) > zones(before)
+}
+
 pub(crate) fn copies_for(cluster: &Cluster) -> DbResult<bool> {
     Ok(cluster.copies >= 3 && cluster.catalog.nodes().map_err(io_error)?.len() >= 3)
 }
@@ -2103,7 +2249,7 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
         }
     }
     let rate = || Some(cluster.rate.load(Ordering::Relaxed)).filter(|_| !cluster.balance.is_zero());
-    cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len(), rate(), &[]).map_err(io_error)?;
+    cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len(), rate(), &cluster.zone, &[]).map_err(io_error)?;
     // From here on, how many it has is said again whenever that changes,
     // and how much it answers: by one task, so that what is written
     // last is what is true last.
@@ -2120,9 +2266,9 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
                 return;
             }
             let rate = Some(cluster.rate.load(Ordering::Relaxed)).filter(|_| !cluster.balance.is_zero());
-            let (catalog, node, has) = (cluster.catalog.clone(), cluster.node.clone(), cluster.uses.lock().unwrap().len());
+            let (catalog, node, has, zone) = (cluster.catalog.clone(), cluster.node.clone(), cluster.uses.lock().unwrap().len(), cluster.zone.clone());
             let shards = cluster.shards_said.lock().unwrap().clone();
-            let _ = blocking(move || catalog.register(&node, has, rate, &shards)).await;
+            let _ = blocking(move || catalog.register(&node, has, rate, &zone, &shards)).await;
         }
     });
     *cluster.saying.lock().unwrap() = Some(saying);
@@ -2738,9 +2884,9 @@ mod tests {
         let catalog = Catalog::open(dir.join("cluster")).unwrap();
         let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (dead, alive) = (free(), listening.local_addr().unwrap().to_string());
-        catalog.register("me:1", 4, Some(1_000), &[]).unwrap();
-        catalog.register(&dead, 0, Some(0), &[]).unwrap();
-        catalog.register(&alive, 0, Some(10), &[]).unwrap();
+        catalog.register("me:1", 4, Some(1_000), "", &[]).unwrap();
+        catalog.register(&dead, 0, Some(0), "", &[]).unwrap();
+        catalog.register(&alive, 0, Some(10), "", &[]).unwrap();
         let mine = [("a".to_string(), 300), ("b".to_string(), 300)];
         let mut given = None;
         let (to, names, said) = choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()).unwrap();
@@ -2751,7 +2897,7 @@ mod tests {
         given = Some(Given { to: alive.clone(), said: 10, at: std::time::Instant::now() });
         assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()), None);
         assert!(given.is_some());
-        catalog.register(&alive, 1, Some(20), &[]).unwrap();
+        catalog.register(&alive, 1, Some(20), "", &[]).unwrap();
         assert!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()).is_some());
         assert!(given.is_none());
         // None that answers: nothing given.
@@ -2848,12 +2994,12 @@ mod tests {
     #[test]
     fn a_server_says_what_its_shards_hold_and_commit() {
         let (catalog, _dir) = catalog();
-        let said = [Said { name: "shop--0".into(), bytes: 5 << 20, commits: 300 }, Said { name: "shop--1".into(), bytes: 0, commits: 0 }];
-        catalog.register("a:1", 2, Some(400), &said).unwrap();
-        catalog.register("b:1", 0, None, &[Said { name: "shop--2".into(), bytes: 7, commits: 9 }]).unwrap();
+        let said = [ShardSaid { name: "shop--0".into(), bytes: 5 << 20, commits: 300 }, ShardSaid { name: "shop--1".into(), bytes: 0, commits: 0 }];
+        catalog.register("a:1", 2, Some(400), "", &said).unwrap();
+        catalog.register("b:1", 0, None, "", &[ShardSaid { name: "shop--2".into(), bytes: 7, commits: 9 }]).unwrap();
         let mut shards = catalog.shards().unwrap();
         shards.sort_by(|a, b| a.1.name.cmp(&b.1.name));
-        assert_eq!(shards, vec![("a:1".into(), said[0].clone()), ("a:1".into(), said[1].clone()), ("b:1".into(), Said { name: "shop--2".into(), bytes: 7, commits: 9 })]);
+        assert_eq!(shards, vec![("a:1".into(), said[0].clone()), ("a:1".into(), said[1].clone()), ("b:1".into(), ShardSaid { name: "shop--2".into(), bytes: 7, commits: 9 })]);
         // What a server says of itself is read as it was.
         assert_eq!(catalog.rates().unwrap(), vec![("a:1".to_string(), 400)]);
         assert_eq!(catalog.loads().unwrap(), vec![("a:1".to_string(), 2), ("b:1".to_string(), 0)]);
@@ -2862,21 +3008,113 @@ mod tests {
     #[test]
     fn servers_are_listed_by_the_address_they_gave() {
         let (catalog, dir) = catalog();
-        catalog.register("database-1.nodes:5454", 0, Some(0), &[]).unwrap();
-        catalog.register("[::1]:5454", 3, Some(1_250), &[]).unwrap();
+        catalog.register("database-1.nodes:5454", 0, Some(0), "", &[]).unwrap();
+        catalog.register("[::1]:5454", 3, Some(1_250), "", &[]).unwrap();
         assert_eq!(catalog.nodes().unwrap(), ["[::1]:5454", "database-1.nodes:5454"]);
         assert_eq!(catalog.loads().unwrap(), [("[::1]:5454".to_string(), 3), ("database-1.nodes:5454".to_string(), 0)]);
         assert_eq!(catalog.rates().unwrap(), [("[::1]:5454".to_string(), 1_250), ("database-1.nodes:5454".to_string(), 0)]);
-        catalog.register("[::1]:5454", 4, Some(70), &[]).unwrap();
+        catalog.register("[::1]:5454", 4, Some(70), "", &[]).unwrap();
         assert_eq!(catalog.loads().unwrap()[0].1, 4);
         assert_eq!(catalog.rates().unwrap()[0].1, 70);
         // One that says nothing of what it answers is listed, and not
         // among those that say.
-        catalog.register("[::1]:5454", 4, None, &[]).unwrap();
+        catalog.register("[::1]:5454", 4, None, "", &[]).unwrap();
         assert_eq!(catalog.loads().unwrap()[0], ("[::1]:5454".to_string(), 4));
         assert_eq!(catalog.rates().unwrap(), [("database-1.nodes:5454".to_string(), 0)]);
         catalog.unregister("[::1]:5454");
         assert_eq!(catalog.nodes().unwrap(), ["database-1.nodes:5454"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O30. A server says its zone, with what it answers or without, and
+    // a build that reads no zone reads the rest as it did.
+    #[test]
+    fn a_server_says_its_zone_beside_what_it_answers() {
+        let (catalog, dir) = catalog();
+        catalog.register("a:1", 2, Some(300), "east", &[]).unwrap();
+        catalog.register("b:1", 0, None, "west", &[]).unwrap();
+        catalog.register("c:1", 1, None, "", &[]).unwrap();
+        let zone = |zone: &str| zone.to_string();
+        assert_eq!(catalog.zones().unwrap(), [("a:1".to_string(), zone("east")), ("b:1".to_string(), zone("west")), ("c:1".to_string(), zone(""))]);
+        assert_eq!(catalog.rates().unwrap(), [("a:1".to_string(), 300)], "a zone is not taken for a rate");
+        assert_eq!(catalog.loads().unwrap(), [("a:1".to_string(), 2), ("b:1".to_string(), 0), ("c:1".to_string(), 1)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn zoned(nodes: &[(&str, &str)]) -> Vec<(String, String)> {
+        nodes.iter().map(|(node, zone)| (node.to_string(), zone.to_string())).collect()
+    }
+
+    // R-O30. The copies of a part's log go to three zones where the
+    // cluster has three, whichever zone the server that has it is in;
+    // to those that kept it before, where their zones allow; and where
+    // nobody says a zone, as they did before zones were said.
+    #[test]
+    fn followers_are_chosen_in_zones_the_copies_are_not_in() {
+        let nodes = zoned(&[("a2", "a"), ("a3", "a"), ("b1", "b"), ("b2", "b"), ("c1", "c")]);
+        assert_eq!(followers_for("a", 2, &[], &nodes), ["b1", "c1"]);
+        assert_eq!(followers_for("b", 2, &[], &nodes), ["a2", "c1"]);
+        assert_eq!(followers_for("c", 2, &[], &nodes), ["a2", "b1"]);
+        // Those that kept it, first among the servers of a zone it
+        // needs, and kept in their order.
+        assert_eq!(followers_for("a", 2, &["b2".to_string()], &nodes), ["b2", "c1"]);
+        assert_eq!(followers_for("a", 2, &["c1".to_string(), "b2".to_string()], &nodes), ["c1", "b2"]);
+        // But not one in a zone that has a copy, while another zone has
+        // none.
+        assert_eq!(followers_for("a", 2, &["a2".to_string(), "b2".to_string()], &nodes), ["b2", "c1"]);
+        // Two zones: two copies in one of them.
+        let two = zoned(&[("a2", "a"), ("b1", "b"), ("b2", "b")]);
+        assert_eq!(followers_for("a", 2, &[], &two), ["b1", "a2"]);
+        // No zones said: those that kept it, then by address.
+        let none = zoned(&[("n1", ""), ("n2", ""), ("n3", "")]);
+        assert_eq!(followers_for("", 2, &[], &none), ["n1", "n2"]);
+        assert_eq!(followers_for("", 2, &["n3".to_string()], &none), ["n3", "n1"]);
+        // Fewer servers than copies: as many as there are.
+        assert_eq!(followers_for("a", 2, &[], &zoned(&[("b1", "b")])), ["b1"]);
+    }
+
+    // R-O30. A follower that shares a zone with another copy is to give
+    // its copy to a server of a zone the copies are not in, where there
+    // is one; and none is, where the copies are in all the zones they
+    // can be.
+    #[test]
+    fn a_copy_in_a_zone_another_copy_is_in_is_moved_where_a_zone_has_none() {
+        let followers = |nodes: &[&str]| nodes.iter().map(|node| node.to_string()).collect::<Vec<String>>();
+        let nodes = zoned(&[("a2", "a"), ("b1", "b"), ("b2", "b"), ("c1", "c")]);
+        assert_eq!(out_of_place("a", &followers(&["a2", "b1"]), &nodes), Some("a2".to_string()));
+        assert_eq!(out_of_place("a", &followers(&["b1", "b2"]), &nodes), Some("b2".to_string()));
+        assert_eq!(out_of_place("a", &followers(&["b1", "c1"]), &nodes), None);
+        // No server in a zone the copies are not in.
+        let two = zoned(&[("a2", "a"), ("b1", "b"), ("b2", "b")]);
+        assert_eq!(out_of_place("a", &followers(&["b1", "b2"]), &two), None);
+        // Nobody says a zone.
+        assert_eq!(out_of_place("", &followers(&["n1", "n2"]), &zoned(&[("n1", ""), ("n2", ""), ("n3", "")])), None);
+        // A copy is moved for its zone only into more zones: not to
+        // another server of a zone the copies are in, as when the
+        // server of the missing zone takes no connection.
+        assert!(in_more_zones("a", &followers(&["a2", "b1"]), &followers(&["c1", "b1"]), &nodes));
+        assert!(!in_more_zones("a", &followers(&["b1", "b2"]), &followers(&["b1", "a2"]), &nodes));
+        assert!(!in_more_zones("a", &followers(&["a2", "b1"]), &followers(&["a2", "b1"]), &nodes));
+    }
+
+    // R-O31. What an operator says of a record, that the one copy of
+    // its log left may take it up alone, is said of that record only:
+    // a record written after it, from its fields, does not say it.
+    #[test]
+    fn a_record_says_it_may_be_taken_up_alone_only_of_itself() {
+        let (catalog, dir) = catalog();
+        let first = Record { node: "a:1".into(), loaded: true, history: "h".into(), copies: 3, followers: vec!["b:1".into(), "c:1".into()], term: 2, ..Record::default() };
+        assert!(catalog.swap("shop--0", 0, &first).unwrap());
+        let read = catalog.read("shop--0").unwrap().unwrap();
+        assert!(!read.alone());
+        let marked = Record { epoch: read.epoch + 1, alone: read.epoch + 1, ..read.clone() };
+        assert!(catalog.swap("shop--0", read.epoch, &marked).unwrap());
+        let read = catalog.read("shop--0").unwrap().unwrap();
+        assert!(read.alone());
+        assert_eq!((read.followers.len(), read.term), (2, 2), "{read:?}");
+        let next = Record { epoch: read.epoch + 1, node: "c:1".into(), ..read.clone() };
+        assert!(catalog.swap("shop--0", read.epoch, &next).unwrap());
+        assert!(!catalog.read("shop--0").unwrap().unwrap().alone());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
