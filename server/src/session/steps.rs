@@ -40,9 +40,9 @@ use crate::shards::Sharded;
 /// How deep queries inside queries may each need steps of their own.
 const DEEPEST: u32 = 8;
 
-/// How many times a query is begun again where a shard moved, or its
-/// server went away, between two steps of it.
-const TRIES: u32 = 4;
+/// How many times a query is begun, where a shard moves, is split or is
+/// merged between two steps of it, or its server goes away.
+const TRIES: u32 = 8;
 
 // ------------------------------------------------- what names stand for
 
@@ -541,6 +541,13 @@ pub(super) fn too_much() -> DbError {
     DbError::invalid("the queries inside this one come to more rows than the server may hold for one query (DATABASE_STEPS_MB): have the outer query's own conditions leave fewer rows that ask for them, or the inner ones give fewer")
 }
 
+/// What is answered in steps: a query on its own, with its values, or
+/// a batch of them.
+enum Asked<'a> {
+    Alone(&'a Query, &'a [Value]),
+    Batch(&'a [(Request, Option<u64>)]),
+}
+
 impl Session {
     fn steps(&self, known: &Arc<Sharded>, params: &[Value], deadline: Option<Instant>) -> Steps {
         Steps {
@@ -563,36 +570,49 @@ impl Session {
     /// Answers a query that a shard cannot, for a query inside it reads
     /// rows of every shard.
     pub(super) async fn in_steps(&self, known: &Arc<Sharded>, q: &Query, params: &[Value], deadline: Option<Instant>) -> DbResult<Vec<Response>> {
-        let mut tries = 0;
-        loop {
-            let mut steps = self.steps(known, params, deadline);
-            let answer = steps.answer(q.clone(), 0).await;
-            tries += 1;
-            match answer {
-                // It only reads: begun again, on every shard.
-                Err(e) if went_away(&e) && tries < TRIES => tokio::time::sleep(Duration::from_millis(50 << tries)).await,
-                Err(e) => return Err(e),
-                Ok(set) => {
-                    steps.end();
-                    return Ok(rows(set));
-                }
-            }
-        }
+        self.until_the_map_holds(known, Asked::Alone(q, params), deadline).await
     }
 
     /// Answers a batch of queries, some of which a shard cannot: every
     /// step of every one of them finds the shards at one place in the
     /// order, as any batch of queries does (`order::moment`).
     pub(super) async fn batch_in_steps(&self, known: &Arc<Sharded>, statements: Vec<(Request, Option<u64>)>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
-        let mut tries = 0;
+        self.until_the_map_holds(known, Asked::Batch(&statements), deadline).await
+    }
+
+    /// Answers what is asked, which only reads, by the database's map:
+    /// from its first step again where a shard went away or the map
+    /// changed before its last. No step's answer is kept from one try
+    /// to the next, so none is by another map than the rest.
+    async fn until_the_map_holds(&self, known: &Arc<Sharded>, asked: Asked<'_>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        let (mut known, mut tried) = (known.clone(), 0);
         loop {
-            let answer = self.at_one_moment(known, &statements, deadline).await;
-            tries += 1;
+            let answer = match &asked {
+                Asked::Alone(q, params) => self.at_newest(&known, q, params, deadline).await,
+                Asked::Batch(statements) => self.at_one_moment(&known, statements, deadline).await,
+            };
+            tried += 1;
             match answer {
-                Err(e) if went_away(&e) && tries < TRIES => tokio::time::sleep(Duration::from_millis(50 << tries)).await,
+                Err(e) if tried < TRIES && (went_away(&e) || e.code == ErrorCode::WrongShard) => {
+                    tokio::time::sleep(Duration::from_millis(20 << tried.min(5))).await;
+                    // Shards may be split several times in a row: the
+                    // map is read anew for each try.
+                    match self.known(true).await {
+                        Ok(now) => known = now,
+                        Err(e) if went_away(&e) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 other => return other,
             }
         }
+    }
+
+    async fn at_newest(&self, known: &Arc<Sharded>, q: &Query, params: &[Value], deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        let mut steps = self.steps(known, params, deadline);
+        let set = steps.answer(q.clone(), 0).await?;
+        steps.end();
+        Ok(rows(set))
     }
 
     async fn at_one_moment(&self, known: &Arc<Sharded>, statements: &[(Request, Option<u64>)], deadline: Option<Instant>) -> DbResult<Vec<Response>> {

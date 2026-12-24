@@ -7,7 +7,8 @@ of shards where they sleep; the rest proposed.** What is built is said under
 the code has it in `DESIGN.md` ("A sharded database", "Pages in the
 archive", "Copies of a log", "Counting and grouping a whole table"),
 `OPERATIONS.md` and `PROTOCOL.md`. Section 6 says of each of its parts
-whether it is built; section 7 describes what is not built yet.
+whether it is built; section 7 says of placement, splits, merges and
+moves what is built and what is not.
 
 ## Goals
 
@@ -1039,7 +1040,9 @@ key ranges uses every core of one database as well as data split into
 
   *What a reader can count on.* Every step finds a shard at one
   version, in one reading transaction, so within a shard the inner and
-  the outer query see the same rows. Between shards it is as for any
+  the outer query see the same rows; and every step goes by one map, the
+  query begun again if a shard is split, merged or moved meanwhile.
+  Between shards it is as for any
   query outside a batch: each at its newest commit when the query first
   came to it, so a write across shards may be seen on one and not on
   another, by every step alike ("The default, outside a transaction",
@@ -1177,11 +1180,13 @@ key ranges uses every core of one database as well as data split into
 **Servers say what they carry.** The file each server keeps in the
 catalog says how many databases it has, and how many requests a second
 it answers, where that has changed by an eighth since it last said;
-under ten it says none. As first written it was also to say each
-shard's size and rate of commits, and its cores, memory and disk
-budget. Requests are what placement turned out to need, and a server's
-own count, with nothing to read from the system; the rest is not said
-until something reads it.
+under ten it says none. It also says, of each shard it has, how many
+bytes the shard holds and how many transactions a second it commits,
+where either has changed by an eighth: splits and merges read those.
+As first written it was also to say its cores, memory and disk budget.
+Requests are what placement turned out to need, and a server's own
+count, with nothing to read from the system; the rest is not said until
+something reads it.
 
 **Placement by load.** The server that answers the most requests, where
 that is a tenth more than the servers do on average, gives the one
@@ -1202,24 +1207,34 @@ measure, room is how far a server is below the average, which is what
 is built. A shard's primary and followers are on different servers, in
 three zones where the cluster has servers in three (section 4).
 
-**Moving a shard.** As built, a shard that is given is let go to the
-archive and taken up by the server it is given to, as any database
-that changes servers is (section 3), which copies no page: its pages
-go to the archive while it answers; then it is held (`Database::hold`),
+**Moving a shard.** As first written, a follower was to be added on
+the server a shard moves to, and to take over as in section 4 without
+waiting for a timeout: no archive in the way. As built, a shard whose
+log other servers keep moves so (`cluster::hand_over`). The server it
+goes to is made a follower, in place of one, if it is not (section 4's
+replacement of a copy), while the shard answers; then the shard is
+held (`Database::hold`), that server is waited for until it has the
+last commit, and one write of the record gives it the shard in the next
+term, with the old server among the followers. It takes the shard up as
+a server that takes one over does, from the archive's pages and the
+log it kept, and the old one's copy goes to the archive after the
+record is written. Nothing of the log goes to the archive while writes
+wait. A shard with no copies of its log (a cluster of fewer than three
+servers, or `DATABASE_COPIES=1`) moves through the archive as any
+database does: its pages go there while it answers, then it is held,
 what was written meanwhile goes too, and the record gives it to the
 other server in the same write that frees it, so a client that greets
 the old server in between is sent on and nothing takes it up there
-again. Measured on one machine with the archive a local directory, it
-refuses writes for 24 to 42 ms (`PERFORMANCE.md`, "A server added under
-load"), where G7 asks for under a second. In an object store the
-taking up waits on six requests of the archive one after another, and
-the catalog's few, made at once where they can be: against a store
-that takes 20 ms a request, a database let go is taken up and answers
-in about a third of a second ("What a cluster costs"). A move under
-load in a store is not measured yet. As first written a follower was to
-be added on the server it moves to, which already has the log, and to
-take over as in section 4 without waiting for a timeout: no archive in
-the way, and still the way to take a move in a store under a second.
+again; 24 to 42 ms with the archive a local directory (`PERFORMANCE.md`,
+"A server added under load"). In an object store the taking up waits on
+six requests of the archive one after another, and the catalog's few,
+made at once where they can be: against a store that takes 20 ms a
+request, a database let go is taken up and answers in about a third of
+a second ("What a cluster costs"). Moved by the log, against the same
+stand-in, a shard refuses writes for 440 to 456 ms (404 to 752 ms to a
+server that kept none of its log), and through the archive for 515 to
+541 ms (`PERFORMANCE.md`, "A move by the log"). What is left is the other server taking the shard up from the
+archive's pages.
 
 **Splitting a shard.** A shard with *d* bits splits into two with
 *d* + 1, on the server that has it (`server/src/split.rs`):
@@ -1254,8 +1269,51 @@ remove the other's rows afterwards. As built the removing comes before
 it, so the time a split takes grows with the shard's size, and the time
 writes wait does not. The disk for the rows that moved is counted twice
 until each half has removed the other's. A shard splits alone, so a
-large or busy one splits without the others. Merging two shards into
-one is not built.
+large or busy one splits without the others.
+
+**Splits by themselves.** As first written, placement was to split a
+shard for its size or its rate of commits. As built, a server splits
+one where a shard of its database has been past either
+(`DATABASE_SPLIT_MB`, 1024; `DATABASE_SPLIT_COMMITS`, 5,000 a second)
+at two of its looks in a row: not that shard, but the next in the
+order `database shard` splits them in, the one of fewest bits and of
+those the lowest number, and only where the hot shard is one of the
+fewest bits. So every number below the count is a shard, and every map
+is one that every client reads already. A key's hash spreads rows over
+the shards by the keys each holds, and the shards of fewest bits hold
+twice the others' and are the first a spread load makes hot; a shard
+of more bits that is hot is so for a few keys, which no split spreads,
+and it splits nothing. A database made with one shard is so split as
+its load grows, and each split's halves may go to the servers added,
+as any shard is given. The server that has the next shard splits it,
+asked by the one whose shard is hot where they differ.
+
+**Merging two shards.** Two shards are made one as a split is undone:
+the last shard and the one it was split from, which differs from it in
+its highest bit, where both hold a quarter of `DATABASE_SPLIT_MB` or
+less and commit a quarter of `DATABASE_SPLIT_COMMITS` or less, the last
+for a minute of looks, and no sooner than a minute after the server
+that merges them saw the database's map change. Merged, they hold half
+of what splits a shard at most, which must double before it is split
+again: the margin against splitting and merging back and forth. The
+minute is a margin in time: shards just split are quiet while their
+writers wait on a split or a move of another shard, and are not merged
+back for it. Where the two are on different servers, the last is given
+to the other's first, which keeps the other there and merges them after
+a look of its own. On that server the
+merged shard is taken up from the sibling's pages as of a checkpoint,
+told it has a bit fewer, and given the last's rows, which are copied:
+the one step of a merge that grows with a shard, and a shard is merged
+only small. Both shards' commits since are given to it as a split
+gives a half the shard's, until few are left. Then, once neither has a
+transaction across shards in the order, both are held, it is given
+their last commits, and one write of the database's record is the
+merge: the map's next version, without the last shard. As first
+written, writes were to wait for only that write; as built they also
+wait for the last commits, as at a split. A client with a map from
+before the merge that asks for the shard that is gone is answered, at
+any server, that the rows are no shard's there (`WrongShard`), reads
+the map again, and goes on.
 
 **Making a database sharded where it is.** A database that is not
 sharded is made one without a dump (`database shard`, `Admin` 25 in
@@ -1285,8 +1343,9 @@ under its own history, from where `database recover` restores it under
 another name.
 
 **What stays one-way.** A sharded database does not become one that is
-not, and its shards are not merged: its rows are read out and written
-to a new database. A server of a cluster does not become a server on
+not: merged down to one shard, it is a sharded database of one shard,
+and becomes one that is not only by its rows read out and written to a
+new database. A server of a cluster does not become a server on
 its own with its directory as it is: one that stops hands its databases
 to the archive, and a server on its own started on its directory has
 none of them. A database leaves the cluster by `database recover
@@ -1553,18 +1612,28 @@ database of eight shards is given its first shard 0.1 to 5.0 s after
 it starts, answers a fifth of the rows in 9.9 to 14.7 s, which is
 G7's share within a minute, and ends with two of the eight; each of
 the two shards that move refuses writes for 24 to 42 ms, where G7
-asks under a second, and no shard moves more than once. In an object
-store a move is not measured: a shard let go and taken up answers in
-about a third of a second against a store held to 20 ms a request
-(section 7). And growing in
+asks under a second, and no shard moves more than once (measured when
+every move went through the archive, a local directory). In an object
+store held to 20 ms a request, a move refuses writes for 404 to 752 ms
+by the log and 515 to 541 ms through the archive (section 7). And growing in
 place (section 7): a server on its own joins a cluster with its
 directory as it is (R-O28), and a database of the cluster is made
 sharded where it is and its shards split (R-O29), with every answered
 commit kept, also with a server killed in the middle. Writes wait 13
 to 27 ms for the join and at most 103 to 221 ms for each split, at 10
-MB as at 1 GB (`PERFORMANCE.md`, "Growing in place"). Splits are asked
-for (`database shard`), and not made by placement for a shard's size or
-load. And routing in every client: the TypeScript, Python, Go, Java,
+MB as at 1 GB (`PERFORMANCE.md`, "Growing in place"). And shards split
+and merged by themselves (section 7; R-O34): a server says what each
+shard it has holds and commits, a shard is split past 1 GB or 5,000
+commits a second, and two small, quiet ones are merged. Measured
+(`PERFORMANCE.md`, "Shards split and merged by themselves"): a database
+made with one shard, under eight writers on one server, split to 16
+shards in 136 s, the first split 17 s after the load began; three
+servers added afterwards each answered a fifth of the rows or more
+21.8 to 22.1 s after they were added, which is G7's share within a
+minute whatever the shards a database began with; no writer waited
+more than 139 to 196 ms over the run; and two shards merged while
+written to, writes waiting at most 131 to 142 ms at 10 MB and 302 to
+326 ms at 250 MB, with every answered commit kept. And routing in every client: the TypeScript, Python, Go, Java,
 C#, Swift and C++ clients read the map as the Rust client does and send
 a statement for one shard straight to it by the same rules, each ported
 with the same cases as tests and shown against a cluster to reach that
@@ -1579,8 +1648,10 @@ each client has the Rust client's cases as tests and one against a
 cluster that shows a transaction's statements reaching their shards
 alone and committing on all of them or on none. G8 is met in every
 client (`PERFORMANCE.md`, "A transaction across shards in each
-client"). Not built: moves by a
-follower that takes over, and merging shards.
+client"). And moves by a follower that takes over (section 7; R-O35):
+measured against the stand-in store holding each request 20 ms, writes
+are refused for 440 to 456 ms, and for 515 to 541 ms through the
+archive.
 
 What the first figures say for the phases after:
 

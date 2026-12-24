@@ -519,7 +519,7 @@ errors the name of what was broken and its table.
 | 22 | Conflict | An optimistic transaction was told something that a commit made beside it has since changed. Nothing of it took effect |
 | 23 | NotPrepared | From version 3. A `Prepared` without its statement named a number the connection does not keep. Nothing was run: send it again with the statement (see "Prepared statements") |
 | 24 | Unmet | From version 3. A statement of a batch did not affect the number of rows its `expect` gave. Nothing of the batch took effect (see "Batches") |
-| 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds, or a statement that reads, changes or removes rows by a shard key another shard holds (its primary-key ranges, or those of an index that begins with the shard key, each fixing the key to one value, or a filter that gives it one value, as under "A sharded database"): the sender's shard map is older than the shard's, as after a split. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
+| 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds, or a statement that reads, changes or removes rows by a shard key another shard holds (its primary-key ranges, or those of an index that begins with the shard key, each fixing the key to one value, or a filter that gives it one value, as under "A sharded database"): the sender's shard map is older than the shard's, as after a split. Also every statement on a connection to a shard that a merge removed from the map, which any server of the cluster answers with the database's password. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
 | 26 | SeveralShards | From version 11. An exclusive transaction of a sharded database (kind 1) was sent a statement for a second shard. The statement was not run, and the transaction can only be ended: every later statement is `TransactionAborted`, `Commit` undoes it and answers the same, and nothing of it takes effect. Run it again as an optimistic one, which may span shards (see "A sharded database") |
 
 A client reads a code it does not know as `Internal` (19), which is
@@ -1496,6 +1496,14 @@ one shard to cost what it costs on any database reads the map once
 - on `WrongShard`, reads the map again and sends the statement to the
   database itself, which runs it by the map as it is now.
 
+The map changes as the cluster splits shards and merges them by
+itself. A merge removes the last shard: a connection to its name is
+still answered, by any server, with the same password, and refuses each
+statement with `WrongShard`, so a client that keeps the rule above
+goes on with no rule of its own for it. Begin, commit, rollback and
+savepoints are answered there, so that a transaction is refused at its
+first statement.
+
 A value given for a column of the shard key counts only if it is of the
 column's own type: `Int(1)` for an int column, never `Float(1.0)` or
 `Text("1")`, which the server may store as the same value and which
@@ -1549,9 +1557,12 @@ as (empty: the database's owner). A part is a `u8` tag and:
 | 3 | Roles | a `u8` and: 1 `name str, secret bytes, if_not_exists bool`; 2 `name str, if_exists bool`; 3 `name str, secret bytes`; 4 grant and 5 revoke `role str, table opt(str), rights u8` |
 | 4 | Sealed | `ticket bytes`: the requests a transaction left on this shard by `Seal` |
 | 5 | Reads | nothing: the entry is a place a batch of queries reads the shards at, and its part of each shard is sent with `Read` alone |
+| 6 | Of | `bits u8, part bytes`: the part (any of the others), for a shard that holds the keys of `bits` low bits of its number by the sender's map. A shard that holds another number of bits answers `No` with `WrongShard` at step 0: it was split, or merged, since the map was read |
 
 `Read` carries a shard its part of such a batch: a part of tag 1, of
-queries, which the shard answers from a version at the place of the
+queries, alone or in a part of tag 6 (a shard that holds another number
+of bits answers `No` with `WrongShard`, as to `Run`), which the shard
+answers from a version at the place of the
 entry at `position`. A version is at that place when the shard has run
 `prev`, the last entry before it that touched the shard, every entry
 before `position` has its outcome there, and no entry after it has

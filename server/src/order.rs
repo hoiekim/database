@@ -81,6 +81,13 @@ pub(crate) enum Part {
     /// which the shard keeps under this ticket (`Shard::Seal`): run
     /// again, each must answer as it did.
     Sealed(Vec<u8>),
+    /// `part`, for the shard that holds the keys of `bits` low bits of
+    /// its number, as the map it was made by says: a shard that holds
+    /// another number of bits refuses it (`ErrorCode::WrongShard`). A
+    /// statement for every shard, sent by a map from before a split, is
+    /// so refused by the shard that was split, rather than run on half
+    /// of the rows it was for; its sender reads the map again.
+    Of { bits: u8, part: Box<Part> },
     /// Nothing to run: the entry is a place in the order that queries
     /// read the shard at (`moment`). What they ask is sent with
     /// `Shard::Read`, and is not kept in the order.
@@ -138,6 +145,11 @@ impl Part {
             Part::Sealed(ticket) => {
                 w.u8(4);
                 w.bytes(ticket);
+            }
+            Part::Of { bits, part } => {
+                w.u8(6);
+                w.u8(*bits);
+                w.bytes(&part.encode());
             }
             Part::Reads => w.u8(5),
             Part::Roles(change) => {
@@ -214,6 +226,13 @@ impl Part {
             }),
             4 => Part::Sealed(r.bytes()?.to_vec()),
             5 => Part::Reads,
+            6 => {
+                let bits = r.u8()?;
+                match Part::decode(r.bytes()?)? {
+                    Part::Of { .. } => return Err(malformed("a part for a shard of a part for a shard")),
+                    part => Part::Of { bits, part: Box::new(part) },
+                }
+            }
             _ => return Err(malformed("an unknown kind of part")),
         };
         r.finish()?;
@@ -223,7 +242,24 @@ impl Part {
     /// Whether the part changes what every statement rests on: the
     /// tables or the roles. It then runs with nothing else in flight.
     pub fn changes_all(&self) -> bool {
-        matches!(self, Part::Tables { .. } | Part::Roles(_))
+        matches!(self.inner(), Part::Tables { .. } | Part::Roles(_))
+    }
+
+    /// What the part asks, for whichever shard it is.
+    pub fn inner(&self) -> &Part {
+        match self {
+            Part::Of { part, .. } => part,
+            part => part,
+        }
+    }
+
+    /// The part for shard `shard` of a database whose shards hold `bits`
+    /// low bits each: `Of`, where the map says so.
+    pub fn of(self, bits: &[u8], shard: u32) -> Part {
+        match bits.get(shard as usize) {
+            Some(bits) => Part::Of { bits: *bits, part: Box::new(self) },
+            None => self,
+        }
     }
 }
 
@@ -361,8 +397,14 @@ impl Peers {
         let node = tokio::task::spawn_blocking(move || crate::route::placed(&catalog, &wanted, &[], &work.cluster.as_ref().unwrap().peers.recent))
             .await
             .map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?
-            .map_err(|e| DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}")))?
-            .ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("no server of the cluster can take {name:?} now")))?;
+            .map_err(|e| DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}")))?;
+        // A shard that a merge made one with its sibling is answered by
+        // any server, this one among them (`cluster::Admitted::Gone`).
+        let node = match node {
+            Some(node) => node,
+            None if crate::cluster::gone_shard(state, name).await?.is_some() => cluster.node.clone(),
+            None => return Err(DbError::new(ErrorCode::Unavailable, format!("no server of the cluster can take {name:?} now"))),
+        };
         let (host, port) = node.rsplit_once(':').and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?))).ok_or_else(|| DbError::new(ErrorCode::Internal, format!("a server of the cluster gave {node:?} as its address")))?;
         let mut config = Config::new(host, port, name, &state.config.admin_password);
         config.name = format!("server {}", cluster.node);
@@ -715,7 +757,8 @@ fn sums_met(entry: &Entry, words: &[Word]) -> DbResult<Option<(u32, u64, u64)>> 
     // By the statement's number: what it had to affect, and what it did.
     let mut sums: std::collections::BTreeMap<u32, (u64, u64)> = std::collections::BTreeMap::new();
     for ((_, _, part), word) in entry.parts.iter().zip(words) {
-        let (Part::Statements(steps), Word::Yes(answers)) = (Part::decode(part)?, word) else { continue };
+        let part = Part::decode(part)?;
+        let (Part::Statements(steps), Word::Yes(answers)) = (part.inner(), word) else { continue };
         for (step, answer) in steps.iter().zip(answers) {
             let (true, Some(expected)) = (step.summed, step.expect) else { continue };
             let affected = match answer.first() {
@@ -956,7 +999,7 @@ fn let_go(state: &Arc<State>, database: &str, position: u64) {
 fn answered(words: Vec<Word>, parts: &[(u32, Part)]) -> DbResult<Vec<Vec<Vec<Response>>>> {
     let mut answers = Vec::new();
     for (word, (_, part)) in words.into_iter().zip(parts) {
-        match (word, part) {
+        match (word, part.inner()) {
             (Word::Yes(answer), _) => answers.push(answer),
             // A shard that kept nothing of what the part answered with
             // the outcome (`Word::Committed`). A part whose statements
@@ -1087,6 +1130,11 @@ mod tests {
         for part in [statements, tables, dropped, Part::Sealed(vec![7; 16]), Part::Reads].into_iter().chain(roles.map(Part::Roles)) {
             assert_eq!(Part::decode(&part.encode()).unwrap(), part);
         }
+        // A part for a shard of so many bits: tag 6, the bits, the part.
+        let of = Part::Reads.of(&[2, 3], 1);
+        assert_eq!(of.encode(), [6, 3, 1, 5]);
+        assert_eq!(Part::decode(&of.encode()).unwrap(), of);
+        assert!(Part::decode(&[6, 3, 4, 6, 2, 1, 5]).is_err());
         assert!(Part::decode(&[9]).is_err());
         assert!(Part::decode(&[]).is_err());
         let rows = Response::Rows { set: RowSet { columns: vec!["a".into()], rows: vec![vec![Value::Int(1)]], affected: 1, total: None }, more: false };

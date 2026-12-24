@@ -1895,6 +1895,17 @@ impl Database {
         Ok(report)
     }
 
+    /// How many bytes its pages hold, free ones apart: what it holds,
+    /// wherever its pages are kept.
+    pub fn size(&self) -> u64 {
+        u64::from(self.store.file_pages()).saturating_sub(self.store.free_count() as u64) * crate::page::PAGE_SIZE as u64
+    }
+
+    /// How many transactions it has committed since it was opened.
+    pub fn commits(&self) -> u64 {
+        self.commits.load(Ordering::Relaxed)
+    }
+
     pub fn stats(&self) -> String {
         let latest = self.latest.lock().unwrap().clone();
         let archive = match self.archive_progress() {

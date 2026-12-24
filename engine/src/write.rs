@@ -111,10 +111,28 @@ pub struct Tx {
     /// that is another shard's is passed over.
     #[cfg(feature = "cluster")]
     held_only: bool,
+    /// Set while the logs of two shards are replayed into the one they
+    /// are merged into (`docs/SCALING.md`, section 7): a change to the
+    /// tables stops it, since the rows of the other shard were taken as
+    /// the tables were before.
+    #[cfg(feature = "cluster")]
+    merging: bool,
+    /// While the log of the shard merged into this one is replayed
+    /// (`replay_other`): the writes of its votes whose outcomes are yet
+    /// to come, by their positions. Only the rows of its tables split by
+    /// a key are taken: everything else this shard has of its own.
+    #[cfg(feature = "cluster")]
+    other: Option<std::collections::BTreeMap<u64, Vec<u8>>>,
 }
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Db(DbError::invalid(message))
+}
+
+/// What stops a merge of two shards that a change to the tables came to.
+#[cfg(feature = "cluster")]
+fn tables_changed() -> Error {
+    Error::db(ErrorCode::Unavailable, "the tables changed while two shards were being merged: they are merged another time")
 }
 
 fn violation(code: ErrorCode, table: &str, constraint: &str, message: String) -> Error {
@@ -433,7 +451,7 @@ fn unique_holder(ctx: &Ctx, table: &Table, i: usize, entry: &Entry, own_pk: &[u8
 
 impl Tx {
     pub fn new(writer: Writer, catalog: Catalog, now: i64) -> Tx {
-        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, keep: false, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held_only: false }
+        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, keep: false, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held_only: false, #[cfg(feature = "cluster")] merging: false, #[cfg(feature = "cluster")] other: None }
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
@@ -2156,6 +2174,100 @@ impl Tx {
         replayed
     }
 
+    /// `replay_held`, of the log of one of two shards that are merged into
+    /// this one: as a half of a split is given it, but stopped by a change
+    /// to the tables.
+    #[cfg(feature = "cluster")]
+    pub fn replay_merged(&mut self, record: &[u8]) -> Result<()> {
+        (self.held_only, self.merging) = (true, true);
+        let replayed = self.replay(record);
+        (self.held_only, self.merging) = (false, false);
+        replayed
+    }
+
+    /// Replays what the log of the shard merged into this one holds,
+    /// of the rows of its tables split by a key, and nothing else: the
+    /// tables, the roles and the reference tables are this shard's own,
+    /// and the same. A vote's writes are kept in `votes` until its
+    /// outcome, and made if it committed. Stopped by a change to the
+    /// tables.
+    #[cfg(feature = "cluster")]
+    pub fn replay_other(&mut self, record: &[u8], votes: &mut std::collections::BTreeMap<u64, Vec<u8>>) -> Result<()> {
+        self.other = Some(std::mem::take(votes));
+        self.merging = true;
+        let replayed = self.replay(record);
+        self.merging = false;
+        *votes = self.other.take().unwrap_or_default();
+        replayed
+    }
+
+    /// Whether table `name` is split by a key here: not a reference table.
+    #[cfg(feature = "cluster")]
+    fn is_split(&self, name: &str) -> Result<bool> {
+        let id = self.table(name)?.id;
+        Ok(self.catalog.shard.keys.get(&id).is_some_and(|key| *key > 0))
+    }
+
+    /// Takes into this shard up to `most` rows of the tables split by a
+    /// key that `other` holds, another shard with the same tables, from
+    /// where `from` says the last call stopped in each: what a shard
+    /// that two are merged into holds of the one it was not made from.
+    /// The counters of those tables go on from the higher of the two.
+    /// Returns how many it took; none once there are none.
+    #[cfg(feature = "cluster")]
+    pub fn take_rows(&mut self, other: &crate::db::ReadTxn, most: usize, from: &mut std::collections::HashMap<u32, Vec<u8>>) -> Result<usize> {
+        let ids: Vec<u32> = self.catalog.shard.keys.iter().filter(|(_, key)| **key > 0).map(|(id, _)| *id).collect();
+        let theirs = other.catalog();
+        let ctx = other.ctx(None);
+        let mut taken = 0;
+        for id in ids {
+            let Some(name) = self.catalog.table_by_id(id).map(|table| table.name.clone()) else { continue };
+            let mine = self.table(&name)?;
+            let Some(table) = theirs.table_by_id(id).filter(|table| table.name == name && table.cols.len() == mine.cols.len() && table.pk == mine.pk && theirs.shard.keys.get(&id) == self.catalog.shard.keys.get(&id)) else {
+                return Err(invalid(format!("table {name:?} is not the same on the two shards that are merged")));
+            };
+            let table = table.clone();
+            {
+                let t = self.table_mut(&name);
+                for (kept, given) in t.serials.iter_mut().zip(&table.serials) {
+                    *kept = (*kept).max(*given);
+                }
+            }
+            let mut rows = Vec::new();
+            {
+                let mut cursor = Cursor::new(ctx.pages, table.root);
+                match from.get(&id) {
+                    Some(after) => cursor.seek(after)?,
+                    None => cursor.first()?,
+                }
+                let mut seen = None;
+                while let (Some(pk), Some(value)) = (cursor.key(), cursor.value()) {
+                    if taken + rows.len() >= most {
+                        break;
+                    }
+                    if from.get(&id).is_none_or(|after| pk != after.as_slice()) {
+                        let row = Row::parse(value.to_vec())?;
+                        let frame = Frame { alias: &name, table: &table, row: Some(&row) };
+                        rows.push((0..table.cols.len()).map(|i| frame_value(&ctx, &frame, i)).collect::<Result<Vec<_>>>()?);
+                    }
+                    seen = Some(pk.to_vec());
+                    cursor.next()?;
+                }
+                if let Some(seen) = seen {
+                    from.insert(id, seen);
+                }
+            }
+            for values in &rows {
+                self.apply_insert(&name, values)?;
+            }
+            taken += rows.len();
+            if taken >= most {
+                break;
+            }
+        }
+        Ok(taken)
+    }
+
     /// Whether this shard holds a row of table `name` with these values:
     /// one of a reference table it does.
     #[cfg(feature = "cluster")]
@@ -2238,7 +2350,12 @@ impl Tx {
         let mut r = Reader::new(record);
         let table_name = |tx: &Tx, id: u32| tx.catalog.table_by_id(id).map(|t| t.name.clone()).ok_or_else(|| Error::corrupt(format!("the log names table {id}, which does not exist")));
         while !r.is_empty() {
-            match r.u8().map_err(bad)? {
+            let op = r.u8().map_err(bad)?;
+            #[cfg(feature = "cluster")]
+            if self.merging && (OP_CREATE_TABLE..=OP_DROP_INDEX).contains(&op) {
+                return Err(tables_changed());
+            }
+            match op {
                 op @ (OP_INSERT | OP_INSERT_PACKED) => {
                     let name = table_name(self, r.u32().map_err(bad)?)?;
                     let n = r.count().map_err(bad)?;
@@ -2250,7 +2367,7 @@ impl Tx {
                         });
                     }
                     #[cfg(feature = "cluster")]
-                    if self.held_only && !self.holds_row(&name, &values)? {
+                    if (self.held_only && !self.holds_row(&name, &values)?) || (self.other.is_some() && !self.is_split(&name)?) {
                         continue;
                     }
                     self.apply_insert(&name, &values)?;
@@ -2264,7 +2381,7 @@ impl Tx {
                         changes.push((r.varint().map_err(bad)? as usize, codec::get_value(&mut r).map_err(bad)?));
                     }
                     #[cfg(feature = "cluster")]
-                    if self.held_only && !self.holds_pk(&name, &pk)? {
+                    if (self.held_only && !self.holds_pk(&name, &pk)?) || (self.other.is_some() && !self.is_split(&name)?) {
                         continue;
                     }
                     self.apply_update(&name, &pk, &changes)?;
@@ -2273,7 +2390,7 @@ impl Tx {
                     let name = table_name(self, r.u32().map_err(bad)?)?;
                     let pk = r.bytes().map_err(bad)?.to_vec();
                     #[cfg(feature = "cluster")]
-                    if self.held_only && !self.holds_pk(&name, &pk)? {
+                    if (self.held_only && !self.holds_pk(&name, &pk)?) || (self.other.is_some() && !self.is_split(&name)?) {
                         continue;
                     }
                     self.apply_delete(&name, &pk)?;
@@ -2301,6 +2418,10 @@ impl Tx {
                 OP_ROLE => {
                     let name = r.str().map_err(bad)?;
                     let role = if r.bool().map_err(bad)? { Some(catalog::get_role(&mut r).map_err(bad)?) } else { None };
+                    #[cfg(feature = "cluster")]
+                    if self.other.is_some() {
+                        continue;
+                    }
                     let logging = std::mem::replace(&mut self.logging, false);
                     self.set_role_entry(&name, role);
                     self.logging = logging;
@@ -2310,12 +2431,21 @@ impl Tx {
                     let position = r.varint().map_err(bad)?;
                     let settled = r.varint().map_err(bad)?;
                     let vote = crate::aside::Vote::get(&mut r).map_err(bad)?;
+                    if let Some(other) = &mut self.other {
+                        other.insert(position, vote.writes);
+                        continue;
+                    }
                     Arc::make_mut(&mut self.catalog.shard).voted(position, settled, vote);
                 }
                 #[cfg(feature = "cluster")]
                 OP_SHARD => {
+                    let merging = self.merging;
                     let shard = Arc::make_mut(&mut self.catalog.shard);
                     match r.u8().map_err(bad)? {
+                        // Merged, a shard is the one it is made, and a new
+                        // key or map is a change to the tables.
+                        1 if merging => (_, _) = (r.u32().map_err(bad)?, r.u8().map_err(bad)?),
+                        2 | 3 if merging => return Err(tables_changed()),
                         // A half of a split is the shard it is, whatever
                         // the shard it was split from said it was.
                         1 if self.held_only => (_, _) = (r.u32().map_err(bad)?, r.u8().map_err(bad)?),
@@ -2333,6 +2463,13 @@ impl Tx {
                 OP_OUTCOME => {
                     let position = r.varint().map_err(bad)?;
                     let commit = r.bool().map_err(bad)?;
+                    if let Some(other) = &mut self.other {
+                        let writes = other.remove(&position).ok_or_else(|| Error::corrupt(format!("the log of the shard being merged records the outcome of the entry at {position} of the order, which it had no vote on")))?;
+                        if commit {
+                            self.replay(&writes)?;
+                        }
+                        continue;
+                    }
                     let vote = Arc::make_mut(&mut self.catalog.shard).decide(position, commit).ok_or_else(|| Error::corrupt(format!("the log records the outcome of the entry at {position} of the order, which the shard had no vote on")))?;
                     if commit {
                         self.replay(&vote.writes)?;
