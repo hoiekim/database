@@ -2528,8 +2528,9 @@ looks in a row it was past what splits a shard (`DATABASE_SPLIT_MB`,
   to which the last is then given (`give`), to be merged there at its
   looks. There the last, which came a moment ago beside a sibling
   quiet for twelve looks, waits two looks of its own (the first counts
-  no commits), and the sibling is counted as come too, so that
-  placement does not give it away meanwhile. Nothing is merged within
+  no commits), and the sibling is counted as come too from when the
+  last begins to arrive (from a store, that can take longer than a
+  look), so that placement does not give it away meanwhile. Nothing is merged within
   `WAIT_MOST` of the database's map changing, or of the server first
   seeing it (`Growing::maps`): shards just split are quiet while their
   writers wait on another's split or move, and a merge then would undo

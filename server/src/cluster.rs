@@ -1487,8 +1487,9 @@ pub(crate) struct Growing {
     hot: HashMap<String, u32>,
     quiet: HashMap<String, u32>,
     /// For each sharded database, the version of its map at the last
-    /// look that read it, and since when this server has seen it so.
-    maps: HashMap<String, (u64, std::time::Instant)>,
+    /// look that read it, since when this server has seen it so, and
+    /// the bits of its shards by it.
+    maps: HashMap<String, (u64, std::time::Instant, Vec<u8>)>,
 }
 
 /// Whether a shard that holds `bytes` and commits `commits` a second is
@@ -1565,6 +1566,21 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
     growing.hot.retain(|name, _| figures.iter().any(|said| said.name == *name));
     growing.quiet.retain(|name, _| figures.iter().any(|said| said.name == *name));
     growing.maps.retain(|database, _| figures.iter().any(|said| database_engine::engine::sharded_of(&said.name) == Some(database.as_str())));
+    // A last shard given here to be merged, arriving or come a moment
+    // ago, beside its sibling: the sibling stays here meanwhile, which
+    // placement would otherwise give away for this server having both.
+    // From when the last begins to arrive, which from a store can take
+    // longer than a look.
+    for (database, (_, _, bits)) in &growing.maps {
+        let Some((last, sibling, _)) = to_merge(bits) else { continue };
+        let (last, sibling) = (database_engine::engine::shard_name(database, last), database_engine::engine::shard_name(database, sibling));
+        let mut came = cluster.came.lock().unwrap();
+        let coming = cluster.is_arriving(&last) || came.get(&last).is_some_and(|at| at.elapsed() < WAIT_MOST);
+        if coming && figures.iter().any(|said| said.name == sibling) {
+            let at = came.get(&last).copied().unwrap_or_else(std::time::Instant::now);
+            came.entry(sibling).or_insert(at);
+        }
+    }
     for said in &figures {
         let (hot, quiet) = (past(said.bytes, said.commits, split_bytes, split_commits), under(said.bytes, said.commits, split_bytes, split_commits));
         *growing.hot.entry(said.name.clone()).or_default() = if hot { growing.hot.get(&said.name).copied().unwrap_or(0) + 1 } else { 0 };
@@ -1597,9 +1613,9 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
         if !record.sharded() {
             continue;
         }
-        let seen = growing.maps.entry(database.clone()).or_insert((record.map, std::time::Instant::now()));
+        let seen = growing.maps.entry(database.clone()).or_insert((record.map, std::time::Instant::now(), record.shards.clone()));
         if seen.0 != record.map {
-            *seen = (record.map, std::time::Instant::now());
+            *seen = (record.map, std::time::Instant::now(), record.shards.clone());
         }
         let settled = seen.1.elapsed() >= WAIT_MOST;
         let here: Vec<(u32, &ShardSaid)> = figures.iter().filter(|said| database_engine::engine::sharded_of(&said.name) == Some(database.as_str())).filter_map(|said| Some((number_of(&said.name)?, said))).collect();
@@ -1645,13 +1661,7 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
         // gave it here to be merged. It waits a look of its own (the
         // first counts no commits), and its sibling stays here meanwhile.
         let came = cluster.came.lock().unwrap().get(&last_said.name).copied().filter(|at| at.elapsed() < WAIT_MOST);
-        let given_to_merge = match (came, &sibling_here) {
-            (Some(at), Some(sibling)) if growing.quiet.get(sibling).is_some_and(|looks| *looks >= QUIET_LOOKS) => {
-                cluster.came.lock().unwrap().entry(sibling.clone()).or_insert(at);
-                true
-            }
-            _ => false,
-        };
+        let given_to_merge = matches!((came, &sibling_here), (Some(_), Some(sibling)) if growing.quiet.get(sibling).is_some_and(|looks| *looks >= QUIET_LOOKS));
         if !growing.quiet.get(&last_said.name).is_some_and(|looks| *looks >= if given_to_merge { 2 } else { QUIET_LOOKS }) {
             continue;
         }
