@@ -2695,6 +2695,76 @@ async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_datab
     Ok(())
 }
 
+// R-O36. The steps of one query find each shard at one version, whatever is
+// written between them; and a query answered in steps by a server that
+// kept nothing of where the shards are, or has the map from before a
+// split, is answered from the shards as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_steps_of_a_query_find_each_shard_at_one_version_wherever_it_is() -> DbResult<()> {
+    let shared = Shared::new();
+    let idle = Duration::from_secs(600);
+    let nodes = [shared.node(idle).await, shared.node(idle).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    // Both connections to one server, which answers for the database.
+    let shop = Client::connect_url(&format!("database://shop:{PASSWORD}@{}", at(&nodes[0]))).await?;
+    again(false, || shop.create_sharded_table(orders(), ["customer"])).await?;
+    let mut load = Insert::into("orders").columns(["customer", "n", "item"]);
+    for customer in 0..200i64 {
+        load = load.values([customer, 1, customer % 7]);
+    }
+    again(false, || shop.insert(load.clone())).await?;
+    // The items sold the most, and the customers of an item that has
+    // the greatest of its orders: of one version, there always are some.
+    let sold = || Query::table("orders").planned().group_by([col("item")]).select("n", count());
+    let most = || sold().having(count().eq(scalar(Query::row().each("n", list_of(sold())).select("most", max(col("n")))))).select("item", col("item"));
+    let newest = || Query::table("orders").alias("o").planned().filter(col("o.n").eq(scalar(Query::table("orders").alias("x").planned().filter(col("x.item").eq(col("o.item"))).select("most", max(col("x.n")))))).group_by([col("o.item")]).select("item", col("o.item")).order_by(col("item"));
+
+    // While rows come and go.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (shop, stop) = (Client::connect_url(&url(&router, "shop")).await?, stop.clone());
+        tokio::spawn(async move {
+            let mut n = 2i64;
+            while !stop.load(Ordering::Relaxed) {
+                for customer in 0..14i64 {
+                    shop.insert(Insert::into("orders").set("customer", customer).set("n", n).set("item", (customer + n) % 7)).await?;
+                }
+                n += 1;
+            }
+            Ok::<_, DbError>(n)
+        })
+    };
+    for _ in 0..40 {
+        assert!(!shop.query(most()).await?.is_empty(), "the most of the groups is one of them");
+        assert_eq!(column::<i64>(&shop.query(newest()).await?, "item"), (0..7).collect::<Vec<_>>(), "each item has a newest order");
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(writer.await.expect("it ran")? > 2, "it wrote");
+
+    // Every shard let go: each step finds it, or has it taken up.
+    let before = shop.query(newest()).await?.len();
+    for n in 0..2 {
+        let name = format!("shop--{n}");
+        let record = catalog.read(&name).unwrap().expect("a shard has a record");
+        let holder = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", record.node)).await?;
+        let holder = holder.admin();
+        again(false, || holder.detach(&name)).await?;
+    }
+    assert_eq!(sleeping(&catalog, "shop", 2).len(), 2, "every shard sleeps");
+    assert_eq!(shop.query(newest()).await?.len(), before);
+
+    // Split through the other server: this one has the map of two.
+    let count_of = || Query::table("orders").alias("o").planned().filter(exists(Query::table("orders").alias("x").planned().filter(col("x.item").eq(col("o.item"))))).select("n", count());
+    let all = column::<i64>(&shop.query(count_of()).await?, "n");
+    let other = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&nodes[1]))).await?;
+    other.admin().shard_database("shop", 8, &[]).await?;
+    assert_eq!(column::<i64>(&shop.query(count_of()).await?, "n"), all, "of all eight shards");
+    Ok(())
+}
+
 /// Two queries for one batch: a grouping one and a plain one.
 fn queries_of_a_batch() -> (Query, Query) {
     (Query::table("sales").planned().group_by([col("paid")]).select("paid", col("paid")).select("total", sum(col("amount"))).order_by(col("paid").asc()), Query::table("sales").planned().filter(col("customer").eq(3)).order_by(col("n").asc()).columns(["n", "amount"]))

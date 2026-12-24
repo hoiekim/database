@@ -774,13 +774,25 @@ impl Steps {
         let count = asked.len();
         for (n, (shard, request)) in asked.into_iter().enumerate() {
             let (state, name, role, kept) = (self.state.clone(), shard_name(&self.name, shard), self.role.clone(), self.open.remove(&shard));
+            let bits = self.map.bits.get(shard as usize).copied().unwrap_or_default();
             asking.spawn(async move {
                 let mut kept = match kept {
                     Some(kept) => kept,
                     None => {
                         let mut kept = state.cluster.as_ref().expect("a sharded database is in a cluster").peers.keep(&state, &name).await?;
-                        let begin = Request::Begin { kind: TxnKind::Read, lock_wait_ms: 0 };
-                        kept.ask(Request::Shard(Shard::As { role, request: Box::new(begin) }), 1).await?;
+                        let as_role = |request: Request| Request::Shard(Shard::As { role: role.clone(), request: Box::new(request) });
+                        kept.ask(as_role(Request::Begin { kind: TxnKind::Read, lock_wait_ms: 0 }), 1).await?;
+                        // A shard split since the map was read holds
+                        // some of the keys it had, and would answer for
+                        // those as if they were all. One that is split
+                        // from here on closes this connection.
+                        let holds = match kept.ask(as_role(Request::Shard(Shard::Map)), 1).await?.pop() {
+                            Some(Response::Text(text)) => text.lines().find_map(|line| line.strip_prefix("shards ")?.parse::<u8>().ok()),
+                            _ => None,
+                        };
+                        if holds != Some(bits) {
+                            return Err(DbError::new(ErrorCode::WrongShard, format!("{name:?} holds the keys of {holds:?} low bits, where the map a query was taken apart by has {bits}")));
+                        }
                         kept
                     }
                 };
