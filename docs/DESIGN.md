@@ -2479,14 +2479,78 @@ follower has what its log held, or after three seconds without one:
 its log may end with a commit nobody was answered for and no follower
 has, and a reader should not be shown what a takeover would not have.
 
-**What is not there.** A follower that is gone is not replaced, so a
-database goes on with two copies until it is back. Followers are
-chosen once, when a server takes the database up, from the servers on
-the list. The three-second wait is a field of the configuration and
-no setting. A database that is not part of a sharded one has no
-followers. After the loss of two of the three, including the primary,
-the one copy left is not used: `attach --force` restores from the
-archive alone.
+**Choosing followers** (`cluster::followers_for`). Each server says
+its zone (`DATABASE_ZONE`) on a line of its file in the catalog, after
+the lines an older build reads. Followers are chosen when a server
+takes a database up, one at a time: a server in a zone no copy is in
+yet, where there is one; of those, one the record named before, which
+holds the log; and then by address. So with three zones the three
+copies are in three, and where no server says a zone the choice is
+the one it was before zones: the old followers, then any.
+
+**Replacing a follower** (`Following::replace`). One task per server,
+begun with the first database it leads and ended with the last
+(`Following::look_after_copies`), looks every half second at when each
+follower last answered. One silent for `DATABASE_REPLACE_SECONDS` is
+replaced; so, every thirty seconds and only on a server that says its
+zone, is one that shares a zone with another copy where a server of a
+zone none of them is in is on the list (`cluster::out_of_place`), and
+only if the servers that take a connection put the copies in more zones
+than they are in (`cluster::in_more_zones`): the server of the missing
+zone may be listed and dead, and a copy is then not moved within the
+zones it has.
+Silence, and not the catalog, says a follower is lost: a killed
+server's file stays in the catalog, and one stopped in good order
+removes its file and is back a moment later. The primary then:
+
+1. reads the record, and goes on only if it still names this server,
+   this history and these followers;
+2. chooses others as above, among the servers that take a TCP
+   connection now and keep no copy of the database, since the list
+   still names the dead;
+3. sends them the log from the oldest file it has, as to any follower
+   that holds nothing of the history, while a commit waits for half of
+   the followers the record names **and** half of those it is to name
+   (`Sent::kept`, with `Sent::joining`). With one follower lost that is
+   the one left; with both lost, nothing is answered meanwhile;
+4. once every new one has the log as far as it was synced when they
+   were first sent anything, which covers every commit answered before,
+   writes the next record with the new followers (`Catalog::swap`), and
+   only then waits for them alone.
+
+Whichever record names the copies when a server would take the
+database over, every answered commit is on a majority of them: one
+answered before step 3 is on the primary and every new follower, and
+one answered during it on half of each set. A follower taking it over
+at the same moment writes the same record number, and the catalog lets
+one of the two through: if the follower's, the primary is deposed as
+in any takeover and the new copies are named by nobody; if the
+primary's, the follower finds itself named by no record and forgets
+its copy, as does a replaced follower that comes back. A primary whose
+two followers are both lost replaces both this way, since it holds
+every commit it answered; one whose new follower stops answering or
+does not catch up within two minutes gives up, says why, and tries
+again after `DATABASE_REPLACE_SECONDS` (at most thirty seconds).
+Adding a follower on a server named in advance (`replace` with `to`)
+is what a move of a part by takeover is to be built on.
+
+**The last copy** (`cluster::last_copy`, `database last-copy`). A
+follower whose primary and other follower are lost has no majority
+and never takes over on its own: its copy may lack a commit the two
+held. The command reads the catalog, tries a connection to each of a
+part's three servers, and where only one follower answers says what
+taking the part up from it loses; with `--yes` it writes the next
+record with `alone` set to that record's own number. `Record::alone`
+holds only while the two are equal, so any record written after it,
+which copies the fields, does not say it. A follower that holds the
+record's history and finds it said takes the part over without a
+promise (`Following::take_over`), asks the others still, and chooses
+new followers among the servers that answer, as a replacement does.
+
+**What is not there.** The three-second wait is a field of the
+configuration and no setting. A database that is not part of a sharded
+one has no followers. A copy is replaced once its server is silent, not
+when its disk is full or slow.
 
 ## What servers share, in an object store (`server/src/objects.rs`)
 
