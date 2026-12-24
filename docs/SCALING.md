@@ -690,8 +690,11 @@ and each shard's log holds what was done.
 shard its statements come to, as a fork there, and at its commit each
 shard **seals** its part: ends the fork without committing it and keeps
 its requests, each with a digest of its answer and with what it drew,
-under a ticket it gives the client. The client gives the tickets to a
-coordinator, which puts them in one entry. The parts were first written
+under a ticket it gave the client when the transaction began there. The
+client gives the tickets to a coordinator, which puts them in one entry,
+in the same round trip as the seals: a shard brought the entry before
+its part is sealed waits for the seal while the transaction is open on
+its connection, and votes no once it has ended unsealed. The parts were first written
 here as bytes the shard seals and the client carries, kept by the order,
 so that a new primary could run them. Kept by the shard, nothing a
 client could alter has to be trusted (the role the requests run as, what
@@ -1375,8 +1378,8 @@ costs the shard's server what it does. Their transactions are run on
 the shards as the Rust client runs them: begun on each shard a
 statement comes to, with that statement in the same round trip
 (`Shard::BeginWith`), the savepoints that stand given to a shard reached
-later, committed on one shard there or sealed on every shard at once and
-committed by the database, and run again as the Rust client's are, up to 24 runs;
+later, committed on one shard there or sealed on every shard and
+committed by the database in one round trip, and run again as the Rust client's are, up to 24 runs;
 each client has the Rust client's cases as tests and one against a
 cluster that shows a transaction's statements reaching their shards
 alone and committing on all of them or on none. G8 is met in every

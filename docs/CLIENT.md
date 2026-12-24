@@ -1167,10 +1167,14 @@ each statement of it straight to its shard, so a statement inside a
 transaction is one round trip as well. The beginning on a shard goes
 with the transaction's first statement there, in the same round trip,
 unless savepoints stand, which the shard is given first, or the
-transaction only reads. One that stayed on one shard commits there; one
-that came to several seals its part on each, all at once, and is
-committed by the server it is connected to, in one request more; a
-rollback, and a savepoint, go to every shard at once too. A shard that
+transaction only reads, when the shard is begun on its own. An
+optimistic transaction's beginning on a shard also gives it the ticket
+its part will be sealed under. One that stayed on one shard commits
+there; one that came to several seals its part on each and is committed
+by the server it is connected to, all in one round trip: the seals and
+the commit that names their tickets go at once, and a shard that is
+brought the commit first waits for its seal. A rollback, and a
+savepoint, go to every shard at once too. A shard that
 has been split since the transaction began says so, and the transaction
 conflicts, to be run again by the map as it is now. A shard whose server
 let it go since the client last used it (a move does) closed the
