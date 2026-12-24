@@ -2294,7 +2294,9 @@ names no one shard is asked of every shard. For each, the server that
 answers for the database asks the server it last found the shard on,
 if it knows one; where that server no longer has it, or it knows none,
 it reads the shard's record in the catalog. If no server has the shard
-(the record says it is not taken up), the server opens the shard's
+(the record says it is not taken up, and names no server it is given
+to: one moved by its log is named so while that server takes it over,
+and the archive has none of its last commits), the server opens the shard's
 newest pages in the archive (`layer::Pages`: its layers over its base,
 through every history it carries on) as a data file that is only read
 (`asleep::Asleep`), and runs the shard's part of the query on it with
