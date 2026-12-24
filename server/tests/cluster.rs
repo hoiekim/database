@@ -53,6 +53,11 @@ struct Shared {
     split: (u64, u64),
     /// On how many servers a part's log is kept, where there are three.
     copies: u8,
+    /// Whether a commit waits for its pages to reach the disk: not in a
+    /// test whose load must clear a rate however slow the runner's disk
+    /// (`ServerConfig::sync`): what a server answers is the same either
+    /// way, short of a crash of its machine.
+    sync: bool,
     #[cfg(feature = "objects")]
     store: common::store::Store,
 }
@@ -74,6 +79,7 @@ impl Shared {
             balance: Duration::ZERO,
             split: (0, 0),
             copies: 3,
+            sync: true,
             #[cfg(feature = "objects")]
             store: common::store::Store::new(),
         }
@@ -127,9 +133,10 @@ impl Shared {
     }
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
-        let (archive, cluster, warm, objects, lock_wait, settle_after, balance, (split_bytes, split_commits), copies) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after, self.balance, self.split, self.copies);
+        let (archive, cluster, warm, objects, lock_wait, settle_after, balance, (split_bytes, split_commits), copies, sync) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after, self.balance, self.split, self.copies, self.sync);
         TestServer::start_with(dir, move |config| {
             config.lock_wait = lock_wait.unwrap_or(config.lock_wait);
+            config.sync = sync;
             config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
@@ -2060,7 +2067,7 @@ static UNANSWERED: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 /// `writers` clients, each its own run of ids: each answered one is
 /// noted with when it was answered, and one not answered within
 /// `ANSWERED_WITHIN` in `UNANSWERED`.
-fn noting(shop: &Client, writers: usize, from: i64, stop: &Arc<AtomicBool>, answered: &Arc<Mutex<Vec<(i64, std::time::Instant)>>>, pause: Duration) -> Vec<tokio::task::JoinHandle<()>> {
+fn noting(shop: &Client, writers: usize, from: i64, stop: &Arc<AtomicBool>, answered: &Answered, pause: Duration) -> Vec<tokio::task::JoinHandle<()>> {
     (0..writers as i64)
         .map(|writer| {
             let (shop, stop, answered) = (shop.clone(), stop.clone(), answered.clone());
@@ -2101,7 +2108,7 @@ fn none_unanswered(catalog: &Catalog, ids: std::ops::Range<i64>) {
 }
 
 /// Checks that every row that was answered is in `notes`.
-async fn every_answered_row(shop: &Client, answered: &Arc<Mutex<Vec<(i64, std::time::Instant)>>>) -> DbResult<usize> {
+async fn every_answered_row(shop: &Client, answered: &Answered) -> DbResult<usize> {
     let read = again(true, || shop.query(Query::table("notes").whole().select("id", col("id"))));
     let there: BTreeSet<i64> = column::<i64>(&tokio::time::timeout(Duration::from_secs(60), read).await.expect("the rows read within a minute")?, "id").into_iter().collect();
     let answered: Vec<i64> = answered.lock().unwrap().iter().map(|(id, _)| *id).collect();
@@ -2122,8 +2129,10 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     // shards away at until the last one added has its share: it would
     // slow a test of placement's timing that ran beside it.
     let _alone = LOAD.write().await;
-    // A shard that commits 150 transactions a second is split.
+    // A shard that commits 150 transactions a second is split. The rates
+    // are of commits, not of how fast a disk takes them.
     shared.split = (0, 150);
+    shared.sync = false;
     let mut servers = vec![shared.node(Duration::ZERO).await];
     let router = shared.router().await;
     let catalog = shared.catalog();
@@ -2132,7 +2141,7 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     shop.create_sharded_table(notes(), ["id"]).await?;
     let shards = || catalog.read("shop").unwrap().map_or(0, |record| record.shards.len());
     let stop = Arc::new(AtomicBool::new(false));
-    let answered: Arc<Mutex<Vec<(i64, std::time::Instant)>>> = Arc::default();
+    let answered: Answered = Arc::default();
     // A writer at about 50 commits a second splits nothing.
     let mut writing = noting(&shop, 1, 1_000_000_000, &stop, &answered, Duration::from_millis(20));
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2250,7 +2259,7 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     // more written all the while.
     shop.insert((1..=400i64).fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]))).await?;
     let stop = Arc::new(AtomicBool::new(false));
-    let answered: Arc<Mutex<Vec<(i64, std::time::Instant)>>> = Arc::new(Mutex::new((1..=400).map(|id| (id, std::time::Instant::now())).collect()));
+    let answered: Answered = Arc::new(Mutex::new((1..=400).map(|id| (id, std::time::Instant::now())).collect()));
     let writing = noting(&shop, 2, 1_000, &stop, &answered, Duration::from_millis(5));
     let began = std::time::Instant::now();
     while catalog.read("shop").unwrap().unwrap().shards.len() > 1 {
@@ -2399,7 +2408,9 @@ async fn what_growing_by_itself_costs() -> DbResult<()> {
 async fn moved(copies: u8, latency: u64, fourth: bool) -> DbResult<(Duration, bool)> {
     use std::time::Instant;
     let mut shared = Shared::new();
-    (shared.balance, shared.copies) = (Duration::from_millis(250), copies);
+    // The writers must clear the 200 requests a second a server gives
+    // shards away at, however slow the runner's disk.
+    (shared.balance, shared.copies, shared.sync) = (Duration::from_millis(250), copies, false);
     let mut servers = vec![shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
     let router = shared.router().await;
     let catalog = shared.catalog();
