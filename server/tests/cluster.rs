@@ -4901,8 +4901,16 @@ async fn tpch_over_servers() -> DbResult<()> {
         }
     }
     h.admin().checkpoint().await?;
+    // Asked of a server that has none of the shards: its memory is what
+    // answering for the database takes, and the others' what a shard's
+    // part of a query does.
+    let (asked, port) = (TempDir::new(), free_port());
+    running.push(Process::pinned(&shared, asked.path(), port, None).await);
+    let h = Client::connect_url(&format!("database://h:{PASSWORD}@127.0.0.1:{port}")).await?;
     println!("TPC-H's tables written in {:.1} s", began.elapsed().as_secs_f64());
     let answers = dir.join("answers");
+    // None left from a run before, for the comparison to take for ours.
+    let _ = std::fs::remove_dir_all(&answers);
     std::fs::create_dir_all(&answers).unwrap();
     let german_stock = match h.query(german_parts().select("all", sum(stock_value()))).await?.iter().next().map(|row| row.values()[0].clone()) {
         Some(Value::Float(all)) => all,
@@ -4914,8 +4922,12 @@ async fn tpch_over_servers() -> DbResult<()> {
         let answer = h.query(q).await.map_err(|e| DbError::new(e.code, format!("Q{n}: {}", e.message)))?;
         let took = began.elapsed().as_secs_f64();
         write_answer(&answers.join(format!("q{n}.tsv")), &answer);
-        let more = running.iter().zip(&before).filter_map(|(server, before)| Some(server.peak()?.saturating_sub((*before)?))).max();
-        println!("Q{n}: {} rows in {took:.2} s{}", answer.len(), more.map_or(String::new(), |more| format!(", {} MB more memory at the most on a server", more >> 20)));
+        let more: Vec<Option<u64>> = running.iter().zip(&before).map(|(server, before)| Some(server.peak()?.saturating_sub((*before)?) >> 20)).collect();
+        let memory = match (more.last().copied().flatten(), more[..more.len() - 1].iter().copied().flatten().max()) {
+            (Some(asked), Some(shards)) => format!("; at its peak {asked} MB more on the server asked, {shards} MB on one with shards"),
+            _ => String::new(),
+        };
+        println!("Q{n}: {} rows in {took:.2} s{memory}", answer.len());
     }
     Ok(())
 }

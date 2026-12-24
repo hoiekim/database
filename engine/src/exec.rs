@@ -1296,6 +1296,14 @@ fn key_of(q: &Query, part: &Expr) -> Option<usize> {
     q.group_by.iter().position(|key| matches!(key, Expr::Column(..)) && key == part)
 }
 
+/// Whether a shard says how many rows it had of a group: where that
+/// tells whose word to take for a part of the query that is no key, or
+/// whether a group that is always there had any.
+#[cfg(feature = "cluster")]
+fn says_rows(q: &Query, plain: &[&Expr]) -> bool {
+    q.group_by.is_empty() || plain.iter().any(|e| key_of(q, e).is_none())
+}
+
 /// A query that groups or aggregates, as each shard of a sharded
 /// database is asked it when it reads several: the shard's groups,
 /// each with its group keys, the other parts of the query that hold no
@@ -1312,7 +1320,9 @@ pub fn asked_of_each_shard(q: &Query) -> Result<Query> {
     let item = |name: String, expr: Expr| Select { name, expr };
     each.select = q.group_by.iter().enumerate().map(|(n, e)| item(format!("key {n}"), e.clone())).collect();
     each.select.extend(plain.iter().enumerate().filter(|(_, e)| key_of(q, e).is_none()).map(|(n, e)| item(format!("part {n}"), (*e).clone())));
-    each.select.push(item("rows".to_string(), database_protocol::expr::count()));
+    if says_rows(q, &plain) {
+        each.select.push(item("rows".to_string(), database_protocol::expr::count()));
+    }
     for (n, node) in agg_nodes.iter().enumerate() {
         let Expr::Agg { func, arg, filter, distinct } = node else { unreachable!() };
         if *distinct {
@@ -1350,6 +1360,7 @@ pub fn of_shards(q: &Query, params: &[Value], now: i64, shards: Vec<RowSet>) -> 
         Some(Value::Int(n)) if n >= 0 => Ok(n as u64),
         _ => Err(Error::db(ErrorCode::Internal, "a shard answered a count that is none")),
     };
+    let says_rows = says_rows(q, &plain);
     let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
     // Each group, and whether a shard that had rows of it has said
     // what its parts without aggregates are.
@@ -1368,7 +1379,7 @@ pub fn of_shards(q: &Query, params: &[Value], now: i64, shards: Vec<RowSet>) -> 
                     None => cells.next().ok_or_else(short),
                 })
                 .collect::<Result<Vec<Value>>>()?;
-            let rows = counted(cells.next())?;
+            let rows = if says_rows { counted(cells.next())? } else { 1 };
             let key = row_key(&keys);
             let g = *index.entry(key).or_insert_with(|| {
                 groups.push((new_group(&agg_nodes, AggValues::new()), false));
