@@ -130,6 +130,10 @@ struct Fork {
     spent: Duration,
     /// How long it waits for its turn, when it needs one.
     wait: Duration,
+    /// The ticket it was given when it began on a shard, for its part
+    /// once sealed; let go of with it when it ends any other way.
+    #[cfg(feature = "cluster")]
+    reserved: Option<shard::Reservation>,
 }
 
 /// The most a fork's requests may take in memory before it is settled.
@@ -1725,6 +1729,8 @@ impl Session {
                 bytes: 0,
                 spent: Duration::ZERO,
                 wait,
+                #[cfg(feature = "cluster")]
+                reserved: None,
             })),
         };
         // A transaction that stays on the version it began at stays on

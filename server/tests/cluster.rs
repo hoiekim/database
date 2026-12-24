@@ -3120,12 +3120,16 @@ async fn a_sealed_transaction_is_committed_only_by_who_sealed_it_on_the_shard_it
 }
 
 // R-O22. A shard's begin goes with the transaction's first statement
-// there, in one round trip: answered with the time, then with the
-// statement's answer. A shard reached later begins at that time. One
-// whose statement failed, or was refused, holds a transaction all the
-// same, which can only be ended.
+// there, in one round trip, and gives the transaction the ticket its part
+// will be sealed under: answered with the time, the ticket, then the
+// statement's answer. A shard reached later begins at that time. The
+// seals can then go with the commit: a shard brought the commit before
+// its seal waits for the seal while the transaction is open there, and
+// votes no once it has ended unsealed, by a closed connection or a seal
+// that failed. One whose first statement failed, or was refused, holds a
+// transaction all the same, which can only be ended.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_shard_begins_a_transaction_with_its_first_statement() -> DbResult<()> {
+async fn a_shard_begins_a_transaction_with_its_first_statement_and_its_ticket() -> DbResult<()> {
     use database_protocol::message::{Request, Response, Shard};
     let shared = Shared::new();
     let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
@@ -3137,33 +3141,85 @@ async fn a_shard_begins_a_transaction_with_its_first_statement() -> DbResult<()>
     for id in [here, there] {
         shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
     }
-    let emptied = |id: i64| Box::new(Request::Update(Update::table("accounts").key([id]).set("balance", 0)));
+    let set = |id: i64, to: i64| Some(Box::new(Request::Update(Update::table("accounts").key([id]).set("balance", to))));
     let shard = async |n: u32| Client::connect_url(&url(&router, &format!("shop--{n}"))).await?.keep().await;
+    let balances = async || Ok::<_, DbError>(column::<i64>(&shop.query(Query::table("accounts").planned()).await?, "balance"));
+    let commit = |parts: Vec<(u32, Vec<u8>)>| {
+        let shop = shop.clone();
+        tokio::spawn(async move { shop.answers(Request::Shard(Shard::Commit { parts }), 1).await })
+    };
 
+    // The time, the ticket, the statement's answer; the later shard at
+    // the first one's time.
     let (mut first, mut second) = (shard(0).await?, shard(1).await?);
-    let answer = first.ask(Request::Shard(Shard::BeginWith { at: None, statement: emptied(here) }), 2).await?;
-    let [Response::Time(time), Response::Rows { set, .. }] = &answer[..] else { panic!("the time, then the statement's answer: {answer:?}") };
-    assert_eq!(set.affected, 1);
-    let answer = second.ask(Request::Shard(Shard::BeginWith { at: Some(*time), statement: emptied(there) }), 2).await?;
-    assert!(matches!(answer[0], Response::Time(at) if at == *time), "{answer:?}");
-    let mut parts = Vec::new();
-    for (n, mut conn) in [(0, first), (1, second)] {
-        let Some(Response::Chunk(ticket)) = conn.ask(Request::Shard(Shard::Seal), 1).await?.pop() else { panic!("a ticket") };
-        conn.settled();
-        parts.push((n, ticket));
+    let answer = first.ask(Request::Shard(Shard::BeginWith { at: None, statement: set(here, 0) }), 3).await?;
+    let [Response::Time(time), Response::Chunk(ticket), Response::Rows { set: rows, .. }] = &answer[..] else { panic!("the time, the ticket, then the statement's answer: {answer:?}") };
+    assert_eq!((ticket.len(), rows.affected), (16, 1));
+    let (time, here_ticket) = (*time, ticket.clone());
+    let answer = second.ask(Request::Shard(Shard::BeginWith { at: Some(time), statement: set(there, 0) }), 3).await?;
+    let [Response::Time(at), Response::Chunk(there_ticket), _] = &answer[..] else { panic!("{answer:?}") };
+    assert_eq!(*at, time);
+    let there_ticket = there_ticket.clone();
+    // The commit asks before either is sealed: it waits for the seals.
+    let committing = commit(vec![(0, here_ticket.clone()), (1, there_ticket.clone())]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!committing.is_finished());
+    for (conn, ticket) in [(&mut first, &here_ticket), (&mut second, &there_ticket)] {
+        // Sealed under the ticket it was given.
+        let sealed = conn.ask(Request::Shard(Shard::Seal), 1).await?;
+        assert!(matches!(&sealed[..], [Response::Chunk(sealed)] if sealed == ticket), "{sealed:?}");
     }
-    shop.answers(Request::Shard(Shard::Commit { parts }), 1).await?;
-    let balances = column::<i64>(&shop.query(Query::table("accounts").planned()).await?, "balance");
-    assert_eq!(balances, [0, 0]);
+    first.settled();
+    second.settled();
+    committing.await.unwrap()?;
+    assert_eq!(balances().await?, [0, 0]);
 
-    // A statement that fails leaves a transaction that is only ended.
+    // A connection that closes before its seal: the commit is refused at
+    // once, not after a wait, and nothing of it takes effect.
+    let (mut first, mut second) = (shard(0).await?, shard(1).await?);
+    let begun = async |conn: &mut hoie_database::Kept, at: Option<i64>, statement| -> DbResult<(i64, Vec<u8>)> {
+        let answer = conn.ask(Request::Shard(Shard::BeginWith { at, statement }), if at.is_none() { 3 } else { 2 }).await?;
+        match &answer[..] {
+            [Response::Time(time), Response::Chunk(ticket), ..] => Ok((*time, ticket.clone())),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (time, here_ticket) = begun(&mut first, None, set(here, 5)).await?;
+    // Begun with no statement, the statement after.
+    let (_, there_ticket) = begun(&mut second, Some(time), None).await?;
+    second.ask(*set(there, 5).unwrap(), 1).await?;
+    let committing = commit(vec![(0, here_ticket), (1, there_ticket)]);
+    first.ask(Request::Shard(Shard::Seal), 1).await?;
+    first.settled();
+    let started = std::time::Instant::now();
+    drop(second);
+    assert_eq!(committing.await.unwrap().unwrap_err().code, ErrorCode::Conflict);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(balances().await?, [0, 0]);
+
+    // A seal that fails ends the transaction there unsealed: the commit
+    // that names its ticket is refused.
+    let (mut first, mut second) = (shard(0).await?, shard(1).await?);
+    let (time, here_ticket) = begun(&mut first, None, set(here, 7)).await?;
+    let (_, there_ticket) = begun(&mut second, Some(time), None).await?;
+    let duplicate = Request::Insert(Insert::into("accounts").set("id", there).set("balance", 1));
+    second.ask(duplicate, 1).await.unwrap_err();
+    let committing = commit(vec![(0, here_ticket), (1, there_ticket)]);
+    first.ask(Request::Shard(Shard::Seal), 1).await?;
+    first.settled();
+    assert_eq!(second.ask(Request::Shard(Shard::Seal), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    second.settled();
+    assert_eq!(committing.await.unwrap().unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(balances().await?, [0, 0]);
+
+    // A first statement that fails leaves a transaction that is only ended.
     let mut conn = shard(0).await?;
     let duplicate = Box::new(Request::Insert(Insert::into("accounts").set("id", here).set("balance", 1)));
-    conn.ask(Request::Shard(Shard::BeginWith { at: None, statement: duplicate }), 2).await.unwrap_err();
+    conn.ask(Request::Shard(Shard::BeginWith { at: None, statement: Some(duplicate) }), 3).await.unwrap_err();
     assert_eq!(conn.ask(Request::Shard(Shard::Seal), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
     // One refused before it ran does the same.
     let mut conn = shard(0).await?;
-    let refused = conn.ask(Request::Shard(Shard::BeginWith { at: None, statement: Box::new(Request::Commit) }), 2).await.unwrap_err();
+    let refused = conn.ask(Request::Shard(Shard::BeginWith { at: None, statement: Some(Box::new(Request::Commit)) }), 3).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::InvalidRequest);
     assert!(conn.ask(Request::Shard(Shard::Begin { at: None }), 1).await.is_err());
     conn.ask(Request::Rollback, 1).await?;

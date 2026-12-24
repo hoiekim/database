@@ -1323,7 +1323,7 @@ Tag 23, then a `u8` that says what is asked:
 | 9 | Follow | `name str, term varint, history str, ask` | a server, by a server, on a connection to no database | `Chunk`: see "Copies of a log" |
 | 10 | Make | `tables list(Keys)`, as `Admin` 25 has them | a database that is not sharded, by a server | `Ok`, once it is a sharded database of one shard: see "Making a database sharded where it is" |
 | 11 | Split | `number varint, bits u8` | a shard, by a server | `Ok`, once shard `number`, of `bits` bits, is split in two, or is split already |
-| 13 | BeginWith | `at opt(zigzag), statement Request` | a shard | `Time`, as 6 answers, then what `statement` answers; or one error. From version 12 |
+| 13 | BeginWith | `at opt(zigzag), statement opt(Request)` | a shard | `Time`, as 6 answers, then `Chunk`, the ticket of 16 bytes its part will be sealed under, then what `statement` answers if there is one; or one error. From version 12 |
 
 `opt(zigzag)` is a `bool` and, when it is true, a `zigzag`. Tags 3, 4,
 5, 9, 10 and 11 are answered only on a connection that greeted with the
@@ -1333,13 +1333,24 @@ the wrong one of a database and a shard is `InvalidRequest`.
 
 `BeginWith` (13) is `Begin` and the transaction's first statement on the
 shard in one round trip, as the request `BeginWith` (20) is `Begin` and
-a first statement. `statement` is a query, an insert, an update, a
-delete or a prepared statement, written as a request without
-`timeout_ms`. Whatever the answer, the connection holds a transaction
-from then on: after an error, whether the begin, the statement or what
-it is was refused, one that can only be ended. The one exception is
-`NotPrepared`, for a prepared statement sent by its number alone that
-the connection does not keep, which is said before anything begins.
+a first statement; `opt(Request)` is a `bool` and, when it is true, a
+request. `statement` is a query, an insert, an update, a delete or a
+prepared statement, written as a request without `timeout_ms`. Whatever
+the answer, the connection holds a transaction from then on: after an
+error, whether the begin, the statement or what it is was refused, one
+that can only be ended. The one exception is `NotPrepared`, for a
+prepared statement sent by its number alone that the connection does
+not keep, which is said before anything begins.
+
+The transaction is given its ticket when it begins, and `Seal` keeps its
+part under that ticket. So the seals and the `Shard::Commit` that names
+the tickets can be sent at once: a shard that is brought the commit's
+entry before the seal of a ticket it gave waits for the seal while the
+transaction that holds the ticket is open, up to the server's lock wait
+(30 seconds). Once that transaction has ended unsealed, by a
+rollback, a seal that failed or its connection closing, the ticket names
+nothing, and the shard votes no at once: the commit is answered
+`Conflict`, and nothing of the transaction takes effect.
 
 ### The shard map
 
@@ -1430,12 +1441,14 @@ itself.
    the shard, as `Shard::BeginWith`, and an exclusive one's as
    `BeginWith`, which saves a round trip on each shard. Where savepoints
    stand, the shard is given them before the statement, so it is begun
-   on its own.
+   with none. `Shard::BeginWith` also answers the shard's ticket.
 3. To commit a transaction that came to one shard: `Commit` there.
 4. To commit an optimistic one that came to several: `Shard::Seal` on
    each, which ends the transaction there without committing it and
    answers a ticket; then `Shard::Commit` with every shard's number and
-   ticket, to the database itself. Its answer is the transaction's:
+   ticket, to the database itself. Where each shard was begun with
+   `Shard::BeginWith`, the tickets are known already, and the seals and
+   the commit go at once. Its answer is the transaction's:
    `Ok`, committed on every shard, or an error (`Conflict` when what it
    was told has changed since), committed on none.
 5. To roll back: `Rollback` on each shard.
@@ -2033,13 +2046,15 @@ e8 07                 timeout_ms: 1000
 
 A shard begun with the statement prepared as 7, sent by its number
 alone with the parameter `Int(1)`; first as the transaction's first
-shard, then as a later one, at 1,700,000,000,000,000:
+shard, then as a later one, at 1,700,000,000,000,000; and with no
+statement:
 
 ```text
-e8 07 17 0d 00                                     BeginWith, the transaction's first shard
+e8 07 17 0d 00 01                                  BeginWith, the transaction's first shard, a statement:
    13 07 00 01 03 02                                 Prepared 7, no statement, one parameter: Int(1)
-e8 07 17 0d 01 80 80 f2 81 83 89 85 06             BeginWith at 1,700,000,000,000,000
+e8 07 17 0d 01 80 80 f2 81 83 89 85 06 01          BeginWith at 1,700,000,000,000,000, a statement:
    13 07 00 01 03 02                                 the same statement
+e8 07 17 0d 00 00                                  BeginWith, no statement
 ```
 
 ## Requests of version 11, byte by byte

@@ -130,6 +130,10 @@ pub(crate) struct Across {
     time: Option<i64>,
     /// The shards it has begun on, each with the connection it holds.
     open: Vec<(u32, PooledConn)>,
+    /// The ticket each shard gave an optimistic transaction when it began
+    /// there, for its part once sealed: the seals are sent with the
+    /// commit that names them.
+    tickets: Vec<(u32, Vec<u8>)>,
     /// The savepoints that stand, the oldest first: a shard it comes to
     /// later is given them before anything else.
     savepoints: Vec<String>,
@@ -180,7 +184,7 @@ fn unexpected(what: &str) -> DbError {
 
 impl Across {
     pub(crate) fn new(whole: Arc<Pool>, shards: Arc<Shards>, kind: TxnKind, lock_wait_ms: u64) -> Across {
-        Across { whole, shards, kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), refused: false, failed: false }
+        Across { whole, shards, kind, lock_wait_ms, time: None, open: Vec::new(), tickets: Vec::new(), savepoints: Vec::new(), refused: false, failed: false }
     }
 
     /// Whether it has begun on more than one shard.
@@ -214,7 +218,7 @@ impl Across {
         }
         let pool = self.shards.pool(&self.whole, shard);
         let mut conn = pool.acquire().await?;
-        match self.begin(&mut conn).await {
+        match self.begin(shard, &mut conn, None).await {
             // The shard's server closed the connection: the shard was let
             // go there, as a move does, and the connections kept to it are
             // no good. Nothing of the transaction was on it; it is begun
@@ -224,9 +228,11 @@ impl Across {
                 drop(conn);
                 pool.clear();
                 conn = pool.acquire().await?;
-                self.begin(&mut conn).await?;
+                self.begin(shard, &mut conn, None).await?;
             }
-            begun => begun?,
+            begun => {
+                begun?;
+            }
         }
         for name in &self.savepoints {
             conn.conn().call(Request::Savepoint(name.clone())).await?;
@@ -258,53 +264,47 @@ impl Across {
         }
         let pool = self.shards.pool(&self.whole, shard);
         let mut conn = pool.acquire().await?;
-        let mut answer = self.first(&mut conn, request.clone()).await;
+        let mut answer = self.begin(shard, &mut conn, Some(request.clone())).await;
         // As in `on`: the shard was let go where the connection was
         // kept, and what was sent on it was undone with it.
         if matches!(&answer, Err(e) if e.code == ErrorCode::Connection) {
             drop(conn);
             pool.clear();
             conn = pool.acquire().await?;
-            answer = self.first(&mut conn, request).await;
+            answer = self.begin(shard, &mut conn, Some(request)).await;
         }
         if !matches!(&answer, Err(e) if e.code == ErrorCode::Connection) {
             conn.held = true;
             self.open.push((shard, conn));
         }
-        answer
+        answer?.ok_or_else(|| unexpected("a statement"))
     }
 
-    /// Sends a shard the transaction's begin and its first statement there.
-    async fn first(&mut self, conn: &mut PooledConn, statement: Box<Request>) -> DbResult<Response> {
-        match self.kind {
-            TxnKind::Optimistic => {
-                let mut answers = conn.conn().call_batch(Request::Shard(Shard::BeginWith { at: self.time, statement }), 2).await?.into_iter();
+    /// Begins the transaction on a shard's connection, with `statement`,
+    /// its first there, if there is one: what that answers is given. An
+    /// optimistic one is given the ticket its part will be sealed under.
+    async fn begin(&mut self, shard: u32, conn: &mut PooledConn, statement: Option<Box<Request>>) -> DbResult<Option<Response>> {
+        let answer = match (self.kind, statement) {
+            (TxnKind::Optimistic, statement) => {
+                let answers = if statement.is_some() { 3 } else { 2 };
+                let mut answers = conn.conn().call_batch(Request::Shard(Shard::BeginWith { at: self.time, statement }), answers).await?.into_iter();
                 match (answers.next(), answers.next()) {
-                    (Some(Response::Time(time)), Some(answer)) => {
+                    (Some(Response::Time(time)), Some(Response::Chunk(ticket))) => {
                         self.time = Some(time);
-                        Ok(answer)
+                        self.tickets.push((shard, ticket));
                     }
-                    _ => Err(unexpected("the beginning of a transaction")),
+                    _ => return Err(unexpected("the beginning of a transaction")),
                 }
+                answers.next()
             }
-            kind => conn.conn().call(Request::BeginWith { kind, lock_wait_ms: self.lock_wait_ms, statement }).await,
-        }
-    }
-
-    /// Begins the transaction on a shard's connection.
-    async fn begin(&mut self, conn: &mut PooledConn) -> DbResult<()> {
-        match self.kind {
-            TxnKind::Optimistic => match conn.conn().call(Request::Shard(Shard::Begin { at: self.time })).await? {
-                Response::Time(time) => self.time = Some(time),
+            (kind, Some(statement)) => Some(conn.conn().call(Request::BeginWith { kind, lock_wait_ms: self.lock_wait_ms, statement }).await?),
+            (kind, None) => match conn.conn().call(Request::Begin { kind, lock_wait_ms: self.lock_wait_ms }).await? {
+                Response::Ok => None,
                 _ => return Err(unexpected("the beginning of a transaction")),
             },
-            kind => match conn.conn().call(Request::Begin { kind, lock_wait_ms: self.lock_wait_ms }).await? {
-                Response::Ok => {}
-                _ => return Err(unexpected("the beginning of a transaction")),
-            },
-        }
+        };
         conn.held = true;
-        Ok(())
+        Ok(answer)
     }
 
     /// A savepoint made, gone back to or let go of: on every shard the
@@ -390,18 +390,27 @@ impl Across {
             }
             return outcome;
         }
-        // On several shards: each seals its part, all at once, and the
-        // database commits them at one place in its order, or none of
-        // them.
-        let sealed = all(open.iter_mut().map(|(_, conn)| conn.conn().call(Request::Shard(Shard::Seal)))).await;
-        let mut parts = Vec::with_capacity(open.len());
+        // On several shards: each seals its part, under the ticket it gave
+        // the transaction when it began there, and the database is asked
+        // to commit the parts, at one place in its order or none of them:
+        // all at once. A shard brought the commit before the seal waits
+        // for it.
+        let parts: Option<Vec<(u32, Vec<u8>)>> = open.iter().map(|(shard, _)| self.tickets.iter().find(|(given, _)| given == shard).cloned()).collect();
+        let Some(parts) = parts else {
+            return Err(unexpected("the beginning of a transaction"));
+        };
+        let mut whole = self.whole.acquire().await?;
+        type Asked<'a> = Pin<Box<dyn Future<Output = DbResult<Response>> + Send + 'a>>;
+        let mut asked: Vec<Asked<'_>> = open.iter_mut().map(|(_, conn)| Box::pin(conn.conn().call(Request::Shard(Shard::Seal))) as Asked<'_>).collect();
+        asked.push(Box::pin(whole.conn().call(Request::Shard(Shard::Commit { parts }))));
+        let mut answers = all(asked).await;
+        let committed = answers.pop().expect("the commit's answer");
         let mut failed = None;
         let mut unsealed = Vec::new();
-        for ((shard, conn), answer) in open.iter_mut().zip(sealed) {
+        for ((_, conn), answer) in open.iter_mut().zip(answers) {
             match answer {
-                Ok(Response::Chunk(ticket)) => {
+                Ok(Response::Chunk(_)) => {
                     conn.held = false;
-                    parts.push((*shard, ticket));
                     continue;
                 }
                 Ok(_) => failed = failed.or(Some(unexpected("the sealing of a transaction"))),
@@ -410,13 +419,12 @@ impl Across {
             unsealed.push(conn);
         }
         if let Some(e) = failed {
-            // What was sealed is never committed, and is let go of in
-            // time; what was not is rolled back.
+            // A part not sealed is not committed: the database's answer
+            // says so, and the seal's says why. What was not sealed is
+            // rolled back.
             all(unsealed.into_iter().map(|conn| end(conn, Request::Rollback))).await;
             return Err(e);
         }
-        drop(open);
-        let mut conn = self.whole.acquire().await?;
-        conn.conn().call(Request::Shard(Shard::Commit { parts })).await.map(|_| ())
+        committed.map(|_| ())
     }
 }
