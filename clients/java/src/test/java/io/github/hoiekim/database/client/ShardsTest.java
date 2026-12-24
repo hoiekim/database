@@ -346,14 +346,12 @@ class ShardsTest {
             db.batch(new Batch().add(Update.table("orders").key(List.of(IN_TWO, 1)).set("n", 2))
                     .add(Query.table("items").key(List.of(1))));
             // What is for every shard, or given a key of another type, goes
-            // to the database itself; so does a transaction.
+            // to the database itself.
             db.query(Query.table("orders").planned());
             db.query(Query.table("orders").key(List.of("2", 1)));
-            db.read(tx -> tx.query(Query.table("orders").key(List.of(IN_TWO, 1))));
             assertEquals(List.of(1, 2), db.shards.reached());
         }
-        assertEquals(List.of("23 shop", "14 shop", "9 shop--2", "10 shop--1", "19 shop--1", "21 shop--2", "9 shop", "9 shop",
-                "20 shop", "5 shop"), sentOn(sent));
+        assertEquals(List.of("23 shop", "14 shop", "9 shop--2", "10 shop--1", "19 shop--1", "21 shop--2", "9 shop", "9 shop"), sentOn(sent));
     }
 
     /**

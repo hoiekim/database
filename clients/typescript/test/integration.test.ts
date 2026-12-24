@@ -52,6 +52,7 @@ import {
   list,
   max,
   moveDatabase,
+  now,
   old,
   param,
   rank,
@@ -2719,12 +2720,11 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
     assert.deepEqual(await admin.admin.listDatabases(), []);
   });
 
-  test("a statement for one shard is sent straight to it", async () => {
-    const admin = await server.admin();
-    opened.push(admin);
-    await admin.admin.createShardedDatabase("market", PASSWORD, 4);
-    // The client reaches the server through a forwarder, which counts
-    // the requests each database is sent after the greeting.
+  /**
+   * A forwarder to the server, which counts the requests each database is
+   * sent after the greeting: `count(database)`. `close` stops it.
+   */
+  async function counting(): Promise<{ port: number; count: (database: string) => number; close: () => Promise<void> }> {
     const asked = new Map<string, number>();
     const sockets = new Set<Socket>();
     const forwarder = createServer((client) => {
@@ -2759,10 +2759,27 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
       });
     });
     await new Promise<void>((resolve) => forwarder.listen(0, "127.0.0.1", resolve));
-    const count = (database: string): number => asked.get(database) ?? 0;
+    return {
+      port: (forwarder.address() as AddressInfo).port,
+      count: (database: string): number => asked.get(database) ?? 0,
+      close: async () => {
+        for (const socket of sockets) socket.destroy();
+        await new Promise((resolve) => forwarder.close(resolve));
+      },
+    };
+  }
+
+  test("a statement for one shard is sent straight to it", async () => {
+    const admin = await server.admin();
+    opened.push(admin);
+    await admin.admin.createShardedDatabase("market", PASSWORD, 4);
+    // The client reaches the server through a forwarder, which counts
+    // the requests each database is sent after the greeting.
+    const forwarder = await counting();
+    const count = forwarder.count;
     const toShards = (): number => [0, 1, 2, 3].reduce((sum, n) => sum + count(`market--${n}`), 0);
     try {
-      const db = await Client.connect({ ...server.config("market"), port: (forwarder.address() as AddressInfo).port });
+      const db = await Client.connect({ ...server.config("market"), port: forwarder.port });
       opened.push(db);
       await db.createShardedTable(new TableDef("orders").column(new ColumnDef("customer", Type.Int)).column(new ColumnDef("n", Type.Int)).column(new ColumnDef("item", Type.Int)).primaryKey(["customer", "n"]), ["customer"]);
       await db.createReferenceTable(new TableDef("items").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("price", Type.Int)).primaryKey(["id"]));
@@ -2794,9 +2811,10 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
       assert.ok(holders[2]!.includes(1) && holders[1]!.includes(2), String(holders));
 
       // A reference table is read on a shard, and so is a query whose
-      // filter gives the shard key one value, on that value's shard; a
-      // query that names no shard key, and a transaction, go to the
-      // database itself.
+      // filter gives the shard key one value, on that value's shard, and
+      // a transaction on its shard: its beginning with its statement, and
+      // its commit. A query that names no shard key goes to the database
+      // itself.
       const sent = toShards();
       assert.equal((await db.get("items", [1]))?.get("price"), 10);
       const third = `market--${holders.findIndex((held) => held.includes(3))}`;
@@ -2806,12 +2824,130 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
       assert.deepEqual([count("market"), toShards()], [whole, sent + 2]);
       assert.equal((await db.query(Query.table("orders").planned())).length, customers.length);
       await db.transaction((tx) => tx.update(Update.table("orders").key([2, 1]).set("item", 21)));
-      assert.deepEqual([count("market"), toShards()], [whole + 3, sent + 2]);
+      assert.deepEqual([count("market"), toShards()], [whole + 1, sent + 4]);
       assert.equal((await db.get("orders", [2, 1]))?.get("item"), 21);
     } finally {
-      for (const socket of sockets) socket.destroy();
-      await new Promise((resolve) => forwarder.close(resolve));
+      await forwarder.close();
     }
     await admin.admin.dropDatabase("market");
+  });
+
+  test("a transaction's statements go straight to their shards, and it commits on all of them or on none", async () => {
+    const admin = await server.admin();
+    opened.push(admin);
+    await admin.admin.createShardedDatabase("bank", PASSWORD, 4);
+    const forwarder = await counting();
+    const { count } = forwarder;
+    try {
+      const db = await Client.connect({ ...server.config("bank"), port: forwarder.port });
+      opened.push(db);
+      await db.createShardedTable(new TableDef("accounts").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("balance", Type.Int)).primaryKey(["id"]), ["id"]);
+      await db.createReferenceTable(new TableDef("items").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("price", Type.Int)).primaryKey(["id"]));
+      await db.insert(Insert.into("items").set("id", 1).set("price", 5));
+      // Accounts 1, 2 and 9 are in shards 2, 1 and 0 of the four.
+      const [here, there, elsewhere] = [1, 2, 9];
+      for (const id of [here, there, elsewhere]) await db.insert(Insert.into("accounts").set("id", id).set("balance", 100));
+      const balance = async (on: Db, id: number): Promise<number> => (await on.get("accounts", [id]))!.get("balance") as number;
+      const balances = async (): Promise<number[]> => [await balance(db, here), await balance(db, there)];
+      const asked = (): number[] => [count("bank"), count("bank--0"), count("bank--1"), count("bank--2")];
+      const since = (before: number[]): number[] => asked().map((n, at) => n - before[at]!);
+
+      // Read on two shards, written on two, committed on both. Each
+      // shard is sent its statements alone, the first with the
+      // transaction's beginning, and its seal; the database, the commit
+      // of the two.
+      let before = asked();
+      const moved = await db.transaction(async (tx) => {
+        const [from, to] = [await balance(tx, here), await balance(tx, there)];
+        const price = (await tx.get("items", [1]))!.get("price") as number;
+        await tx.update(Update.table("accounts").key([here]).set("balance", from - price));
+        await tx.update(Update.table("accounts").key([there]).set("balance", to + price));
+        // It reads its own writes on each shard, and one clock on both.
+        assert.deepEqual([await balance(tx, here), await balance(tx, there)], [95, 105]);
+        const clock = async (id: number): Promise<unknown> => (await tx.query(Query.table("accounts").key([id]).select("at", now()))).one().get("at");
+        assert.deepEqual(await clock(here), await clock(there));
+        return price;
+      });
+      // Shard 2: begin with a read, the item, an update, a read, the
+      // clock, the seal. Shard 1: begin with a read, an update, a read,
+      // the clock, the seal. The database: the commit.
+      assert.deepEqual(since(before), [1, 0, 5, 6]);
+      assert.deepEqual([moved, ...(await balances())], [5, 95, 105]);
+
+      // What it read on one shard is changed by another's commit before
+      // it commits: it conflicts as a whole, and its write on the other
+      // shard is not made.
+      let tx = await db.beginOptimistic();
+      const seen = await balance(tx, there);
+      await tx.update(Update.table("accounts").key([here]).set("balance", seen + 1000));
+      await db.update(Update.table("accounts").key([there]).set("balance", 0));
+      await code(ErrorCode.Conflict, tx.commit());
+      assert.deepEqual(await balances(), [95, 0]);
+      // Rolled back, it leaves nothing on any shard, and the database
+      // itself is asked nothing.
+      before = asked();
+      tx = await db.beginOptimistic();
+      await tx.update(Update.table("accounts").key([here]).set("balance", 1));
+      await tx.update(Update.table("accounts").key([there]).set("balance", 1));
+      await tx.rollback();
+      assert.deepEqual(since(before), [0, 0, 2, 2]);
+      assert.deepEqual(await balances(), [95, 0]);
+      // A savepoint stands on every shard it comes to, before and after.
+      tx = await db.beginOptimistic();
+      await tx.update(Update.table("accounts").key([here]).set("balance", 96));
+      await tx.savepoint("s");
+      await tx.update(Update.table("accounts").key([here]).set("balance", 1));
+      await tx.update(Update.table("accounts").key([there]).set("balance", 1));
+      await tx.rollbackTo("s");
+      await tx.update(Update.table("accounts").key([there]).set("balance", 2));
+      await tx.commit();
+      assert.deepEqual(await balances(), [96, 2]);
+
+      // On one shard it is that shard's transaction, of any kind, and
+      // the database itself hears nothing of it.
+      before = asked();
+      await db.transaction((tx) => tx.update(Update.table("accounts").key([elsewhere]).set("balance", col("balance").add(1))));
+      await db.exclusive((tx) => tx.update(Update.table("accounts").key([elsewhere]).set("balance", col("balance").add(1))));
+      assert.deepEqual(since(before), [0, 4, 0, 0]);
+      assert.equal(await balance(db, elsewhere), 102);
+      // The only writer of one shard is not the only writer of two.
+      tx = await db.begin();
+      await tx.update(Update.table("accounts").key([here]).set("balance", 7));
+      assert.match((await code(ErrorCode.SeveralShards, tx.update(Update.table("accounts").key([there]).set("balance", 7)))).message, /one shard/);
+      // Committed regardless, nothing of it takes effect.
+      await code(ErrorCode.TransactionAborted, tx.commit());
+      assert.equal(await balance(db, here), 96);
+      // A statement inside a transaction says which shard it is for.
+      tx = await db.beginOptimistic();
+      assert.match((await code(ErrorCode.InvalidRequest, tx.update(Update.table("accounts").planned().filter(col("balance").gt(0)).set("balance", 0)))).message, /names the shard key/);
+      await tx.rollback();
+      // After a statement that failed, only a rollback is left, and a
+      // commit commits nothing.
+      tx = await db.beginOptimistic();
+      await tx.update(Update.table("accounts").key([here]).set("balance", 1));
+      await tx.update(Update.table("accounts").key([there]).set("balance", 1));
+      await code(ErrorCode.UniqueViolation, tx.insert(Insert.into("accounts").set("id", there).set("balance", 1)));
+      await code(ErrorCode.TransactionAborted, tx.update(Update.table("accounts").key([here]).set("balance", 2)));
+      await code(ErrorCode.TransactionAborted, tx.commit());
+      assert.deepEqual([...(await balances()), await balance(db, elsewhere)], [96, 2, 102]);
+      // One that only reads reads each shard as it was when it came to
+      // it, and a statement of it that is refused leaves it reading.
+      tx = await db.beginRead();
+      assert.equal(await balance(tx, here), 96);
+      await db.update(Update.table("accounts").key([here]).set("balance", 97));
+      assert.equal(await balance(tx, here), 96);
+      await assert.rejects(tx.update(Update.table("accounts").key([here]).set("balance", 1)));
+      assert.equal(await balance(tx, there), 2);
+      await tx.commit();
+      // No shard was left holding the rows: the next transaction on them commits at once.
+      await db.transaction(async (tx) => {
+        await tx.update(Update.table("accounts").key([here]).set("balance", 90));
+        await tx.update(Update.table("accounts").key([there]).set("balance", 10));
+      });
+      assert.deepEqual(await balances(), [90, 10]);
+    } finally {
+      await forwarder.close();
+    }
+    await admin.admin.dropDatabase("bank");
   });
 });

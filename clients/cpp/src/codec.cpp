@@ -1347,6 +1347,10 @@ void put_admin(Writer& w, const request::Admin& admin) {
 // Which of a sharded database's requests `Shard` carries, after its tag.
 constexpr std::uint8_t SHARD_MAP = 1;
 constexpr std::uint8_t SHARD_CREATE_TABLE = 2;
+constexpr std::uint8_t SHARD_BEGIN = 6;
+constexpr std::uint8_t SHARD_SEAL = 7;
+constexpr std::uint8_t SHARD_COMMIT = 8;
+constexpr std::uint8_t SHARD_BEGIN_WITH = 13;
 
 void put_request(Writer& w, const Request& request);
 
@@ -1418,6 +1422,33 @@ void put_request(Writer& w, const Request& request) {
         void operator()(const request::Shard& r) const {
             if (std::holds_alternative<request::Shard::Map>(r.asked)) {
                 w.u8(SHARD_MAP);
+                return;
+            }
+            if (const auto* begin = std::get_if<request::Shard::Begin>(&r.asked)) {
+                w.u8(SHARD_BEGIN);
+                w.flag(begin->at.has_value());
+                if (begin->at) w.zigzag(*begin->at);
+                return;
+            }
+            if (const auto* begin = std::get_if<request::Shard::BeginWith>(&r.asked)) {
+                w.u8(SHARD_BEGIN_WITH);
+                w.flag(begin->at.has_value());
+                if (begin->at) w.zigzag(*begin->at);
+                w.flag(begin->statement != nullptr);
+                if (begin->statement) put_inner(w, begin->statement);
+                return;
+            }
+            if (std::holds_alternative<request::Shard::Seal>(r.asked)) {
+                w.u8(SHARD_SEAL);
+                return;
+            }
+            if (const auto* commit = std::get_if<request::Shard::Commit>(&r.asked)) {
+                w.u8(SHARD_COMMIT);
+                w.varint(commit->parts.size());
+                for (const auto& [shard, ticket] : commit->parts) {
+                    w.varint(shard);
+                    w.blob(ticket);
+                }
                 return;
             }
             const request::Shard::CreateTable& create = std::get<request::Shard::CreateTable>(r.asked);

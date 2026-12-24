@@ -8,7 +8,7 @@ differ, the code is right and this file has a bug.
 Three things keep them from differing:
 
 - `protocol/fixtures/vectors.json` holds 112 named messages of
-  version 11, each described in JSON and given as the bytes the Rust
+  version 12, each described in JSON and given as the bytes the Rust
   crate encodes it to. A test of that crate (`protocol/tests/vectors.rs`)
   fails when the file is no longer what the crate encodes, and another
   checks the limits this document states.
@@ -21,10 +21,10 @@ What a request *means* (what a query reads, when a transaction
 conflicts) is in `CLIENT.md`. This file says how each one is written and
 what the server answers.
 
-This document describes protocol version **11**. What a version after 2
+This document describes protocol version **12**. What a version after 2
 added is marked "from version N" where it is described; "Versions" lists
-it all in one place. The golden vectors are of version 11, and the
-clients in `clients/` greet with version 11.
+it all in one place. The golden vectors are of version 12, and the
+clients in `clients/` greet with version 12.
 
 ## The connection
 
@@ -140,7 +140,7 @@ Hello: version u32, database str, password str, client str
 
 - `version` is the protocol version the client speaks: the newest one
   whose messages it implements, both those it sends and those it reads
-  (see "Versions"). A server answers versions 2 to 11.
+  (see "Versions"). A server answers versions 2 to 12.
 - `database` is the database to use. It may be empty, with the
   administrator's password, for a connection that only administers. It
   may name a role of the database after a `/`: `shop/reader` (see
@@ -155,7 +155,7 @@ Hello: version u32, database str, password str, client str
 The server answers with a `Hello` response, and the connection is open:
 
 ```text
-Hello: version u32, server str        the server's own version, 11, whatever the client said;
+Hello: version u32, server str        the server's own version, 12, whatever the client said;
                                       and its name: "database 0.1.0"
 ```
 
@@ -1235,7 +1235,7 @@ A sharded database (`SCALING.md`) is one database to whoever connects
 to it by its name: every server of its cluster answers for it, the
 router sends a connection for it to any of them, and the requests above
 mean on it what they mean on any database, with the differences listed
-here. All of it is from version 11, of servers built with their
+here. All of it is from version 11 (`Shard::BeginWith` from 12), of servers built with their
 `cluster` feature.
 
 **What the connection is told.** The server's name in its answer to the
@@ -1321,18 +1321,40 @@ Tag 23, then a `u8` that says what is asked:
 | 4 | Decide | `position varint, commit bool` | a shard, by a server | `Ok` |
 | 5 | As | `role str, request Request` | a shard, by a server | What `request` answers |
 | 6 | Begin | `at opt(zigzag)` | a shard | `Time`: what `now()` reads in the transaction |
-| 7 | Seal | | a shard, in a transaction begun by 6 | `Chunk`: a ticket of 16 bytes |
+| 7 | Seal | | a shard, in a transaction begun by 6 or 13 | `Chunk`: a ticket of 16 bytes |
 | 8 | Commit | `parts list(shard varint, ticket bytes)` | the database | `Ok`, or the error that kept it from committing; either way the transaction has ended |
 | 9 | Follow | `name str, term varint, history str, ask` | a server, by a server, on a connection to no database | `Chunk`: see "Copies of a log" |
 | 10 | Make | `tables list(Keys)`, as `Admin` 25 has them | a database that is not sharded, by a server | `Ok`, once it is a sharded database of one shard: see "Making a database sharded where it is" |
 | 11 | Split | `number varint, bits u8` | a shard, by a server | `Ok`, once shard `number`, of `bits` bits, is split in two, or is split already |
 | 12 | Read | `position varint, prev varint, time zigzag, role str, part bytes` | a shard, by a server | `Chunk`: the shard's word, below |
+| 13 | BeginWith | `at opt(zigzag), statement opt(Request)` | a shard | `Time`, as 6 answers, then `Chunk`, the ticket of 16 bytes its part will be sealed under, then what `statement` answers if there is one; or one error. From version 12 |
 
 `opt(zigzag)` is a `bool` and, when it is true, a `zigzag`. Tags 3, 4,
 5, 9, 10, 11 and 12 are answered only on a connection that greeted with the
 administrator's password: they are what the servers of a cluster ask one
 another (see "Between the servers of a cluster"). A request asked of
 the wrong one of a database and a shard is `InvalidRequest`.
+
+`BeginWith` (13) is `Begin` and the transaction's first statement on the
+shard in one round trip, as the request `BeginWith` (20) is `Begin` and
+a first statement; `opt(Request)` is a `bool` and, when it is true, a
+request. `statement` is a query, an insert, an update, a delete or a
+prepared statement, written as a request without `timeout_ms`. Whatever
+the answer, the connection holds a transaction from then on: after an
+error, whether the begin, the statement or what it is was refused, one
+that can only be ended. The one exception is `NotPrepared`, for a
+prepared statement sent by its number alone that the connection does
+not keep, which is said before anything begins.
+
+The transaction is given its ticket when it begins, and `Seal` keeps its
+part under that ticket. So the seals and the `Shard::Commit` that names
+the tickets can be sent at once: a shard that is brought the commit's
+entry before the seal of a ticket it gave waits for the seal while the
+transaction that holds the ticket is open, up to the server's lock wait
+(30 seconds). Once that transaction has ended unsealed, by a
+rollback, a seal that failed or its connection closing, the ticket names
+nothing, and the shard votes no at once: the commit is answered
+`Conflict`, and nothing of the transaction takes effect.
 
 ### One moment across shards
 
@@ -1443,11 +1465,19 @@ itself.
 2. On each further shard: `Shard::Begin` with `at` set to that time, so
    that the clock reads the same on every shard; or `Begin`, for a
    reading one. An exclusive transaction has one shard.
+
+   An optimistic transaction's begin may go with its first statement on
+   the shard, as `Shard::BeginWith`, and an exclusive one's as
+   `BeginWith`, which saves a round trip on each shard. Where savepoints
+   stand, the shard is given them before the statement, so it is begun
+   with none. `Shard::BeginWith` also answers the shard's ticket.
 3. To commit a transaction that came to one shard: `Commit` there.
 4. To commit an optimistic one that came to several: `Shard::Seal` on
    each, which ends the transaction there without committing it and
    answers a ticket; then `Shard::Commit` with every shard's number and
-   ticket, to the database itself. Its answer is the transaction's:
+   ticket, to the database itself. Where each shard was begun with
+   `Shard::BeginWith`, the tickets are known already, and the seals and
+   the commit go at once. Its answer is the transaction's:
    `Ok`, committed on every shard, or an error (`Conflict` when what it
    was told has changed since), committed on none.
 5. To roll back: `Rollback` on each shard.
@@ -1668,9 +1698,10 @@ takes nothing away:
 | 9 | The admin requests `Hold` (21), `Attach` (22) and `Detach` (23) |
 | 10 | The index kind `Summary` (2) (see "Definitions") |
 | 11 | The admin requests `CreateSharded` (24) and `Shard` (25), and the request `Shard` (23), with what it carries (see "A sharded database") |
+| 12 | `Shard::BeginWith` (13) (see "The request `Shard`") |
 
-**What the server does today.** It speaks versions 2 to 11. It answers a
-`Hello` that names a version in that range with its own, 11, and refuses
+**What the server does today.** It speaks versions 2 to 12. It answers a
+`Hello` that names a version in that range with its own, 12, and refuses
 any other with `ProtocolMismatch`, then closes the connection. It
 answers every request it can decode in the same way whatever version
 the client greeted with, with three differences: to a client that greeted
@@ -1690,7 +1721,8 @@ those after it:
   roles 6, one that sends `Whole` or reads `way` 7, one that sends `Base`,
   `Archive` or `Recover` 8, one that sends `Hold`, `Attach` or
   `Detach` 9, one that reads a summary index's definition 10, and one
-  that sends `CreateSharded` or `Shard` 11.
+  that sends `CreateSharded` or `Shard` 11, and one that sends
+  `Shard::BeginWith` 12.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1760,6 +1792,11 @@ to an order by its name, which is a database's like any other. Only a
 client that sends statements to the shards itself is ever told
 `WrongShard`.
 
+**Version 12** adds one request a client sends to a shard,
+`Shard::BeginWith` (13), and changes nothing a client of an earlier
+version sends or reads. A server built without its `cluster` feature
+answers it `InvalidRequest`, as it does all of `Shard`.
+
 **What a client does with what it does not know:**
 
 - an error code: `Internal`, as above;
@@ -1774,7 +1811,7 @@ client that sends statements to the shards itself is ever told
 can check:
 
 ```text
-protocol_version                                the version the vectors are of: 10
+protocol_version                                the version the vectors are of: 12
 max_frame, max_nesting, ...                     the limits above
 tables                                          names and numbers: functions, error_codes,
                                                 comparisons, arithmetic, aggregates, subqueries
@@ -1794,7 +1831,7 @@ be written. The vectors cover every request and response of version 2, every kin
 of value at the edges of its range, every expression, operator, function
 and aggregate, every way into a table, every error code, a column's
 `keep_start` (version 5) and summary indexes (version 10), all at
-version 11, the version the clients in `clients/` speak. One greeting,
+version 12, the version the clients in `clients/` speak. One greeting,
 `request.hello.version_2`, is of version 2: every other message of the
 file is the same bytes in that version, but for `keep_start` and summary
 indexes, which a server never describes to such a client. The requests
@@ -1803,7 +1840,8 @@ versions 3 and 4, byte by byte" below gives an example of each request
 of those versions and of what version 7 added, and "A request of version
 6, byte by byte" one of version 6's. Version 8's three admin requests
 have no example. Version 11's requests have theirs under "Requests of
-version 11, byte by byte" and "Copies of a log".
+version 11, byte by byte" and "Copies of a log", and version 12's under
+"Requests of version 12, byte by byte".
 
 A client's tests should at least:
 
@@ -2045,6 +2083,21 @@ e8 07                 timeout_ms: 1000
 01 63                     name: "c"
 14 00 00 00 00            Expr Agg: count, not distinct, no argument, no filter
 00                    if_not_exists: false
+```
+
+## Requests of version 12, byte by byte
+
+A shard begun with the statement prepared as 7, sent by its number
+alone with the parameter `Int(1)`; first as the transaction's first
+shard, then as a later one, at 1,700,000,000,000,000; and with no
+statement:
+
+```text
+e8 07 17 0d 00 01                                  BeginWith, the transaction's first shard, a statement:
+   13 07 00 01 03 02                                 Prepared 7, no statement, one parameter: Int(1)
+e8 07 17 0d 01 80 80 f2 81 83 89 85 06 01          BeginWith at 1,700,000,000,000,000, a statement:
+   13 07 00 01 03 02                                 the same statement
+e8 07 17 0d 00 00                                  BeginWith, no statement
 ```
 
 ## Requests of version 11, byte by byte

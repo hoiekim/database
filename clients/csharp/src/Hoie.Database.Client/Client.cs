@@ -325,6 +325,9 @@ public sealed class Transaction : Db, IAsyncDisposable
 {
     private readonly SemaphoreSlim _turn = new(1, 1);
     private Lease? _lease;
+    /// <summary>In a sharded database: the transaction as it is on each shard it has come to, in place of the lease. Null once ended.</summary>
+    private Across? _across;
+    private volatile bool _spans;
     private volatile bool _conflicted;
     private volatile bool _cameToSeveralShards;
     /// <summary>How to begin it, while it has not begun on the server: its first statement takes the begin along.</summary>
@@ -341,6 +344,13 @@ public sealed class Transaction : Db, IAsyncDisposable
         _lease = lease;
         Kind = kind;
         _pending = pending;
+    }
+
+    /// <summary>A transaction of a sharded database, which has begun nowhere: it begins on each shard its statements come to.</summary>
+    internal Transaction(Across across, TxnKind kind)
+    {
+        _across = across;
+        Kind = kind;
     }
 
     /// <summary>How the transaction stands, or will stand, to the database's writers.</summary>
@@ -363,7 +373,10 @@ public sealed class Transaction : Db, IAsyncDisposable
     /// </summary>
     internal bool CameToSeveralShards => _cameToSeveralShards;
 
-    public bool Ended => Volatile.Read(ref _lease) is null;
+    /// <summary>Whether, in a sharded database, it has come to more than one shard: no run of its work can then be the only writer.</summary>
+    internal bool Spans => _spans;
+
+    public bool Ended => Volatile.Read(ref _lease) is null && Volatile.Read(ref _across) is null;
 
     private static DbException EndedAlready() => new(ErrorCode.TransactionAborted, "the transaction has already ended");
 
@@ -394,6 +407,17 @@ public sealed class Transaction : Db, IAsyncDisposable
     public override Task<Response> CallAsync(Request request, CancellationToken cancellationToken = default) =>
         InTurnAsync(async () =>
         {
+            if (_across is Across across)
+            {
+                try
+                {
+                    return await across.CallAsync(request, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _spans |= across.Spans;
+                }
+            }
             Lease lease = _lease ?? throw EndedAlready();
             (TxnKind Kind, ulong LockWaitMs)? begin = _pending;
             _pending = null;
@@ -425,6 +449,12 @@ public sealed class Transaction : Db, IAsyncDisposable
     private Task FinishAsync(Request request, CancellationToken cancellationToken) =>
         InTurnAsync(async () =>
         {
+            if (_across is Across across)
+            {
+                _across = null;
+                await across.FinishAsync(request is Request.Commit, cancellationToken).ConfigureAwait(false);
+                return true;
+            }
             Lease lease = _lease ?? throw EndedAlready();
             _lease = null;
             if (_pending is not null)
@@ -683,6 +713,11 @@ public sealed class Client : Db, IAsyncDisposable
     private async Task<Transaction> BeginWithAsync(TxnKind kind, CancellationToken cancellationToken)
     {
         Lease lease = await _pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
+        if (_pool.Sharded)
+        {
+            lease.Release();
+            return await AcrossAsync(kind, cancellationToken).ConfigureAwait(false);
+        }
         try
         {
             Ok(await lease.Conn.CallAsync(new Request.Begin(kind, Durations.Millis(Config.LockWait)), cancellationToken).ConfigureAwait(false));
@@ -704,7 +739,19 @@ public sealed class Client : Db, IAsyncDisposable
     private async Task<Transaction> BeginLaterAsync(TxnKind kind, CancellationToken cancellationToken)
     {
         Lease lease = await _pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
+        if (_pool.Sharded)
+        {
+            lease.Release();
+            return await AcrossAsync(kind, cancellationToken).ConfigureAwait(false);
+        }
         return new Transaction(lease, kind, (kind, Durations.Millis(Config.LockWait)));
+    }
+
+    /// <summary>A transaction of a sharded database, which has begun nowhere: it begins on each shard its statements come to, and on none before.</summary>
+    private async Task<Transaction> AcrossAsync(TxnKind kind, CancellationToken cancellationToken)
+    {
+        Shards shards = await _pool.ShardsAsync(cancellationToken).ConfigureAwait(false) ?? throw new DbException(ErrorCode.Internal, "the database is no longer sharded");
+        return new Transaction(new Across(_pool, shards, kind, Durations.Millis(Config.LockWait)), kind);
     }
 
     /// <summary>
@@ -764,11 +811,11 @@ public sealed class Client : Db, IAsyncDisposable
     /// whole transaction as one.)
     /// </para>
     /// <para>
-    /// On a sharded database the only writer is one shard's. A work that is
-    /// refused when run as one, because it came to a second shard
-    /// (<see cref="ErrorCode.SeveralShards"/>), is run beside the other
-    /// writers again, after each conflict, until it has had 24 runs in all:
-    /// the conflict of the last is thrown.
+    /// On a sharded database the only writer is one shard's. A work whose run
+    /// came to several shards, or that is refused when run as the only
+    /// writer because it came to a second (<see cref="ErrorCode.SeveralShards"/>),
+    /// is run beside the other writers again, after each conflict, until it
+    /// has had 24 runs in all: the conflict of the last is thrown.
     /// </para>
     /// </remarks>
     public async Task<T> TransactionAsync<T>(Func<Transaction, Task<T>> work, CancellationToken cancellationToken = default)
@@ -784,6 +831,12 @@ public sealed class Client : Db, IAsyncDisposable
         bool spans = false;
         for (int run = 0; ; run++)
         {
+            if (spans && run > 1)
+            {
+                // After the second run each waits a moment first, more each
+                // time up to 10 ms, for the commits it conflicts with to be over.
+                await Task.Delay(Math.Min(run, 10), cancellationToken).ConfigureAwait(false);
+            }
             if (!spans && (run >= Config.OptimisticRuns || (run == 0 ? first is null : _pool.Contended)))
             {
                 Transaction only = await BeginLaterAsync(TxnKind.Exclusive, cancellationToken).ConfigureAwait(false);
@@ -825,6 +878,8 @@ public sealed class Client : Db, IAsyncDisposable
                 {
                     _pool.NoteFirstRun(true, 1);
                 }
+                // One that came to several shards cannot be their only writer.
+                spans |= tx.Spans;
                 continue;
             }
             try
@@ -842,6 +897,7 @@ public sealed class Client : Db, IAsyncDisposable
                 {
                     _pool.NoteFirstRun(true, 1);
                 }
+                spans |= tx.Spans;
             }
             finally
             {

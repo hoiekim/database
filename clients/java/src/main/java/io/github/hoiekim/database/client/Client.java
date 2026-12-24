@@ -186,6 +186,10 @@ public final class Client extends Db implements AutoCloseable {
     private Transaction begin(TxnKind kind) {
         Lease lease = pool.acquire();
         long lockWaitMs = Conn.millis(config.lockWait());
+        if (pool.sharded) {
+            lease.release();
+            return across(kind);
+        }
         try {
             ok(lease.conn().call(new Request(Codec.BEGIN, kind, lockWaitMs)));
         } catch (RuntimeException | Error e) {
@@ -201,7 +205,17 @@ public final class Client extends Db implements AutoCloseable {
      * reads and holds nothing.
      */
     Transaction beginLater(TxnKind kind) {
-        return new Transaction(pool.acquire(), kind, Conn.millis(config.lockWait()), true);
+        Lease lease = pool.acquire();
+        if (pool.sharded) {
+            lease.release();
+            return across(kind);
+        }
+        return new Transaction(lease, kind, Conn.millis(config.lockWait()), true);
+    }
+
+    /** A transaction of a sharded database, which has begun nowhere: it begins on each shard its statements come to, and on none before. */
+    private Transaction across(TxnKind kind) {
+        return new Transaction(new Across(pool, shards, kind, Conn.millis(config.lockWait())), kind);
     }
 
     /**
@@ -258,11 +272,11 @@ public final class Client extends Db implements AutoCloseable {
      * eight is then run beside the others at all, which is enough to notice
      * when the conflicts are over.
      *
-     * <p>On a sharded database the only writer is one shard's, and work that
-     * comes to a second shard is refused that run
-     * ({@link ErrorCode#SEVERAL_SHARDS}). It is then run beside the others
-     * again, and again after each conflict, until it commits or has had 24
-     * runs in all: the last conflict is then thrown.
+     * <p>On a sharded database the only writer is one shard's. Work whose run
+     * came to several shards, or that, run as the only writer, comes to a
+     * second and is refused ({@link ErrorCode#SEVERAL_SHARDS}), is run beside
+     * the others again, and again after each conflict, until it commits or
+     * has had 24 runs in all: the last conflict is then thrown.
      *
      * <p>The transaction begins on the server with its first statement, not
      * when {@code work} is called: the two are sent as one request. What it
@@ -282,6 +296,16 @@ public final class Client extends Db implements AutoCloseable {
         boolean across = false;
         RuntimeException conflict = null;
         for (int run = 0; !across || run < RUNS_ACROSS; run++) {
+            if (across && run > 1) {
+                // After the second run each waits a moment first, more each
+                // time up to 10 ms, for the commits it conflicts with to be over.
+                try {
+                    Thread.sleep(Math.min(run, 10));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new DbException(ErrorCode.CONNECTION, "interrupted between runs of a transaction");
+                }
+            }
             if (!across && (run >= config.optimisticRuns() || (run == 0 ? first == 0 : pool.contended()))) {
                 Transaction alone = beginLater(TxnKind.EXCLUSIVE);
                 T value;
@@ -301,7 +325,7 @@ public final class Client extends Db implements AutoCloseable {
                 try {
                     alone.commit();
                 } catch (DbException e) {
-                    if (e.code() != ErrorCode.SEVERAL_SHARDS) {
+                    if (e.code() != ErrorCode.SEVERAL_SHARDS && !alone.cameToSeveralShards()) {
                         throw e;
                     }
                     across = true;
@@ -322,6 +346,8 @@ public final class Client extends Db implements AutoCloseable {
                 if (run == 0) {
                     pool.noteFirstRun(true, 1);
                 }
+                // One that came to several shards cannot be their only writer.
+                across |= tx.spansShards();
                 conflict = e;
                 continue;
             } catch (Error e) {
@@ -337,6 +363,7 @@ public final class Client extends Db implements AutoCloseable {
                 if (run == 0) {
                     pool.noteFirstRun(true, 1);
                 }
+                across |= tx.spansShards();
                 conflict = e;
                 continue;
             }

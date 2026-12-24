@@ -2008,6 +2008,277 @@ TEST(a_statement_for_one_shard_goes_straight_to_it) {
     own.admin().admin().drop_database("shop");
 }
 
+namespace {
+/// A TCP forwarder on a port of its own to a server's, which counts the
+/// requests each database is sent after the greeting.
+class Counter {
+public:
+    explicit Counter(std::uint16_t onward) : onward_(onward) {
+        listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof at;
+        if (listener_ < 0 || ::bind(listener_, reinterpret_cast<sockaddr*>(&at), sizeof at) != 0 || ::listen(listener_, 8) != 0 ||
+            ::getsockname(listener_, reinterpret_cast<sockaddr*>(&at), &length) != 0) {
+            check::fail("cannot listen for a forwarder");
+        }
+        port_ = ntohs(at.sin_port);
+        if (::pipe(stop_) != 0) check::fail("cannot make a forwarder's stop pipe");
+        accepting_ = std::thread([this] {
+            for (;;) {
+                pollfd fds[2] = {{listener_, POLLIN, 0}, {stop_[0], POLLIN, 0}};
+                if (::poll(fds, 2, -1) < 0 || fds[1].revents != 0) return;
+                const int client = ::accept(listener_, nullptr, nullptr);
+                if (client < 0) return;
+                const int server = ::socket(AF_INET, SOCK_STREAM, 0);
+                sockaddr_in to{};
+                to.sin_family = AF_INET;
+                to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                to.sin_port = htons(onward_);
+                if (server < 0 || ::connect(server, reinterpret_cast<sockaddr*>(&to), sizeof to) != 0) {
+                    if (server >= 0) ::close(server);
+                    ::close(client);
+                    continue;
+                }
+#ifdef SO_NOSIGPIPE
+                const int no_sigpipe = 1;
+                ::setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof no_sigpipe);
+                ::setsockopt(server, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof no_sigpipe);
+#endif
+                std::lock_guard<std::mutex> lock(mutex_);
+                pairs_.push_back({client, server});
+                carrying_.emplace_back([this, client, server] { carry(client, server); });
+            }
+        });
+    }
+    ~Counter() {
+        const char stop = 0;
+        (void)!::write(stop_[1], &stop, 1);
+        accepting_.join();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& [client, server] : pairs_) {
+                ::shutdown(client, SHUT_RDWR);
+                ::shutdown(server, SHUT_RDWR);
+            }
+        }
+        for (std::thread& t : carrying_) t.join();
+        for (const auto& [client, server] : pairs_) {
+            ::close(client);
+            ::close(server);
+        }
+        ::close(stop_[0]);
+        ::close(stop_[1]);
+        ::close(listener_);
+    }
+    Counter(const Counter&) = delete;
+    Counter& operator=(const Counter&) = delete;
+    std::uint16_t port() const { return port_; }
+
+    /// How many requests each of `databases` was sent.
+    std::vector<int> of(const std::vector<std::string>& databases) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<int> out;
+        for (const std::string& database : databases) out.push_back(asked_[database]);
+        return out;
+    }
+
+private:
+    static bool send_all(int fd, const std::uint8_t* data, std::size_t size) {
+        while (size > 0) {
+            const ssize_t sent = ::send(fd, data, size, MSG_NOSIGNAL);
+            if (sent <= 0) return false;
+            data += sent;
+            size -= static_cast<std::size_t>(sent);
+        }
+        return true;
+    }
+    static bool recv_all(int fd, std::uint8_t* data, std::size_t size) {
+        while (size > 0) {
+            const ssize_t got = ::recv(fd, data, size, 0);
+            if (got <= 0) return false;
+            data += got;
+            size -= static_cast<std::size_t>(got);
+        }
+        return true;
+    }
+    void carry(int client, int server) {
+        std::thread back([client, server] {
+            std::uint8_t buf[8192];
+            for (;;) {
+                const ssize_t got = ::recv(server, buf, sizeof buf, 0);
+                if (got <= 0 || !send_all(client, buf, static_cast<std::size_t>(got))) return;
+            }
+        });
+        std::optional<std::string> database;
+        for (;;) {
+            std::uint8_t length[4];
+            if (!recv_all(client, length, 4)) break;
+            Bytes payload(static_cast<std::size_t>(length[0]) | static_cast<std::size_t>(length[1]) << 8 | static_cast<std::size_t>(length[2]) << 16 |
+                          static_cast<std::size_t>(length[3]) << 24);
+            if (!recv_all(client, payload.data(), payload.size())) break;
+            if (!database) {
+                // The greeting: its timeout_ms, its tag, the version, then the database.
+                codec::Reader r(payload);
+                r.varint();
+                r.u8();
+                r.u32();
+                database = r.text();
+            } else {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++asked_[*database];
+            }
+            // In one piece, which a small write after another would not be
+            // until the first was answered.
+            payload.insert(payload.begin(), length, length + 4);
+            if (!send_all(server, payload.data(), payload.size())) break;
+        }
+        ::shutdown(client, SHUT_RDWR);
+        ::shutdown(server, SHUT_RDWR);
+        back.join();
+    }
+
+    std::uint16_t onward_;
+    int listener_ = -1;
+    int stop_[2] = {-1, -1};
+    std::uint16_t port_ = 0;
+    std::thread accepting_;
+    std::mutex mutex_;
+    std::vector<std::pair<int, int>> pairs_;
+    std::vector<std::thread> carrying_;
+    std::map<std::string, int> asked_;
+};
+}  // namespace
+
+// R-O22: a transaction of a sharded database is begun on each shard it
+// comes to, and its statements go straight to their shards; it commits on
+// all of them or on none.
+TEST(a_transactions_statements_go_straight_to_their_shards_and_it_commits_on_all_of_them_or_on_none) {
+    harness::need_cluster(harness::shared_server());
+    harness::Options options;
+    options.archive = harness::temp_dir();
+    options.cluster = harness::temp_dir();
+    harness::Server& own = harness::own_server("sharded transactions", options);
+    own.admin().admin().create_sharded_database("bank", PASSWORD, 4);
+    Counter forwarder(own.port());
+    Config config = own.config("bank");
+    config.port = forwarder.port();
+    Client bank = Client::connect(config);
+    bank.create_sharded_table(TableDef("accounts").column(ColumnDef("id", Type::Int)).column(ColumnDef("balance", Type::Int)).primary_key({"id"}), {"id"});
+    bank.create_reference_table(TableDef("items").column(ColumnDef("id", Type::Int)).column(ColumnDef("price", Type::Int)).primary_key({"id"}));
+    bank.insert(Insert::into("items").set("id", 1).set("price", 5));
+    // Accounts 1, 2 and 9 are in shards 2, 1 and 0 of the four.
+    const std::int64_t here = 1, there = 2, elsewhere = 9;
+    for (const std::int64_t id : {here, there, elsewhere}) bank.insert(Insert::into("accounts").set("id", id).set("balance", 100));
+    const auto balance = [](Db& db, std::int64_t id) { return db.query_one(Query::table("accounts").key({id}))["balance"].get<std::int64_t>(); };
+    const auto balances = [&] { return std::vector<std::int64_t>{balance(bank, here), balance(bank, there)}; };
+    const auto to = [](std::int64_t id, Expr value) { return Update::table("accounts").key({id}).set("balance", std::move(value)); };
+    const std::vector<std::string> databases = {"bank", "bank--0", "bank--1", "bank--2"};
+    const auto since = [&](const std::vector<int>& before) {
+        std::vector<int> now = forwarder.of(databases);
+        for (std::size_t i = 0; i < now.size(); ++i) now[i] -= before[i];
+        return now;
+    };
+
+    // Read on two shards, written on two, committed on both. Each shard is
+    // sent its statements alone, the first with the transaction's
+    // beginning, and its seal; the database, the commit of the two.
+    std::vector<int> before = forwarder.of(databases);
+    const std::int64_t moved = bank.transaction([&](Transaction& tx) {
+        const std::int64_t from = balance(tx, here), into = balance(tx, there);
+        const std::int64_t price = tx.query_one(Query::table("items").key({1}))["price"].get<std::int64_t>();
+        tx.update(to(here, Expr(from - price)));
+        tx.update(to(there, Expr(into + price)));
+        // It reads its own writes on each shard, and one clock on both.
+        CHECK(std::vector<std::int64_t>({balance(tx, here), balance(tx, there)}) == std::vector<std::int64_t>({95, 105}));
+        const auto clock = [&](std::int64_t id) { return tx.query_one(Query::table("accounts").key({id}).select("at", now()))["at"]; };
+        CHECK(clock(here) == clock(there));
+        return price;
+    });
+    // Shard 2: begin with a read, the item, an update, a read, the clock,
+    // the seal. Shard 1: begin with a read, an update, a read, the clock,
+    // the seal. The database: the commit.
+    CHECK(since(before) == std::vector<int>({1, 0, 5, 6}));
+    CHECK_EQ(moved, std::int64_t{5});
+    CHECK(balances() == std::vector<std::int64_t>({95, 105}));
+
+    // What it read on one shard is changed by another's commit before it
+    // commits: it conflicts as a whole, and its write on the other shard is
+    // not made.
+    Transaction tx = bank.begin_optimistic();
+    const std::int64_t seen = balance(tx, there);
+    tx.update(to(here, Expr(seen + 1000)));
+    bank.update(to(there, Expr(0)));
+    CODE(Conflict, tx.commit());
+    CHECK(balances() == std::vector<std::int64_t>({95, 0}));
+    // Rolled back, it leaves nothing on any shard, and the database itself
+    // is asked nothing.
+    before = forwarder.of(databases);
+    Transaction rolled = bank.begin_optimistic();
+    rolled.update(to(here, Expr(1)));
+    rolled.update(to(there, Expr(1)));
+    rolled.rollback();
+    CHECK(since(before) == std::vector<int>({0, 0, 2, 2}));
+    CHECK(balances() == std::vector<std::int64_t>({95, 0}));
+    // A savepoint stands on every shard it comes to, before and after.
+    Transaction saved = bank.begin_optimistic();
+    saved.update(to(here, Expr(96)));
+    saved.savepoint("s");
+    saved.update(to(here, Expr(1)));
+    saved.update(to(there, Expr(1)));
+    saved.rollback_to("s");
+    saved.update(to(there, Expr(2)));
+    saved.commit();
+    CHECK(balances() == std::vector<std::int64_t>({96, 2}));
+
+    // On one shard it is that shard's transaction, of any kind, and the
+    // database itself hears nothing of it.
+    before = forwarder.of(databases);
+    bank.transaction([&](Transaction& t) { t.update(to(elsewhere, col("balance") + 1)); });
+    bank.exclusive([&](Transaction& t) { t.update(to(elsewhere, col("balance") + 1)); });
+    CHECK(since(before) == std::vector<int>({0, 4, 0, 0}));
+    CHECK_EQ(balance(bank, elsewhere), std::int64_t{102});
+    // The only writer of one shard is not the only writer of two.
+    Transaction alone = bank.begin();
+    alone.update(to(here, Expr(7)));
+    CHECK(contains(CODE(SeveralShards, alone.update(to(there, Expr(7)))).message(), "one shard"));
+    // Committed regardless, nothing of it takes effect.
+    CODE(TransactionAborted, alone.commit());
+    CHECK_EQ(balance(bank, here), std::int64_t{96});
+    // A statement inside a transaction says which shard it is for.
+    Transaction keyless = bank.begin_optimistic();
+    CHECK(contains(CODE(InvalidRequest, keyless.update(Update::table("accounts").planned().filter(col("balance").gt(0)).set("balance", 0))).message(),
+                   "names the shard key"));
+    keyless.rollback();
+    // After a statement that failed, only a rollback is left, and a commit
+    // commits nothing.
+    Transaction failing = bank.begin_optimistic();
+    failing.update(to(here, Expr(1)));
+    failing.update(to(there, Expr(1)));
+    CODE(UniqueViolation, failing.insert(Insert::into("accounts").set("id", there).set("balance", 1)));
+    CODE(TransactionAborted, failing.update(to(here, Expr(2))));
+    CODE(TransactionAborted, failing.commit());
+    CHECK(std::vector<std::int64_t>({balance(bank, here), balance(bank, there), balance(bank, elsewhere)}) == std::vector<std::int64_t>({96, 2, 102}));
+    // One that only reads reads each shard as it was when it came to it,
+    // and a statement of it that is refused leaves it reading.
+    Transaction reading = bank.begin_read();
+    CHECK_EQ(balance(reading, here), std::int64_t{96});
+    bank.update(to(here, Expr(97)));
+    CHECK_EQ(balance(reading, here), std::int64_t{96});
+    CHECK_THROWS(DbError, reading.update(to(here, Expr(1))));
+    CHECK_EQ(balance(reading, there), std::int64_t{2});
+    reading.commit();
+    // No shard was left holding the rows: the next transaction on them
+    // commits at once.
+    bank.transaction([&](Transaction& t) {
+        t.update(to(here, Expr(90)));
+        t.update(to(there, Expr(10)));
+    });
+    CHECK(balances() == std::vector<std::int64_t>({90, 10}));
+    own.admin().admin().drop_database("bank");
+}
+
 // ---------------------------------------------------------------- restarts
 
 TEST(a_pooled_connection_from_before_a_restart_is_replaced) {

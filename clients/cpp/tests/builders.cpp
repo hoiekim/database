@@ -481,6 +481,30 @@ TEST(a_sharded_database_and_its_tables_come_out_as_the_protocol_writes_them) {
     });
     check::part("a reference table", [] { CHECK_EQ(encoded(rq::Shard{rq::Shard::CreateTable{items().spec(), 0, true}}), spaced(std::string("e8 07 17 02 ") + ITEMS + " 00 01")); });
     check::part("the shard map", [] { CHECK_EQ(encoded(rq::Shard{rq::Shard::Map{}}), spaced("e8 07 17 01")); });
+    // "Requests of version 11, byte by byte": the others a client sends,
+    // for a transaction across shards.
+    check::part("a transaction begun on its first shard", [] { CHECK_EQ(encoded(rq::Shard{rq::Shard::Begin{}}), spaced("e8 07 17 06 00")); });
+    check::part("and on another, at its time", [] {
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::Begin{1'700'000'000'000'000}}), spaced("e8 07 17 06 01 80 80 f2 81 83 89 85 06"));
+    });
+    check::part("its part sealed", [] { CHECK_EQ(encoded(rq::Shard{rq::Shard::Seal{}}), spaced("e8 07 17 07")); });
+    check::part("and committed by its tickets", [] {
+        Bytes first, second;
+        for (std::uint8_t b = 1; b <= 16; ++b) {
+            first.push_back(b);
+            second.push_back(static_cast<std::uint8_t>(b + 16));
+        }
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::Commit{{{0, first}, {3, second}}}}),
+                 spaced("e8 07 17 08 02 00 10 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 03 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20"));
+    });
+    // "Requests of version 12, byte by byte": a shard begun with its first
+    // statement, prepared as 7 and sent by its number alone.
+    check::part("a shard begun with its first statement", [] {
+        const codec::RequestPtr statement = codec::boxed(rq::Prepared{7, nullptr, {Value(1)}});
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{std::nullopt, statement}}), spaced("e8 07 17 0d 00 01 13 07 00 01 03 02"));
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{1'700'000'000'000'000, statement}}), spaced("e8 07 17 0d 01 80 80 f2 81 83 89 85 06 01 13 07 00 01 03 02"));
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::BeginWith{std::nullopt, nullptr}}), spaced("e8 07 17 0d 00 00"));
+    });
 }
 
 TEST(the_methods_for_a_sharded_database_send_what_the_protocol_writes) {

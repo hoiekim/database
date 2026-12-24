@@ -618,7 +618,12 @@ final class Conn {
             case Codec.DESCRIBE:
                 return Codec.R_TABLES;
             case Codec.SHARD:
-                return (Integer) request.args[0] == Codec.SHARD_MAP ? Codec.R_TEXT : Codec.R_OK;
+                return switch ((Integer) request.args[0]) {
+                    case Codec.SHARD_MAP -> Codec.R_TEXT;
+                    case Codec.SHARD_BEGIN -> Codec.R_TIME;
+                    case Codec.SHARD_SEAL -> Codec.R_CHUNK;
+                    default -> Codec.R_OK;
+                };
             case Codec.LOCK:
                 return Codec.R_FLAG;
             case Codec.NOW:
@@ -700,10 +705,54 @@ final class Conn {
         send(request, deadline);
         List<Response> answers = new ArrayList<>(statements);
         for (int i = 0; i < statements; i++) {
-            // A batch that failed is answered with its error and nothing else.
-            answers.add(answer(Codec.R_ROWS, deadline));
+            // A batch that failed is answered with its error and nothing
+            // else; a shard's beginning, with the time and the ticket first.
+            int expected = !beginsShard(request) || i > 1 ? Codec.R_ROWS : i == 0 ? Codec.R_TIME : Codec.R_CHUNK;
+            answers.add(answer(expected, deadline));
         }
         settle();
+        return answers;
+    }
+
+    /** Whether {@code request} begins a transaction on a shard with its first statement. */
+    private static boolean beginsShard(Request request) {
+        return request.kind == Codec.SHARD && (Integer) request.args[0] == Codec.SHARD_BEGIN_WITH;
+    }
+
+    /**
+     * Sends each connection its request, every one before any answer is
+     * read, then reads each answer: one request to each of several servers
+     * takes the time of the slowest, not of all. Each answer is a
+     * {@link Response}, or the {@link DbException} in its place. For
+     * requests that carry no prepared statement.
+     */
+    static List<Object> callEach(List<Conn> conns, List<Request> requests) {
+        List<Object> answers = new ArrayList<>(conns.size());
+        List<Long> deadlines = new ArrayList<>(conns.size());
+        for (int i = 0; i < conns.size(); i++) {
+            Conn conn = conns.get(i);
+            long deadline = System.nanoTime() + conn.patienceNanos;
+            deadlines.add(deadline);
+            try {
+                conn.send(requests.get(i), deadline);
+                answers.add(null);
+            } catch (DbException e) {
+                answers.add(e);
+            }
+        }
+        for (int i = 0; i < conns.size(); i++) {
+            if (answers.get(i) != null) {
+                continue;
+            }
+            Conn conn = conns.get(i);
+            try {
+                Response answer = conn.answer(answers(requests.get(i)), deadlines.get(i));
+                conn.settle();
+                answers.set(i, answer);
+            } catch (DbException e) {
+                answers.set(i, e);
+            }
+        }
         return answers;
     }
 
@@ -713,6 +762,11 @@ final class Conn {
         switch (request.kind) {
             case Codec.PREPARED -> f.accept(request);
             case Codec.BEGIN_WITH -> preparedIn((Request) request.args[2], f);
+            case Codec.SHARD -> {
+                if (beginsShard(request) && request.args[2] != null) {
+                    preparedIn((Request) request.args[2], f);
+                }
+            }
             case Codec.EXPLAIN -> preparedIn((Request) request.args[0], f);
             case Codec.BATCH -> {
                 for (Batch.Item item : (List<Batch.Item>) request.args[0]) {
@@ -739,6 +793,16 @@ final class Conn {
             });
         }
         return held;
+    }
+
+    /** Puts back what {@link #holdBack} took, the connection's note of what the server keeps unchanged. */
+    private static void restore(Request request, List<Object> held) {
+        Iterator<Object> statements = held.iterator();
+        preparedIn(request, prepared -> {
+            if (prepared.args[1] == null && statements.hasNext()) {
+                prepared.args[1] = statements.next();
+            }
+        });
     }
 
     /**
@@ -796,6 +860,8 @@ final class Conn {
                 answer = exchange(request, System.nanoTime() + patienceNanos);
             } catch (DbException e) {
                 if (held.isEmpty() || e.code() != ErrorCode.NOT_PREPARED) {
+                    // Whole again, it can be sent on another connection.
+                    restore(request, held);
                     throw e;
                 }
                 giveBack(request, held);
@@ -818,6 +884,8 @@ final class Conn {
                 answers = exchangeBatch(request, statements, System.nanoTime() + patienceNanos);
             } catch (DbException e) {
                 if (held.isEmpty() || e.code() != ErrorCode.NOT_PREPARED) {
+                    // Whole again, it can be sent on another connection.
+                    restore(request, held);
                     throw e;
                 }
                 giveBack(request, held);

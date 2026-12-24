@@ -1823,9 +1823,9 @@ class Sharded(unittest.TestCase):
         self.assertIn(2, held[1])
 
         # A reference table is read on a shard, and so is a query whose
-        # filter gives the shard key one value, on that value's shard; a
-        # query that names no shard key, and a transaction, go to the
-        # database itself.
+        # filter gives the shard key one value, on that value's shard, and
+        # a transaction on its shard. A query that names no shard key goes
+        # to the database itself.
         del asked[:]
         with mock.patch.object(connections.Pool, "acquire", noted):
             self.assertEqual(market.query_one(Query.table("items").key([1]))["price"], 10)
@@ -1834,9 +1834,162 @@ class Sharded(unittest.TestCase):
             market.transaction(lambda tx: tx.update(Update.table("orders").key([2, 1]).set("item", 21)))
         self.assertRegex(asked[0], r"^market--[0-3]$")
         third = next(n for n, customers_held in enumerate(held) if 3 in customers_held)
-        self.assertEqual(asked[1:], [f"market--{third}", "market", "market"])
+        # The transaction asks for a connection to the database, to find
+        # it sharded, and gives it back unused.
+        self.assertEqual(asked[1:], [f"market--{third}", "market", "market", "market--1"])
         self.assertEqual(market.query_one(Query.table("orders").key([2, 1]))["item"], 21)
         admin.admin.drop_database("market")
+
+    def test_a_transaction_s_statements_go_straight_to_their_shards_and_it_commits_on_all_of_them_or_on_none(self) -> None:
+        assert isinstance(server, Server)
+        if not cluster_built(server):
+            self.skipTest("the server was built without `cluster`")
+        own = Server(cluster=True)
+        self.addCleanup(own.stop)
+        admin = own.admin()
+        self.addCleanup(admin.close)
+        admin.admin.create_sharded_database("bank", PASSWORD, 4)
+        bank = Client.connect(own.config("bank"))
+        self.addCleanup(bank.close)
+        bank.create_sharded_table(TableDef("accounts").column(ColumnDef("id", Type.INT)).column(ColumnDef("balance", Type.INT)).primary_key(["id"]), ["id"])
+        bank.create_reference_table(TableDef("items").column(ColumnDef("id", Type.INT)).column(ColumnDef("price", Type.INT)).primary_key(["id"]))
+        bank.insert(Insert.into("items").set("id", 1).set("price", 5))
+        # Accounts 1, 2 and 9 are in shards 2, 1 and 0 of the four.
+        here, there, elsewhere = 1, 2, 9
+        for id_ in (here, there, elsewhere):
+            bank.insert(Insert.into("accounts").set("id", id_).set("balance", 100))
+
+        def balance(db: Db, id_: int) -> int:
+            value: int = db.query_one(Query.table("accounts").key([id_]))["balance"]
+            return value
+
+        def balances() -> Tuple[int, int]:
+            return balance(bank, here), balance(bank, there)
+
+        # Every request sent, by the database of the connection it is sent on.
+        asked: List[str] = []
+        acquire, send = connections.Pool.acquire, Conn.send
+
+        def leased(pool: connections.Pool) -> connections.Lease:
+            lease = acquire(pool)
+            lease.conn._database = pool.config.database  # type: ignore[union-attr]
+            return lease
+
+        def sent(conn: Conn, request: ast.Request, deadline: Optional[float] = None) -> None:
+            asked.append(getattr(conn, "_database", "?"))
+            send(conn, request, deadline)
+
+        def counted(work: Any) -> List[int]:
+            del asked[:]
+            with mock.patch.object(connections.Pool, "acquire", leased), mock.patch.object(Conn, "send", sent):
+                work()
+            return [asked.count(database) for database in ("bank", "bank--0", "bank--1", "bank--2")]
+
+        # Read on two shards, written on two, committed on both. Each shard
+        # is sent its statements alone, the first with the transaction's
+        # beginning, and its seal; the database, the commit of the two.
+        def move(tx: Transaction) -> int:
+            from_, to = balance(tx, here), balance(tx, there)
+            price: int = tx.query_one(Query.table("items").key([1]))["price"]
+            tx.update(Update.table("accounts").key([here]).set("balance", from_ - price))
+            tx.update(Update.table("accounts").key([there]).set("balance", to + price))
+            # It reads its own writes on each shard, and one clock on both.
+            self.assertEqual((balance(tx, here), balance(tx, there)), (95, 105))
+
+            def clock(id_: int) -> Any:
+                return tx.query_one(Query.table("accounts").key([id_]).select("at", now()))["at"]
+
+            self.assertEqual(clock(here), clock(there))
+            return price
+
+        moved: List[int] = []
+        # Shard 2: begin with a read, the item, an update, a read, the
+        # clock, the seal. Shard 1: begin with a read, an update, a read,
+        # the clock, the seal. The database: the commit.
+        self.assertEqual(counted(lambda: moved.append(bank.transaction(move))), [1, 0, 5, 6])
+        self.assertEqual((moved, balances()), ([5], (95, 105)))
+
+        # What it read on one shard is changed by another's commit before
+        # it commits: it conflicts as a whole, and its write on the other
+        # shard is not made.
+        tx = bank.begin_optimistic()
+        seen = balance(tx, there)
+        tx.update(Update.table("accounts").key([here]).set("balance", seen + 1000))
+        bank.update(Update.table("accounts").key([there]).set("balance", 0))
+        self.code(ErrorCode.CONFLICT, tx.commit)
+        self.assertEqual(balances(), (95, 0))
+
+        # Rolled back, it leaves nothing on any shard, and the database
+        # itself is asked nothing.
+        def rolled_back() -> None:
+            tx = bank.begin_optimistic()
+            tx.update(Update.table("accounts").key([here]).set("balance", 1))
+            tx.update(Update.table("accounts").key([there]).set("balance", 1))
+            tx.rollback()
+
+        self.assertEqual(counted(rolled_back), [0, 0, 2, 2])
+        self.assertEqual(balances(), (95, 0))
+        # A savepoint stands on every shard it comes to, before and after.
+        tx = bank.begin_optimistic()
+        tx.update(Update.table("accounts").key([here]).set("balance", 96))
+        tx.savepoint("s")
+        tx.update(Update.table("accounts").key([here]).set("balance", 1))
+        tx.update(Update.table("accounts").key([there]).set("balance", 1))
+        tx.rollback_to("s")
+        tx.update(Update.table("accounts").key([there]).set("balance", 2))
+        tx.commit()
+        self.assertEqual(balances(), (96, 2))
+
+        # On one shard it is that shard's transaction, of any kind, and the
+        # database itself hears nothing of it.
+        def one_shard() -> None:
+            bank.transaction(lambda tx: tx.update(Update.table("accounts").key([elsewhere]).set("balance", col("balance") + 1)))
+            bank.exclusive(lambda tx: tx.update(Update.table("accounts").key([elsewhere]).set("balance", col("balance") + 1)))
+
+        self.assertEqual(counted(one_shard), [0, 4, 0, 0])
+        self.assertEqual(balance(bank, elsewhere), 102)
+        # The only writer of one shard is not the only writer of two.
+        tx = bank.begin()
+        tx.update(Update.table("accounts").key([here]).set("balance", 7))
+        refused = self.code(ErrorCode.SEVERAL_SHARDS, tx.update, Update.table("accounts").key([there]).set("balance", 7))
+        self.assertIn("one shard", refused.message)
+        # Committed regardless, nothing of it takes effect.
+        self.code(ErrorCode.TRANSACTION_ABORTED, tx.commit)
+        self.assertEqual(balance(bank, here), 96)
+        # A statement inside a transaction says which shard it is for.
+        tx = bank.begin_optimistic()
+        refused = self.code(ErrorCode.INVALID_REQUEST, tx.update, Update.table("accounts").planned().filter(col("balance").gt(0)).set("balance", 0))
+        self.assertIn("names the shard key", refused.message)
+        tx.rollback()
+        # After a statement that failed, only a rollback is left, and a
+        # commit commits nothing.
+        tx = bank.begin_optimistic()
+        tx.update(Update.table("accounts").key([here]).set("balance", 1))
+        tx.update(Update.table("accounts").key([there]).set("balance", 1))
+        self.code(ErrorCode.UNIQUE_VIOLATION, tx.insert, Insert.into("accounts").set("id", there).set("balance", 1))
+        self.code(ErrorCode.TRANSACTION_ABORTED, tx.update, Update.table("accounts").key([here]).set("balance", 2))
+        self.code(ErrorCode.TRANSACTION_ABORTED, tx.commit)
+        self.assertEqual((*balances(), balance(bank, elsewhere)), (96, 2, 102))
+        # One that only reads reads each shard as it was when it came to
+        # it, and a statement of it that is refused leaves it reading.
+        tx = bank.begin_read()
+        self.assertEqual(balance(tx, here), 96)
+        bank.update(Update.table("accounts").key([here]).set("balance", 97))
+        self.assertEqual(balance(tx, here), 96)
+        with self.assertRaises(DbError):
+            tx.update(Update.table("accounts").key([here]).set("balance", 1))
+        self.assertEqual(balance(tx, there), 2)
+        tx.commit()
+
+        # No shard was left holding the rows: the next transaction on them
+        # commits at once.
+        def last(tx: Transaction) -> None:
+            tx.update(Update.table("accounts").key([here]).set("balance", 90))
+            tx.update(Update.table("accounts").key([there]).set("balance", 10))
+
+        bank.transaction(last)
+        self.assertEqual(balances(), (90, 10))
+        admin.admin.drop_database("bank")
 
 
 @unittest.skipIf(EMBEDDED, SERVER_ALONE)

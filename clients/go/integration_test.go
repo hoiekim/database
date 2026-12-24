@@ -6,8 +6,11 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -472,4 +476,269 @@ func TestAStatementForOneShardGoesStraightToIt(t *testing.T) {
 	if got := []any{deleted.Affected, item(1, 1), item(2, 1), item(2, 2)}; got[0] != uint64(1) || got[1] != int64(31) || got[2] != int64(32) || got[3] != nil {
 		t.Fatalf("read %v", got)
 	}
+}
+
+// counting is a forwarder to the server on port, which counts the
+// requests each database is sent after the greeting.
+type counting struct {
+	port  int
+	mu    sync.Mutex
+	asked map[string]int
+}
+
+func newCounting(t *testing.T, port int) *counting {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	t.Cleanup(func() { listener.Close() })
+	c := &counting{port: listener.Addr().(*net.TCPAddr).Port, asked: map[string]int{}}
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			upstream, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+			if err != nil {
+				client.Close()
+				continue
+			}
+			go func() {
+				defer upstream.Close()
+				io.Copy(client, upstream)
+				client.Close()
+			}()
+			go func() {
+				defer client.Close()
+				defer upstream.Close()
+				database := ""
+				for {
+					var length [4]byte
+					if _, err := io.ReadFull(client, length[:]); err != nil {
+						return
+					}
+					payload := make([]byte, binary.LittleEndian.Uint32(length[:]))
+					if _, err := io.ReadFull(client, payload); err != nil {
+						return
+					}
+					if database == "" {
+						// The greeting: its timeout_ms, its tag, the
+						// version, then the database after its length.
+						_, n := binary.Uvarint(payload)
+						size, m := binary.Uvarint(payload[n+5:])
+						database = string(payload[n+5+m : n+5+m+int(size)])
+					} else {
+						c.mu.Lock()
+						c.asked[database]++
+						c.mu.Unlock()
+					}
+					if _, err := upstream.Write(append(length[:], payload...)); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return c
+}
+
+// of is how many requests each of the databases was sent.
+func (c *counting) of(databases ...string) []int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	counts := make([]int, len(databases))
+	for i, d := range databases {
+		counts[i] = c.asked[d]
+	}
+	return counts
+}
+
+// A transaction of a sharded database is begun on each shard it comes to
+// and its statements go straight to their shards; it commits on all of
+// them or on none.
+func TestATransactionsStatementsGoStraightToTheirShardsAndItCommitsOnAllOfThemOrOnNone(t *testing.T) {
+	_, err := server(t, "").Admin(t).Admin().Hold(ctx, "nothing_here")
+	if c, _ := database.CodeOf(err); c == database.CodeInvalidRequest && strings.Contains(err.Error(), "without `cluster`") {
+		t.Skip("the server was built without `cluster`: cargo build -p hoie-database --features tls,cluster")
+	}
+	dir, err := os.MkdirTemp("", "dbgo-")
+	must(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	must(t, os.Mkdir(filepath.Join(dir, "archive"), 0o755))
+	node := databasetest.NewServerWith(t, "",
+		"DATABASE_ARCHIVE="+filepath.Join(dir, "archive"),
+		"DATABASE_CLUSTER="+filepath.Join(dir, "cluster"),
+		"DATABASE_NODE=127.0.0.1:{port}",
+		"DATABASE_IDLE_SECONDS=0")
+	must(t, node.Admin(t).Admin().CreateShardedDatabase(ctx, "bank", databasetest.Password, 4))
+	forwarder := newCounting(t, node.Port)
+	config := node.Config("bank")
+	config.Port = forwarder.port
+	bank, err := database.ConnectConfig(ctx, config)
+	must(t, err)
+	t.Cleanup(func() { bank.Close() })
+	must(t, bank.CreateShardedTable(ctx, database.NewTable("accounts").Column(database.NewColumn("id", database.TypeInt)).Column(database.NewColumn("balance", database.TypeInt)).PrimaryKey("id"), "id"))
+	must(t, bank.CreateReferenceTable(ctx, database.NewTable("items").Column(database.NewColumn("id", database.TypeInt)).Column(database.NewColumn("price", database.TypeInt)).PrimaryKey("id")))
+	_, err = bank.Insert(ctx, database.InsertInto("items").Set("id", 1).Set("price", 5))
+	must(t, err)
+	// Accounts 1, 2 and 9 are in shards 2, 1 and 0 of the four.
+	const here, there, elsewhere = 1, 2, 9
+	for _, id := range []int{here, there, elsewhere} {
+		_, err := bank.Insert(ctx, database.InsertInto("accounts").Set("id", id).Set("balance", 100))
+		must(t, err)
+	}
+	balance := func(db database.Db, id int) int64 {
+		t.Helper()
+		row, err := db.QueryOne(ctx, database.QueryTable("accounts").Key(id))
+		must(t, err)
+		return row.Get("balance").(int64)
+	}
+	balances := func() [2]int64 { return [2]int64{balance(bank, here), balance(bank, there)} }
+	databases := []string{"bank", "bank--0", "bank--1", "bank--2"}
+	since := func(before []int) []int {
+		now := forwarder.of(databases...)
+		for i := range now {
+			now[i] -= before[i]
+		}
+		return now
+	}
+	update := func(db database.Db, id int, to any) error {
+		_, err := db.Update(ctx, database.UpdateTable("accounts").Key(id).Set("balance", to))
+		return err
+	}
+	same := func(got, want any) {
+		t.Helper()
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("%v, not %v", got, want)
+		}
+	}
+
+	// Read on two shards, written on two, committed on both. Each shard
+	// is sent its statements alone, with the transaction's beginning and
+	// its seal; the database, the commit of the two.
+	before := forwarder.of(databases...)
+	var moved int64
+	must(t, bank.Transaction(ctx, func(tx *database.Transaction) error {
+		from, to := balance(tx, here), balance(tx, there)
+		item, err := tx.QueryOne(ctx, database.QueryTable("items").Key(1))
+		if err != nil {
+			return err
+		}
+		moved = item.Get("price").(int64)
+		if err := update(tx, here, from-moved); err != nil {
+			return err
+		}
+		if err := update(tx, there, to+moved); err != nil {
+			return err
+		}
+		// It reads its own writes on each shard, and one clock on both.
+		same([2]int64{balance(tx, here), balance(tx, there)}, [2]int64{95, 105})
+		clock := func(id int) any {
+			row, err := tx.QueryOne(ctx, database.QueryTable("accounts").Key(id).Select("at", database.Now()))
+			must(t, err)
+			return row.Get("at")
+		}
+		same(clock(here), clock(there))
+		return nil
+	}))
+	// Shard 2: begin with a read, the item, an update, a read, the clock,
+	// the seal. Shard 1: begin with a read, an update, a read, the clock,
+	// the seal. The database: the commit.
+	same(since(before), []int{1, 0, 5, 6})
+	same([]any{moved, balances()}, []any{5, [2]int64{95, 105}})
+
+	// What it read on one shard is changed by another's commit before it
+	// commits: it conflicts as a whole, and its write on the other shard
+	// is not made.
+	tx, err := bank.BeginOptimistic(ctx)
+	must(t, err)
+	seen := balance(tx, there)
+	must(t, update(tx, here, seen+1000))
+	must(t, update(bank, there, 0))
+	if c, _ := database.CodeOf(tx.Commit(ctx)); c != database.CodeConflict {
+		t.Fatalf("the commit gave %v", c)
+	}
+	same(balances(), [2]int64{95, 0})
+	// Rolled back, it leaves nothing on any shard, and the database
+	// itself is asked nothing.
+	before = forwarder.of(databases...)
+	tx, err = bank.BeginOptimistic(ctx)
+	must(t, err)
+	must(t, update(tx, here, 1))
+	must(t, update(tx, there, 1))
+	must(t, tx.Rollback(ctx))
+	same(since(before), []int{0, 0, 2, 2})
+	same(balances(), [2]int64{95, 0})
+	// A savepoint stands on every shard it comes to, before and after.
+	tx, err = bank.BeginOptimistic(ctx)
+	must(t, err)
+	must(t, update(tx, here, 96))
+	must(t, tx.Savepoint(ctx, "s"))
+	must(t, update(tx, here, 1))
+	must(t, update(tx, there, 1))
+	must(t, tx.RollbackTo(ctx, "s"))
+	must(t, update(tx, there, 2))
+	must(t, tx.Commit(ctx))
+	same(balances(), [2]int64{96, 2})
+
+	// On one shard it is that shard's transaction, of any kind, and the
+	// database itself hears nothing of it.
+	before = forwarder.of(databases...)
+	add := func(tx *database.Transaction) error { return update(tx, elsewhere, database.Col("balance").Add(1)) }
+	must(t, bank.Transaction(ctx, add))
+	must(t, bank.Exclusive(ctx, add))
+	same(since(before), []int{0, 4, 0, 0})
+	same(balance(bank, elsewhere), 102)
+	code := func(err error, want database.ErrorCode, says string) {
+		t.Helper()
+		if c, _ := database.CodeOf(err); c != want || !strings.Contains(err.Error(), says) {
+			t.Fatalf("%v, not %v saying %q", err, want, says)
+		}
+	}
+	// The only writer of one shard is not the only writer of two.
+	tx, err = bank.Begin(ctx)
+	must(t, err)
+	must(t, update(tx, here, 7))
+	code(update(tx, there, 7), database.CodeSeveralShards, "one shard")
+	// Committed regardless, nothing of it takes effect.
+	code(tx.Commit(ctx), database.CodeTransactionAborted, "")
+	same(balance(bank, here), 96)
+	// A statement inside a transaction says which shard it is for.
+	tx, err = bank.BeginOptimistic(ctx)
+	must(t, err)
+	_, err = tx.Update(ctx, database.UpdateTable("accounts").Planned().Filter(database.Col("balance").Gt(0)).Set("balance", 0))
+	code(err, database.CodeInvalidRequest, "names the shard key")
+	must(t, tx.Rollback(ctx))
+	// After a statement that failed, only a rollback is left, and a
+	// commit commits nothing.
+	tx, err = bank.BeginOptimistic(ctx)
+	must(t, err)
+	must(t, update(tx, here, 1))
+	must(t, update(tx, there, 1))
+	_, err = tx.Insert(ctx, database.InsertInto("accounts").Set("id", there).Set("balance", 1))
+	code(err, database.CodeUniqueViolation, "")
+	code(update(tx, here, 2), database.CodeTransactionAborted, "")
+	code(tx.Commit(ctx), database.CodeTransactionAborted, "")
+	same([]any{balances(), balance(bank, elsewhere)}, []any{[2]int64{96, 2}, 102})
+	// One that only reads reads each shard as it was when it came to it,
+	// and a statement of it that is refused leaves it reading.
+	tx, err = bank.BeginRead(ctx)
+	must(t, err)
+	same(balance(tx, here), 96)
+	must(t, update(bank, here, 97))
+	same(balance(tx, here), 96)
+	if update(tx, here, 1) == nil {
+		t.Fatal("a transaction that reads wrote")
+	}
+	same(balance(tx, there), 2)
+	must(t, tx.Commit(ctx))
+	// No shard was left holding the rows: the next transaction on them
+	// commits at once.
+	must(t, bank.Transaction(ctx, func(tx *database.Transaction) error {
+		if err := update(tx, here, 90); err != nil {
+			return err
+		}
+		return update(tx, there, 10)
+	}))
+	same(balances(), [2]int64{90, 10})
 }

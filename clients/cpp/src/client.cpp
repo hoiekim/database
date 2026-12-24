@@ -456,6 +456,10 @@ Timestamp Db::now() {
 struct Transaction::State {
     std::mutex mutex;
     std::optional<detail::Lease> lease;
+    /// In a sharded database: the transaction as it is on each shard it
+    /// has come to, in place of `lease`. None once it has ended.
+    std::unique_ptr<detail::Across> across;
+    std::atomic<bool> spans{false};
     /// How to begin it, while it has not begun on the server: its first
     /// statement takes the begin along.
     std::optional<rq::Begin> pending;
@@ -481,6 +485,10 @@ Transaction::Transaction(detail::Lease lease, rq::Begin begin) : state_(std::mak
     state_->pending = begin;
 }
 
+Transaction::Transaction(std::unique_ptr<detail::Across> across) : state_(std::make_unique<State>()) {
+    state_->across = std::move(across);
+}
+
 Transaction::Transaction(Transaction&&) noexcept = default;
 
 Transaction& Transaction::operator=(Transaction&& other) noexcept {
@@ -500,6 +508,17 @@ Response Transaction::call(const Request& request) {
         throw already_ended();
     }
     std::lock_guard<std::mutex> lock(state_->mutex);
+    if (detail::Across* across = state_->across.get()) {
+        try {
+            Response answer = across->call(request);
+            state_->spans = state_->spans || across->spans();
+            return answer;
+        } catch (const DbError& e) {
+            state_->spans = state_->spans || across->spans();
+            state_->note(e);
+            throw;
+        }
+    }
     if (!state_->lease || !state_->lease->has_conn()) {
         throw already_ended();
     }
@@ -542,6 +561,15 @@ void Transaction::finish(const Request& request) {
     Response response;
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
+        if (std::unique_ptr<detail::Across> across = std::move(state_->across)) {
+            try {
+                across->finish(std::holds_alternative<rq::Commit>(request));
+            } catch (const DbError& e) {
+                state_->note(e);
+                throw;
+            }
+            return;
+        }
         std::optional<detail::Lease> lease = std::move(state_->lease);
         state_->lease.reset();
         if (!lease || !lease->has_conn()) {
@@ -571,7 +599,7 @@ bool Transaction::ended() const noexcept {
         return true;
     }
     std::lock_guard<std::mutex> lock(state_->mutex);
-    return !state_->lease.has_value();
+    return !state_->lease.has_value() && !state_->across;
 }
 
 bool Transaction::conflicted() const noexcept {
@@ -580,6 +608,10 @@ bool Transaction::conflicted() const noexcept {
 
 bool Transaction::came_to_several_shards() const noexcept {
     return state_ && state_->several_shards;
+}
+
+bool Transaction::spans_shards() const noexcept {
+    return state_ && state_->spans;
 }
 
 void Transaction::commit() {
@@ -758,13 +790,24 @@ void Client::create_reference_table(const TableDef& table) {
 
 Transaction Client::begin_kind(TxnKind kind) {
     detail::Lease lease = pool_->acquire();
+    if (pool_->sharded()) {
+        lease.release();
+        return Transaction(std::make_unique<detail::Across>(pool_, pool_->shards(), kind, config().lock_wait.count()));
+    }
     ok(lease.conn().call(rq::Begin{kind, config().lock_wait.count()}));
     lease.held = true;
     return Transaction(std::move(lease));
 }
 
 Transaction Client::begin_later(TxnKind kind) {
-    return Transaction(pool_->acquire(), rq::Begin{kind, config().lock_wait.count()});
+    detail::Lease lease = pool_->acquire();
+    // In a sharded database a transaction begins on each shard its
+    // statements come to, and on none before.
+    if (pool_->sharded()) {
+        lease.release();
+        return Transaction(std::make_unique<detail::Across>(pool_, pool_->shards(), kind, config().lock_wait.count()));
+    }
+    return Transaction(std::move(lease), rq::Begin{kind, config().lock_wait.count()});
 }
 
 std::uint32_t Client::first_run() {

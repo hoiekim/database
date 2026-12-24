@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <IsPackable>false</IsPackable>
+    <!-- The client to measure: the project of clients/csharp by default. -->
+    <ClientProject Condition="'$(ClientProject)' == ''">../../../clients/csharp/src/Hoie.Database.Client/Hoie.Database.Client.csproj</ClientProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(ClientProject)" />
+  </ItemGroup>
+</Project>

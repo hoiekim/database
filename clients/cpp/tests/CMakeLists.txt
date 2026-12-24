@@ -22,6 +22,7 @@ hoie_database_test(builders)
 hoie_database_test(values)
 hoie_database_test(transport)
 hoie_database_test(shards)
+hoie_database_test(across)
 
 # The integration suite, against a server; and, built with the embedded
 # package, against a directory held in the process when

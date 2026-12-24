@@ -391,14 +391,10 @@ func TestAStatementForOneShardIsSentOnAConnectionToThatShard(t *testing.T) {
 	must(db.Execute(ctx, NewPrepared(DeleteFrom("orders").Key(Param(0), 1)), inOne))
 	must(db.Batch(ctx, NewBatch().Add(UpdateTable("orders").Key(inTwo, 1).Set("n", 2)).Add(QueryTable("items").Key(1))))
 	// What is for every shard, and whatever is not a statement, goes to
-	// the database itself; so does a transaction.
+	// the database itself.
 	must(db.Query(ctx, QueryTable("orders").Planned()))
 	must(db.Query(ctx, QueryTable("orders").Key("2", 1)))
-	must(nil, db.Read(ctx, func(tx *Transaction) error {
-		_, err := tx.Query(ctx, QueryTable("orders").Key(inTwo, 1))
-		return err
-	}))
-	sentOn(t, p, "17 test", "0e test", "09 test--2", "0a test--1", "13 test--1", "15 test--2", "09 test", "09 test", "14 test", "05 test")
+	sentOn(t, p, "17 test", "0e test", "09 test--2", "0a test--1", "13 test--1", "15 test--2", "09 test", "09 test")
 }
 
 // A shard that says the client's map is old has run nothing: the map is

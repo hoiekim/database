@@ -18,7 +18,7 @@ namespace Hoie.Database.Client;
 public static class Protocol
 {
     /// <summary>The version of the protocol this client speaks.</summary>
-    public const uint Version = 11;
+    public const uint Version = 12;
 
     /// <summary>The largest frame either side accepts.</summary>
     public const int MaxFrame = 256 * 1024 * 1024;
@@ -1439,6 +1439,39 @@ internal static class Codec
                 PutTable(w, c.Def);
                 w.Varint(c.Key);
                 w.Flag(c.IfNotExists);
+                break;
+            case ShardRequest.Begin b:
+                w.U8(6);
+                w.Flag(b.At is not null);
+                if (b.At is long at)
+                {
+                    w.Zigzag(at);
+                }
+                break;
+            case ShardRequest.BeginWith b:
+                w.U8(13);
+                w.Flag(b.At is not null);
+                if (b.At is long from)
+                {
+                    w.Zigzag(from);
+                }
+                w.Flag(b.Statement is not null);
+                if (b.Statement is not null)
+                {
+                    PutRequest(w, b.Statement);
+                }
+                break;
+            case ShardRequest.Seal:
+                w.U8(7);
+                break;
+            case ShardRequest.Commit c:
+                w.U8(8);
+                w.Varint((ulong)c.Parts.Count);
+                foreach ((uint shard, byte[] ticket) in c.Parts)
+                {
+                    w.Varint(shard);
+                    w.Blob(ticket);
+                }
                 break;
             default:
                 throw new ArgumentException($"{s} is not a request of a sharded database the wire carries");

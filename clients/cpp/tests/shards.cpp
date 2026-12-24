@@ -469,10 +469,9 @@ TEST(a_statement_for_one_shard_is_sent_on_a_connection_to_that_shard) {
     db.query(Query::table("items").key({3}));
     db.query(Query::table("items").key({3}));
     // Everything else to the database itself: a statement for several
-    // shards, a batch for two, a transaction, and what is not a statement.
+    // shards, a batch for two, and what is not a statement.
     db.query(Query::table("orders").planned());
     db.batch(Batch().add(Delete::from("orders").key({1, 2})).add(Delete::from("orders").key({2, 2})));
-    db.transaction([](Transaction& tx) { tx.query(Query::table("orders").key({1, 1})); });
     db.explain(Query::table("orders").key({1, 1}));
     const Asked expected = {
         {"shop", 2},     // ping
@@ -486,7 +485,7 @@ TEST(a_statement_for_one_shard_is_sent_on_a_connection_to_that_shard) {
         {"shop--2", 21}, // a batch
         {"shop--0", 9},  // the reference table, of one shard
         {"shop--1", 9},  // and of the next
-        {"shop", 9},     {"shop", 21}, {"shop", 20}, {"shop", 4}, {"shop", 22},
+        {"shop", 9},     {"shop", 21}, {"shop", 22},
     };
     CHECK(cluster.taken() == expected);
 }
