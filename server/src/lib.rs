@@ -856,6 +856,14 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
+        // Dropped without `stop`: a commit, or a split or merge the
+        // server began by itself, that waits for its log to be kept on
+        // followers is refused rather than left waiting on servers gone
+        // with this one. After `stop`, what it had is let go already.
+        #[cfg(feature = "cluster")]
+        if let Some(cluster) = &self.state.cluster {
+            cluster.following.abandon();
+        }
     }
 }
 

@@ -195,6 +195,9 @@ pub(crate) struct Leading {
     /// Deposed, and being handed to the archive: `hand_over`.
     handed: AtomicBool,
     stopped: AtomicBool,
+    /// Its server was dropped without being stopped: nothing more is
+    /// committed, nor waited for its followers to keep (`abandon`).
+    abandoned: AtomicBool,
     /// Where its log ended when it began to lead.
     began: (u64, u64),
     /// When a follower last answered it as its primary.
@@ -230,6 +233,9 @@ impl Leading {
             }
             if self.stopped.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            if self.abandoned.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("this server was let go of without stopping: nothing more is committed to it"));
             }
             // Not while it has promised its own term away: what a copy
             // took from it before that may be what another server now
@@ -573,6 +579,7 @@ impl Following {
             deposed: AtomicBool::new(false),
             handed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             promised: AtomicU64::new(0),
             replacing: AtomicBool::new(false),
         });
@@ -647,6 +654,19 @@ impl Following {
         if let Some(leading) = self.leading.lock().unwrap().get(name) {
             leading.handed.store(handing, Ordering::Relaxed);
             leading.acked.notify_all();
+        }
+    }
+
+    /// Its server dropped without being stopped, whose tasks and
+    /// connections are gone: what waits for followers to keep a log is
+    /// refused rather than waited for, so that a commit, a split or a
+    /// merge running on a thread of its own ends, and with it the
+    /// runtime the server ran on. Nothing is said committed that was not.
+    pub fn abandon(&self) {
+        for leading in self.leading.lock().unwrap().values() {
+            leading.abandoned.store(true, Ordering::Relaxed);
+            leading.acked.notify_all();
+            leading.more.notify_waiters();
         }
     }
 
@@ -1330,6 +1350,7 @@ mod tests {
             deposed: AtomicBool::new(false),
             handed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             promised: AtomicU64::new(0),
             replacing: AtomicBool::new(false),
         })
