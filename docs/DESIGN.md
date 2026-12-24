@@ -717,6 +717,38 @@ and not synced: lost in a power cut, it costs the archive a base it
 may already have had. Once a page may be missing it is how the page is
 found again, and is synced before any page goes.
 
+**A power cut loses that block's last write and does not tear it.** The
+block is 4,096 bytes and is written over itself in place. A cut may
+leave some of its sectors as they were, and the server would then start
+with a file that says neither the one thing nor the other. So all it
+says, with a checksum of that, is in its first 512 bytes, a sector,
+which is written whole or not at all: the data file's header relies on
+the same. The block's last four bytes are still a checksum of all of
+it, as earlier builds wrote and read it. So an earlier build reads the
+file as its own, except after a cut that left that last checksum
+untrue: it then refuses to start, as it does with a block of its own
+that a cut tore. A block that an earlier build wrote is read by its last
+checksum, and its first sector is given its own, and synced, before the
+block is first written over.
+
+A block that says nothing, as an earlier build and a cut may have left
+it, is not taken to say that pages are missing. The data file is read
+through: if every page its checkpoint names is there, as it was
+written, the file is whole, whatever was said of it (`Named::all_in`).
+Else its header, if it is here, has the uuid its history is named by,
+and the file is filled again from the archive as below. Only where the
+header was let go of as well does the server not start; it then says
+which files to move away, and how the database is had from the archive.
+
+**A data file that lacks pages is never on disk under its name without
+what says so.** The two are renamed one after the other, as a database is
+taken up, let go with its file kept, had back or restored in its place,
+and a power cut may keep either rename and not the other. So the
+directory is synced between the two: `<name>.pages` has its name before
+the data file has its own, and loses it after. What is left beside a
+data file it is not of names another history than the file's header,
+and is not read (`Told::is_of`).
+
 **The data file is then a cache.** A page that has not changed since
 its layer may be absent from this server's disk: a hole in the file,
 and a bit beside it that says so. `Cached` brings such a page from the
@@ -731,7 +763,15 @@ one read from the archive. Bits that do not read as they were written
 say nothing of any page, and none is then taken for here. The bits
 are kept in blocks, and only a block whose bits changed is written: a
 block that was passed over, in a file whose later block was written,
-is zeros there, and says that none of its pages is here.
+is zeros there, and says that none of its pages is here. A block of
+bits is written over itself in place too, and has no second copy: one
+that a cut tears does not check, and costs what the bits save, since
+the whole file is then filled again. The first bits a file is given are
+synced before the first block says to go by them, and a file that is to
+be filled again says so, synced, before its bits and then its pages go:
+at no moment does the disk hold a file that lacks pages and is not
+known to, or one that seems to be as of the archive's newest pages
+while the log after them is still to be had from there.
 
 **Pages are let go before a read or a write, or after it, and not
 under it.** Whoever lets pages go holds the file's gate alone;
@@ -832,12 +872,15 @@ files to the archive and removes nothing.
 
 **A server that stops between a checkpoint and its layer** starts
 with a data file whose last checkpoint the archive does not hold.
-With every page here, that costs a base at the next checkpoint. With
+With every page here, that costs a base at the next checkpoint, and
+until the archive has it no page is let go of (`Cached::keep_all`):
+which pages the last checkpoint wrote is not known any more. With
 pages missing, the pages that are here cannot be told from the
 archive's older ones by the bits alone, so all are forgotten: the file
 is opened as of the archive's newest pages, the log files from there
-on are had from the archive where this server has let them go, and
-recovery applies them (`Database::cached`).
+on are had from the archive where this server has let them go, each
+given its name once it is whole, and recovery applies them
+(`Database::cached`).
 
 ## Transactions (`db.rs`, `write.rs`)
 

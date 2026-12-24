@@ -450,6 +450,32 @@ impl Named {
         Ok(Named { meta, free })
     }
 
+    /// Whether a data file that nothing has open holds every page its
+    /// checkpoint names, each as it was written: it is read through. A
+    /// page that was let go of (`cached.rs`) is a hole, and no page.
+    #[cfg(feature = "cluster")]
+    pub fn all_in(file: &dyn File) -> Result<bool> {
+        let whole = || -> Result<()> {
+            let read: ReadAt = &|buf, at| read_exact_at(file, buf, at);
+            let len = u64::from(Store::peek(file)?.next_page) * PAGE_SIZE as u64;
+            let named = Named::read(read, len)?;
+            let mut buf = vec![0u8; 128 * PAGE_SIZE];
+            let mut at = 0;
+            while at < len {
+                let n = (len - at).min(buf.len() as u64) as usize;
+                read(&mut buf[..n], at)?;
+                named.check(at, &buf[..n])?;
+                at += n as u64;
+            }
+            Ok(())
+        };
+        match whole() {
+            Ok(()) => Ok(true),
+            Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::UnexpectedEof => Err(Error::Io(e)),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Checks the pages in `bytes`, which are whole pages that lie at
     /// `offset` of the file: each that the checkpoint names must be the
     /// page that was written.

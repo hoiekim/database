@@ -572,6 +572,9 @@ impl Database {
             // all of them, as a base.
             let behind = cached.as_ref().is_some_and(|cached| !cached.is_sparse() && cached.layered() != Some(meta.wal_gen));
             db.base_due.store(behind, Ordering::Relaxed);
+            if let Some(cached) = cached.as_ref().filter(|_| behind) {
+                cached.keep_all();
+            }
             db.keep_cached(cached)?;
         }
         db.moment.store(db.wal.moment(), Ordering::Relaxed);
@@ -615,9 +618,14 @@ impl Database {
         if new && vfs.exists(&side_path(dir, name)) {
             vfs.remove(&side_path(dir, name))?;
         }
+        let made = !vfs.exists(&side_path(dir, name));
         let cached = Cached::open(vfs, dir, name, file, budget.clone())?;
+        if made {
+            // Its name is on disk before a page of the data file goes.
+            vfs.sync_dir(dir)?;
+        }
         if cached.is_sparse() {
-            let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and what says where the others are is damaged")))?;
+            let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and neither {name}.pages, which says where the others are, nor its own header can be read. Move {name}.db, {name}.pages and every {name}.wal-* out of {} and keep them: the server then starts without the database, and `database attach {name} --force` has it as the archive does, without what was committed since the archive was last given its log", dir.display())))?;
             let (from, of) = (archive.clone(), history.clone());
             let upto = cached.layered().filter(|_| options.archive_read_only);
             let source: crate::cached::Source = Box::new(move || crate::layer::Pages::open(&from, &of, upto));
@@ -636,12 +644,22 @@ impl Database {
                 let local = wal::list_logs(vfs, dir, name)?;
                 let listing = archive.list(&history)?;
                 let mut generation = pages.generation;
-                while !local.contains(&generation) && listing.logs.binary_search(&generation).is_ok() {
+                // Each has its name only once it is whole and on disk: a
+                // server that stops here does this again, and finds some
+                // of them here and others not.
+                let copy = wal::wal_path(dir, &format!("{name}{}", crate::engine::RESTORING), 0);
+                while local.contains(&generation) || listing.logs.binary_search(&generation).is_ok() {
+                    if local.contains(&generation) {
+                        generation += 1;
+                        continue;
+                    }
                     let read = archive.read_log(&history, &uuid, generation, &mut |_| Ok(()))?;
-                    let log = vfs.open(&wal::wal_path(dir, name, generation), true)?;
+                    let log = vfs.open(&copy, true)?;
                     log.set_len(0)?;
                     archive.copy_log(&history, generation, read.at.max(wal::FIRST_RECORD), &*log)?;
                     log.sync()?;
+                    drop(log);
+                    vfs.rename(&copy, &wal::wal_path(dir, name, generation))?;
                     generation += 1;
                 }
                 wal::remove_logs(vfs, dir, name, |g| g < pages.generation)?;
