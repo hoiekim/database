@@ -14,8 +14,8 @@ columns, from a generator of its own with a fixed seed, so the same
 rows each time. Not dbgen's rows, nor its comments' grammar: a comment
 is words from a list, and the words some queries look for are among
 them. Money is a float, as the engine's tests hold it, and a date is a
-date. `compare` reads the tables into DuckDB, asks it each query this
-database answers (`QUERIES`, below), and compares with `answers/qN.tsv`:
+date. `compare` reads the tables into DuckDB, asks it the benchmark's
+twenty-two queries (`QUERIES`, below), and compares with `answers/qN.tsv`:
 the same rows in the same order, texts, dates and integers the same,
 and every float within a part in a billion, which is what adding the
 same floats in another order may change. It exits with 1 if any differs.
@@ -368,7 +368,10 @@ def compare(directory):
         con.execute(f"insert into {name} select * from read_csv('{os.path.join(directory, name + '.tbl')}', delim = '|', header = false, quote = '', escape = '', columns = {{{', '.join(repr(c.split()[0]) + ': ' + repr(c.split()[1].upper()) for c in columns.split(', '))}}})")
     rows = con.execute("select count(*) from lineitem").fetchone()[0]
     failed = False
-    for n, sql in QUERIES.items():
+    # Q13 and Q15 are also asked of one database, where they have been
+    # (`tpch_groupings_of_groupings_over_one_database`).
+    of_one = [n for n in (13, 15) if os.path.exists(os.path.join(directory, "answers", f"q{n}-one.tsv"))]
+    for n, sql in [*QUERIES.items(), *((f"{n}-one", QUERIES[n]) for n in of_one)]:
         theirs = con.execute(sql).fetchall()
         path = os.path.join(directory, "answers", f"q{n}.tsv")
         if not os.path.exists(path):
