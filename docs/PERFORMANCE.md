@@ -4019,9 +4019,7 @@ next on the same rows, they are the same to the last bit.
 
 ### TPC-H's other queries
 
-G6 asks every TPC-H answer to be DuckDB's; seventeen of the twenty-two
-queries are now asked and compared, and the other five are not
-answered yet (`SCALING.md`, section 6, "TPC-H's queries").
+G6 asks every TPC-H answer to be DuckDB's, and all twenty-two are.
 `bench/tpch_tables.py
 generate` writes the benchmark's eight tables as its own generator
 draws them (TPC-H 3.0.1, section 4.2.3: the same keys, domains and
@@ -4030,21 +4028,53 @@ fixed seed; money as floats, as above). `tpch_over_servers`
 (`server/tests/cluster.rs`, which says how to run it) loads them into a
 sharded database of four shards on two servers, `orders` and
 `lineitem` split by the order's key and the other six reference tables,
-and asks the seventeen queries section 1's rules allow
-(`SCALING.md`, section 6, "TPC-H's queries"), with the parameters of
+and asks a third server, which has none of the shards, the twenty-two
+queries, with the parameters of
 the benchmark's validation run; `bench/tpch_tables.py compare` asks
-DuckDB 2.0.1 the benchmark's SQL of the same tables and compares. At
-scale factor 0.1, 599,562 lines: all seventeen are DuckDB's answers,
-the same rows in the same order, every text, date and integer the
+DuckDB 2.0.1 the benchmark's SQL of the same tables and compares: the
+same rows in the same order, every text, date and integer the
 same, and every float within a part in a billion. With one figure
 changed by a part in a million the script names it and fails. Where
 the benchmark orders by keys two rows may share, both are given one
 more key (`c_custkey` in Q10, `ps_partkey` in Q11, `o_orderkey` in
 Q18), so that there is one order to compare.
 
-Each took 0.01 to 0.6 s there, but Q18, 3.6 s, on the 2.1 GHz machine
-above: the executor's, all but the first and
-sixth, which are the scan's, joining by a lookup for each row. Q11 as
+| Scale factor | Lines | The same as DuckDB's |
+|---:|---:|---|
+| 0.1 | 599,562 | all 22 |
+| 1 | 6,002,269 | all 22 |
+
+On the 2.1 GHz machine above, at scale factor 1, the first and the
+sixth, which are the scan's, took 0.1 s, and the other
+fifteen that a shard can answer for its own rows 0.3 to 14 s: the
+executor's, joining by a lookup for each row. The five that are
+answered in steps (`SCALING.md`, section 6, "A query answered in steps"),
+with the most memory each took over what the servers had before it:
+
+| Query | At 0.1 | At 1 | On the server asked, at 1 | On a server with two shards, at 1 |
+|---|---:|---:|---:|---:|
+| Q13, how many customers have how many orders | 0.25 s | 6.7 s | 121 MB | 465 MB |
+| Q15, the suppliers of the greatest revenue | 0.56 s | 8.5 s | 26 MB | 56 MB |
+| Q17, lines under a fifth of their part's average | 0.76 s | 11.7 s | under 1 MB | under 1 MB |
+| Q20, suppliers with more than half a year's sales in stock | 0.50 s | 3.9 s | 11 MB | 26 MB |
+| Q22, customers with no orders | 0.11 s | 1.2 s | 10 MB | 59 MB |
+
+What the server asked holds for one query is bounded: 64 MB of rows
+as they are in memory (`DATABASE_STEPS_MB`), which Q13 comes near at
+scale factor 1, with a row for each of 150,000 customers and for each
+customer's orders on each of four shards. The process took 121 MB for
+it, about twice the bound, with the answers as sent, the copies on
+their way and what the allocator keeps. Past the bound the query is
+refused, and says which setting it met. What a shard's server takes is another
+matter: it is the executor's grouping of that shard's rows, a group for each
+customer, as for any grouping, and is not bounded. Nor is what the
+server asked holds of a grouping's groups in a query that needs no
+steps: Q18 groups by order, and at scale factor 1 took 1.7 GB there,
+and 1.9 GB on a shard's server, for 1.5 million groups that its
+`having` then leaves 71 of.
+
+Three are asked in another form than the benchmark's, for the same
+rows. Q11 as
 the benchmark writes it did not finish within the client's minute for
 a statement: the executor works the subquery in its `having` out again
 for each group, though it reads nothing of the group. It is asked in
@@ -4052,9 +4082,24 @@ two statements, its subquery first. Q16's `not in` a subquery's list
 is asked as a join that leaves those suppliers out; and Q18's `in` the orders of
 large quantities as a `having` over its own groups, each one order,
 where a subquery for each order took 21 s once and more than a minute
-once. Both give the same rows (`SCALING.md`, section 6).
-Q17's and Q22's subqueries, which read rows by a key their table is not
-split by, are each refused.
+once (`SCALING.md`, section 6). And two that group what a grouping
+gave are said as this database says that: Q13 groups the customers by
+a count in a subquery, and Q15 takes the greatest of `each` over the
+list of a grouping's rows.
+
+That form is not new, nor of a sharded database alone.
+`tpch_groupings_of_groupings_over_one_database` asks one database
+that is not sharded Q13 and Q15 so, `each` over the `list_of` a
+grouping: both are DuckDB's answers at scale factor 0.1. So they are
+of a server built without `cluster`, in 3.3 s and 0.1 s, the first
+comparing each customer's row with every other's. (Q15's greatest is a
+statement of its own there, as Q11's subquery is and for the same
+reason.)
+
+**What it costs what does not use it.** Nothing in a build without
+`cluster`: the server's and the benchmark's machine code is the same to
+the byte as before the change, and their files the same size. A server
+built with it is 253 KB larger (6,072,992 bytes against 5,819,688).
 
 ### A query over shards that sleep
 
