@@ -1389,8 +1389,8 @@ async fn silent_for_a_while(committing: bool) -> DbResult<()> {
     // part's log: until then it answers what it has, a read of an
     // earlier moment. The connection it had is told then.
     let learned = Instant::now();
-    while balance(&held, id).await.is_ok() {
-        assert!(learned.elapsed() < Duration::from_secs(10), "the server that was silent still answers for the part ten seconds on");
+    while let Ok(answered) = balance(&held, id).await {
+        assert!(learned.elapsed() < Duration::from_secs(10), "the server that was silent still answers for the part ten seconds on: {answered}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let stops = committing.is_some();
