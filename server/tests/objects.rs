@@ -81,6 +81,86 @@ fn a_store_does_what_is_asked_of_one() {
     assert_eq!(objects.get(&at("a/whole"), None).unwrap(), None);
 }
 
+// R-O20: what is read of a file of the archive is asked for as it is
+// read. A file of 8 MiB or less is fetched whole at its first read past
+// what opening it fetched; in a larger one, a page read here and there
+// costs a request for a little beyond it, and reads that go forward are
+// fetched far ahead. A file opened with its end, as a layer's index is
+// read, has its end without another request. And a listing that stops
+// at a name asks for no page of names past it.
+#[cfg(feature = "cluster")]
+#[test]
+fn a_file_is_read_as_far_ahead_as_how_it_is_read_asks() {
+    let store = Store::new();
+    let Some(faults) = store.faults.clone() else { return };
+    // Each request takes a few milliseconds, as across a network: what
+    // the store's requests take is what makes them worth making at once.
+    faults.latency.store(3000, Ordering::Relaxed);
+    let objects = open(&store);
+    let vfs = ObjectVfs::new(objects.clone());
+    let at = |name: &str| format!("{}/{name}", store.prefix);
+    let asked = || faults.requests.load(Ordering::Relaxed);
+    let bytes: Vec<u8> = (0..(24u32 << 20) / 4).flat_map(|n| n.to_le_bytes()).collect();
+    objects.put(&at("large"), &bytes, false).unwrap();
+    objects.put(&at("small"), &bytes[..3 << 20], false).unwrap();
+    let read = |file: &dyn database_engine::vfs::File, offset: usize, len: usize| {
+        let mut buf = vec![0u8; len];
+        assert_eq!(file.read_at(&mut buf, offset as u64).unwrap(), len);
+        assert!(buf == bytes[offset..offset + len], "the bytes at {offset}");
+    };
+
+    // Small: one request to open, one more for all the rest.
+    let before = asked();
+    let small = vfs.open(Path::new(&at("small")), false).unwrap();
+    read(&*small, (3 << 20) - 4096, 4096);
+    read(&*small, 1 << 20, 4096);
+    read(&*small, 3 << 19, 4096);
+    assert_eq!(asked() - before, 2, "opened, then fetched whole");
+
+    // Opened with its end where it is no longer than what opening it
+    // fetches: one request, which has its end too.
+    objects.put(&at("tiny"), &bytes[..50_000], false).unwrap();
+    let before = asked();
+    let tiny = vfs.open_with_tail(Path::new(&at("tiny")), 6000, 100 << 10).unwrap();
+    read(&*tiny, 50_000 - 6000, 6000);
+    assert_eq!(asked() - before, 1, "its end came with the rest");
+
+    // Large, opened with its end: the end is there.
+    let before = asked();
+    let large = vfs.open_with_tail(Path::new(&at("large")), 6000, bytes.len() as u64).unwrap();
+    assert_eq!(asked() - before, 2, "its beginning and its end, at once");
+    read(&*large, bytes.len() - 6000, 6000);
+    read(&*large, 100, 4096);
+    assert_eq!(asked() - before, 2, "neither asked for again");
+    // A page in the middle: a request, for a little beyond it.
+    read(&*large, 12 << 20, 4096);
+    assert_eq!(asked() - before, 3);
+    read(&*large, (12 << 20) + (64 << 10), 4096);
+    assert_eq!(asked() - before, 3, "what followed it came with it");
+    // Read on forward, past what came: fetched far ahead.
+    read(&*large, (12 << 20) + (256 << 10), 4096);
+    read(&*large, (12 << 20) + (4 << 20), 4096);
+    assert_eq!(asked() - before, 4, "8 MiB fetched at the read that went on");
+    // Several stretches are kept: the one before is read without asking.
+    read(&*large, (12 << 20) + 8192, 4096);
+    assert_eq!(asked() - before, 4);
+
+    // Names past a point are not asked for.
+    for n in 0..120 {
+        objects.put(&at(&format!("names/a-{n:03}")), b"", false).unwrap();
+        objects.put(&at(&format!("names/wal-{n:03}")), b"", false).unwrap();
+    }
+    let before = asked();
+    let (all, _) = objects.list(&at("names/")).unwrap();
+    assert_eq!(all.len(), 240);
+    let pages = asked() - before;
+    let before = asked();
+    let (names, _) = objects.list_before(&at("names/"), Some("wal-")).unwrap();
+    assert_eq!(names, (0..120).map(|n| format!("a-{n:03}")).collect::<Vec<_>>());
+    assert!(asked() - before < pages, "{} pages of names, against {pages} for all", asked() - before);
+    assert_eq!(vfs.list_before(Path::new(&at("names")), "wal-").unwrap().len(), 120);
+}
+
 // R-O20: a file the archive writes is an object once it is renamed, and
 // nothing until then, whatever its size; and reads as it was written.
 #[test]

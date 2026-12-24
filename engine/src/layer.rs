@@ -68,10 +68,10 @@
 //! again as one, each page as the layer that had it newest kept it.
 //! The archive's pages then take at most that, whatever is written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use crate::archive::Archive;
+use crate::archive::{Archive, Listing};
 use crate::error::{Error, Result};
 use crate::page::{PageId, PAGE_SIZE};
 use crate::store::ReadAt;
@@ -94,6 +94,50 @@ const TOGETHER_FROM: u64 = 2048;
 const MERGED: usize = 16;
 /// How many pages are read or written at a time.
 const AT_A_TIME: usize = 128;
+
+/// How many of `at_once`'s jobs run at a time, at most.
+const AT_ONCE: usize = 64;
+
+/// Something `at_once` runs, and what it gives.
+pub(crate) type Job<'a, T> = Box<dyn FnOnce() -> T + Send + 'a>;
+
+/// Runs `jobs` and returns what each gave, in their order: at once,
+/// each on a thread of its own but the first of every `AT_ONCE`, where
+/// `slow` says each waits long on what it asks (an object store across
+/// a network, `Vfs::slow`), and else one after another, since a thread
+/// costs more than a request that is answered at once.
+pub(crate) fn at_once<'a, T: Send + 'a>(slow: bool, jobs: Vec<Job<'a, T>>) -> Vec<T> {
+    if !slow {
+        return jobs.into_iter().map(|job| job()).collect();
+    }
+    let mut gave: Vec<Option<T>> = (0..jobs.len()).map(|_| None).collect();
+    let runs: Vec<Box<dyn FnOnce() + Send + '_>> = jobs.into_iter().zip(gave.iter_mut()).map(|(job, slot)| -> Box<dyn FnOnce() + Send + '_> { Box::new(move || *slot = Some(job())) }).collect();
+    run_at_once(runs);
+    gave.into_iter().map(|gave| gave.expect("every job ran")).collect()
+}
+
+/// `at_once`'s threads, of one kind whatever the jobs give: the threads
+/// of a scope are built once for each kind of job they run.
+fn run_at_once(jobs: Vec<Box<dyn FnOnce() + Send + '_>>) {
+    let mut jobs = jobs.into_iter().peekable();
+    while jobs.peek().is_some() {
+        let mut some: Vec<_> = jobs.by_ref().take(AT_ONCE).collect();
+        if some.len() == 1 {
+            (some.pop().unwrap())();
+            continue;
+        }
+        let first = some.remove(0);
+        std::thread::scope(|scope| {
+            let others: Vec<_> = some.into_iter().map(|job| scope.spawn(job)).collect();
+            first();
+            for other in others {
+                if let Err(panic) = other.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        });
+    }
+}
 
 /// A layer as its file's name tells it: the first and the last
 /// checkpoint it holds, and how many pages.
@@ -138,7 +182,58 @@ fn widest(mut layers: Vec<Named>) -> Vec<Named> {
     kept
 }
 
+/// Where every `STRIDE`th page of a layer begins, of pages that take
+/// `lens` bytes each.
+fn starts_of(lens: &[u16]) -> Vec<u64> {
+    let mut starts = Vec::with_capacity(lens.len().div_ceil(STRIDE));
+    let mut next = HEAD as u64;
+    for some in lens.chunks(STRIDE) {
+        starts.push(next);
+        next += some.iter().map(|len| u64::from(*len)).sum::<u64>();
+    }
+    starts
+}
+
+/// A file of the archive, opened when it is first read: a layer just
+/// written, which may never be.
+struct Later {
+    vfs: Arc<dyn crate::vfs::Vfs>,
+    path: std::path::PathBuf,
+    opened: std::sync::Mutex<Option<Arc<dyn File>>>,
+}
+
+impl Later {
+    fn file(&self) -> std::io::Result<Arc<dyn File>> {
+        let mut opened = self.opened.lock().unwrap();
+        if let Some(file) = &*opened {
+            return Ok(file.clone());
+        }
+        let file = self.vfs.open(&self.path, false)?;
+        *opened = Some(file.clone());
+        Ok(file)
+    }
+}
+
+impl File for Later {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.file()?.read_at(buf, offset)
+    }
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "a layer is not written into"))
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn len(&self) -> std::io::Result<u64> {
+        self.file()?.len()
+    }
+    fn set_len(&self, _len: u64) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "a layer is not cut or grown"))
+    }
+}
+
 /// One layer, opened: its index, and where its pages are.
+#[derive(Clone)]
 pub struct Layer {
     pub from: u64,
     pub to: u64,
@@ -197,6 +292,13 @@ impl Archive {
     /// ascending, as `read` gives them, for the checkpoint that log file
     /// `generation` begins after.
     pub fn put_layer(&self, history: &str, generation: u64, time: i64, len: u32, pages: &[PageId], read: ReadAt) -> Result<()> {
+        self.put_layer_opened(history, generation, time, len, pages, read).map(drop)
+    }
+
+    /// `put_layer`, and the layer as it was written, as `layer` would
+    /// open it: its file is opened when a page is first read from it,
+    /// and its index is not read back.
+    pub fn put_layer_opened(&self, history: &str, generation: u64, time: i64, len: u32, pages: &[PageId], read: ReadAt) -> Result<Layer> {
         let mut whole = vec![0u8; PAGE_SIZE];
         self.write_layer(history, generation, generation, time, len, pages, &mut |page, out| {
             read(&mut whole, u64::from(page) * PAGE_SIZE as u64)?;
@@ -216,7 +318,7 @@ impl Archive {
     /// Writes a layer whose pages `stored` appends as a layer keeps
     /// them, each packed or as it is, saying how many bytes it took.
     #[allow(clippy::too_many_arguments)]
-    fn write_layer(&self, history: &str, from: u64, to: u64, time: i64, len: u32, pages: &[PageId], stored: &mut dyn FnMut(PageId, &mut Vec<u8>) -> Result<usize>) -> Result<()> {
+    fn write_layer(&self, history: &str, from: u64, to: u64, time: i64, len: u32, pages: &[PageId], stored: &mut dyn FnMut(PageId, &mut Vec<u8>) -> Result<usize>) -> Result<Layer> {
         let mut head = Vec::with_capacity(HEAD);
         head.extend_from_slice(MAGIC);
         head.extend_from_slice(&from.to_le_bytes());
@@ -224,7 +326,10 @@ impl Archive {
         head.extend_from_slice(&time.to_le_bytes());
         head.extend_from_slice(&len.to_le_bytes());
         head.extend_from_slice(&(pages.len() as u32).to_le_bytes());
-        self.put(history, &layer_file((from, to, pages.len() as u64)), &mut |out| {
+        let name = layer_file((from, to, pages.len() as u64));
+        let mut lens = Vec::with_capacity(pages.len());
+        self.put(history, &name, &mut |out| {
+            lens.clear();
             out.write_at(&head, 0)?;
             let mut at = head.len() as u64;
             let mut some = Vec::with_capacity(AT_A_TIME * PAGE_SIZE);
@@ -236,6 +341,7 @@ impl Archive {
                 for page in group {
                     let taken = stored(*page, &mut some)?;
                     end.extend_from_slice(&(taken as u16).to_le_bytes());
+                    lens.push(taken as u16);
                 }
                 out.write_at(&some, at)?;
                 out.write_back(at, some.len() as u64)?;
@@ -247,14 +353,22 @@ impl Archive {
             end.extend_from_slice(&hasher.finalize().to_le_bytes());
             out.write_at(&end, at)?;
             Ok(())
-        })
+        })?;
+        let starts = starts_of(&lens);
+        let file = Arc::new(Later { vfs: self.vfs_arc(), path: self.history_dir(history).join(name), opened: std::sync::Mutex::new(None) });
+        Ok(Layer { from, to, time, pages: len, index: pages.to_vec(), lens, starts, file })
     }
 
     /// Opens a layer: reads its index, and no page.
     pub fn layer(&self, history: &str, named: Named) -> Result<Layer> {
         let (from, to, pages) = named;
         let name = layer_file(named);
-        let file = self.open(history, &name)?;
+        // Its head and its index, at its end: fetched at once where that
+        // is worth doing. The name says how long the index is, and how
+        // long the layer can be: a page takes a page's bytes at most.
+        let index = pages.saturating_mul(6).saturating_add(4);
+        let most = (HEAD as u64).saturating_add(pages.saturating_mul(PAGE_SIZE as u64)).saturating_add(index);
+        let file = self.open_with_tail(history, &name, index, most)?;
         let bad = || Error::corrupt(format!("{name} of {history} in the archive is damaged: its index does not read as one"));
         let mut head = vec![0u8; HEAD];
         read_exact_at(&*file, &mut head, 0).map_err(|_| bad())?;
@@ -282,12 +396,8 @@ impl Archive {
             return Err(bad());
         }
         let lens: Vec<u16> = lens.chunks_exact(2).map(|n| u16::from_le_bytes(n.try_into().unwrap())).collect();
-        let mut starts = Vec::with_capacity(lens.len().div_ceil(STRIDE));
-        let mut next = HEAD as u64;
-        for some in lens.chunks(STRIDE) {
-            starts.push(next);
-            next += some.iter().map(|len| u64::from(*len)).sum::<u64>();
-        }
+        let starts = starts_of(&lens);
+        let next = HEAD as u64 + lens.iter().map(|len| u64::from(*len)).sum::<u64>();
         // Together, all that lies between the head and the numbers.
         // (One that is not its page's is found when the page is read:
         // what is there does not unpack to a page.)
@@ -295,6 +405,30 @@ impl Archive {
             return Err(bad());
         }
         Ok(Layer { from, to, time: number(24) as i64, pages: u32::from_le_bytes(head[32..36].try_into().unwrap()), index, lens, starts, file })
+    }
+
+    /// What the file that says `history` carries on `from` (its log
+    /// file and history) names beyond it, as `put_from_with` wrote it:
+    /// the histories under that one, each with the log file it is read
+    /// as of. Nothing where the file names nothing, as an earlier build
+    /// wrote it, or cannot be read: what it would name is then found by
+    /// listing each history in turn.
+    pub(crate) fn carried_through(&self, history: &str, from: (u64, String)) -> Vec<(u64, String)> {
+        let read = || -> Result<Vec<u8>> {
+            let file = self.open(history, &from_file(from.0, &from.1))?;
+            let mut said = vec![0u8; usize::try_from(file.len()?).unwrap_or(0).min(64 << 10)];
+            read_exact_at(&*file, &mut said, 0)?;
+            Ok(said)
+        };
+        let Ok(said) = read() else { return Vec::new() };
+        String::from_utf8_lossy(&said)
+            .lines()
+            .map_while(|line| {
+                let (generation, history) = line.split_once(' ')?;
+                crate::archive::parse_history(history)?;
+                Some((generation.parse().ok()?, history.to_string()))
+            })
+            .collect()
     }
 
     /// Notes that `history` carries on `parent` from its log file
@@ -307,6 +441,35 @@ impl Archive {
     pub fn put_from(&self, history: &str, generation: u64, parent: &str) -> Result<()> {
         self.put(parent, &format!("{CARRIED}{history}"), &mut |_| Ok(()))?;
         self.put(history, &from_file(generation, parent), &mut |_| Ok(()))
+    }
+
+    /// `put_from`, with `layer` written at the same time: the new
+    /// history's first layer. The three files are written at once, and
+    /// in an object store take about as long as one. Whoever takes a
+    /// database up does so: nothing reads the new history before it is
+    /// given the database, and it is given it only once all three are
+    /// written. Returns what writing the layer came to, and else the
+    /// first error of the other two.
+    ///
+    /// The file that names `parent` holds `through`: `parent` and the
+    /// histories under it, each with the log file it is read as of, one
+    /// to a line, so that whoever opens the new history lists them all
+    /// at once (`Pages::open_listed`).
+    pub fn put_from_with<T: Send>(&self, history: &str, generation: u64, parent: &str, through: &[(u64, String)], layer: Job<'_, Result<T>>) -> Result<Result<T>> {
+        let carried = format!("{CARRIED}{history}");
+        let from = from_file(generation, parent);
+        let said: String = through.iter().map(|(generation, history)| format!("{generation} {history}\n")).collect();
+        let jobs: Vec<Job<Result<Option<Result<T>>>>> = vec![
+            Box::new(|| Ok(Some(layer()))),
+            Box::new(|| self.put(parent, &carried, &mut |_| Ok(())).map(|()| None)),
+            Box::new(|| self.put(history, &from, &mut |file| Ok(file.write_at(said.as_bytes(), 0)?)).map(|()| None)),
+        ];
+        let mut done = at_once(self.slow(), jobs).into_iter();
+        let layer = done.next().expect("three were written")?.expect("the layer's");
+        for other in done {
+            other?;
+        }
+        Ok(layer)
     }
 
     /// Marks as ended the histories `history` carries on, which it
@@ -442,6 +605,7 @@ impl Archive {
 /// The pages of a history as of one of its checkpoints, wherever they
 /// are: its layers, its base, and under them those of the histories it
 /// carries on.
+#[derive(Clone)]
 pub struct Pages {
     /// The layers to read, the newest first.
     layers: Vec<Layer>,
@@ -455,7 +619,11 @@ pub struct Pages {
     pub pages: u32,
     /// The histories whose files these are, this one first.
     pub histories: Vec<String>,
-    /// The log files the archive holds of the first of them.
+    /// The log file each is read as of: `u64::MAX` for the newest.
+    pub(crate) uptos: Vec<u64>,
+    /// The log files the archive holds of the first of them, as far as
+    /// what it was opened with listed them: all of them by `open`, none
+    /// by a take-up, which looks for the ones it needs by name.
     pub logs: Vec<u64>,
 }
 
@@ -464,44 +632,136 @@ impl Pages {
     /// after log file `upto`, or of all if none is given. `None` if the
     /// archive holds neither a base nor a layer of it by then.
     pub fn open(archive: &Archive, history: &str, upto: Option<u64>) -> Result<Option<Pages>> {
-        let mut pages = Pages { layers: Vec::new(), base: None, generation: 0, time: 0, pages: 0, histories: Vec::new(), logs: Vec::new() };
-        let (mut history, mut upto) = (history.to_string(), upto.unwrap_or(u64::MAX));
+        // Listed whole: whoever reads these pages where they lie asks
+        // whether the log holds commits after them (`asleep.rs`).
+        let listing = archive.list(history)?;
+        Pages::open_listed(archive, history, upto, listing)
+    }
+
+    /// `open`, with what the archive lists of `history` already read:
+    /// in full (`Archive::list`), or as far as its log files
+    /// (`Archive::list_pages`), which then leaves `logs` empty.
+    ///
+    /// In an object store each listing and each file opened is a
+    /// request, and requests made at once take about as long as one. So
+    /// the histories it carries on are listed at once where that can be
+    /// known: the file that names the one it carries on also names, in
+    /// what it holds, the ones that carries on (`put_from_with`). Then
+    /// every layer and the base of all of them are opened at once. A
+    /// history of any number of layers, carried on through any number
+    /// of others, costs four requests' time at most; one whose file
+    /// names nothing more, written by an earlier build, one more for
+    /// each history it carries on.
+    pub fn open_listed(archive: &Archive, history: &str, upto: Option<u64>, listing: Listing) -> Result<Option<Pages>> {
+        let logs = listing.logs.clone();
+        let slow = archive.slow();
+        // What each history lists, from this one to the first with a
+        // base: listed as they are found, or before, at what a history
+        // said it carries on.
+        let mut chain: Vec<(String, u64, Listing, Option<u64>)> = Vec::new();
+        let mut ahead: HashMap<String, Listing> = HashMap::new();
+        let (mut history, mut upto, mut listing) = (history.to_string(), upto.unwrap_or(u64::MAX), listing);
         loop {
-            let listing = archive.list(&history)?;
-            if pages.histories.is_empty() {
-                pages.logs = listing.logs.clone();
-            }
-            pages.histories.push(history.clone());
             let base = listing.bases.iter().rev().find(|generation| **generation <= upto).copied();
-            let after = base.unwrap_or(0);
-            let layers = widest(listing.layers.iter().copied().filter(|(_, to, _)| *to <= upto && *to > after).collect());
-            for named in layers.into_iter().rev() {
-                pages.layers.push(archive.layer(&history, named)?);
-            }
-            if let Some(generation) = base {
-                let base = archive.base(&history, generation)?;
-                if pages.layers.is_empty() {
-                    (pages.generation, pages.time, pages.pages) = (base.generation, base.time, (base.len / PAGE_SIZE as u64) as u32);
+            let parent = match (base, &listing.from) {
+                (None, Some((generation, parent))) if *generation <= upto => Some((*generation, parent.clone())),
+                _ => None,
+            };
+            let from = listing.from.clone();
+            chain.push((history.clone(), upto, listing, base));
+            let Some((generation, parent)) = parent else { break };
+            let next = match ahead.remove(&parent) {
+                Some(next) => next,
+                // Where the store answers at once, the histories are
+                // listed in turn: what this one says lies beyond its
+                // parent is one request more, which saves only time.
+                None if !slow => archive.list_pages(&parent)?,
+                None => {
+                    // The next history listed, and at the same time what
+                    // this one says lies beyond it.
+                    type Found = (Option<Listing>, Vec<(u64, String)>);
+                    let jobs: Vec<Job<Result<Found>>> = vec![
+                        Box::new(|| Ok((Some(archive.list_pages(&parent)?), Vec::new()))),
+                        Box::new(|| Ok((None, from.map(|from| archive.carried_through(&history, from)).unwrap_or_default()))),
+                    ];
+                    let mut done = at_once(slow, jobs).into_iter();
+                    let next = done.next().expect("two")?.0.expect("a listing");
+                    let beyond = done.next().expect("two")?.1;
+                    let beyond: Vec<String> = beyond.into_iter().map(|(_, history)| history).filter(|beyond| *beyond != parent && !chain.iter().any(|(listed, ..)| listed == beyond)).collect();
+                    let jobs: Vec<Job<(String, Result<Listing>)>> = beyond
+                        .into_iter()
+                        .map(|beyond| -> Job<(String, Result<Listing>)> {
+                            Box::new(move || {
+                                let listed = archive.list_pages(&beyond);
+                                (beyond, listed)
+                            })
+                        })
+                        .collect();
+                    // One that cannot be listed now is listed again when
+                    // it is come to, and fails there if it still cannot.
+                    ahead.extend(at_once(slow, jobs).into_iter().filter_map(|(beyond, listed)| Some((beyond, listed.ok()?))));
+                    next
                 }
-                pages.base = Some((archive.open(&history, &crate::archive::base_file(generation))?, (base.len / PAGE_SIZE as u64) as u32));
-                break;
+            };
+            (history, upto, listing) = (parent, generation, next);
+        }
+        // Then every layer and the base, all at once.
+        enum Opened {
+            Layer(Result<Layer>),
+            Base(Result<(crate::archive::Base, Arc<dyn File>)>),
+        }
+        let mut jobs: Vec<Job<Opened>> = Vec::new();
+        for (history, upto, listing, base) in &chain {
+            let after = base.unwrap_or(0);
+            for named in widest(listing.layers.iter().copied().filter(|(_, to, _)| to <= upto && *to > after).collect()).into_iter().rev() {
+                jobs.push(Box::new(move || Opened::Layer(archive.layer(history, named))));
             }
-            match listing.from {
-                Some((generation, parent)) if generation <= upto => (history, upto) = (parent, generation),
-                _ if pages.layers.is_empty() => return Ok(None),
-                _ => return Err(Error::corrupt(format!("{history} in the archive has layers and no base they follow, nor a history it carries on"))),
+            if let Some(generation) = *base {
+                jobs.push(Box::new(move || Opened::Base(archive.base_opened(history, generation))));
             }
         }
+        let mut pages = Pages { layers: Vec::new(), base: None, generation: 0, time: 0, pages: 0, histories: Vec::new(), uptos: Vec::new(), logs };
+        for opened in at_once(slow, jobs) {
+            match opened {
+                Opened::Layer(layer) => pages.layers.push(layer?),
+                Opened::Base(opened) => {
+                    let (base, file) = opened?;
+                    if pages.layers.is_empty() {
+                        (pages.generation, pages.time, pages.pages) = (base.generation, base.time, (base.len / PAGE_SIZE as u64) as u32);
+                    }
+                    pages.base = Some((file, (base.len / PAGE_SIZE as u64) as u32));
+                }
+            }
+        }
+        let last = chain.last().expect("one history at least");
+        // The last has no base only where it carries on nothing.
+        if last.3.is_none() {
+            if pages.layers.is_empty() {
+                return Ok(None);
+            }
+            return Err(Error::corrupt(format!("{} in the archive has layers and no base they follow, nor a history it carries on", last.0)));
+        }
+        (pages.histories, pages.uptos) = chain.into_iter().map(|(history, upto, ..)| (history, upto)).unzip();
         if let Some(newest) = pages.layers.first() {
             (pages.generation, pages.time, pages.pages) = (newest.to, newest.time, newest.pages);
         }
         Ok(Some(pages))
     }
 
+    /// What to write in the file that says a history carries on the
+    /// first of these pages' histories, as of their checkpoint: the
+    /// histories under it in turn, each with the log file it is read
+    /// as of (`Archive::carried_through`).
+    pub(crate) fn carried(&self) -> Vec<(u64, String)> {
+        let mut through = vec![(self.generation, self.histories[0].clone())];
+        through.extend(self.uptos.iter().zip(&self.histories).skip(1).map(|(upto, history)| (*upto, history.clone())));
+        through
+    }
+
     /// The pages of a base alone, for a test of what reads them.
     #[cfg(test)]
     pub(crate) fn of_base(base: Arc<dyn File>, pages: u32) -> Pages {
-        Pages { layers: Vec::new(), base: Some((base, pages)), generation: 1, time: 0, pages, histories: Vec::new(), logs: Vec::new() }
+        Pages { layers: Vec::new(), base: Some((base, pages)), generation: 1, time: 0, pages, histories: Vec::new(), uptos: Vec::new(), logs: Vec::new() }
     }
 
     /// Reads a page. False, with `buf` left as it was, for a page that

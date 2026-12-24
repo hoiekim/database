@@ -818,7 +818,10 @@ impl Engine {
         if self.inner.databases().contains_key(name) {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
         }
-        let Some(pages) = Pages::open(&archive, history, upto)?.filter(|pages| upto.is_none_or(|upto| pages.generation == upto)) else { return Ok(false) };
+        // Listed once, for its pages: as far as its log files, which are
+        // looked for by name below.
+        let listing = archive.list_pages(history)?;
+        let Some(pages) = Pages::open_listed(&archive, history, upto, listing.clone())?.filter(|pages| upto.is_none_or(|upto| pages.generation == upto)) else { return Ok(false) };
         let with_log = upto.is_none();
         // Opened once for all of this: in an object store each layer
         // is a request every time.
@@ -835,7 +838,7 @@ impl Engine {
             Ok(vfs.sync_dir(dir)?)
         };
         sweep()?;
-        let built = (|| -> Result<bool> {
+        let built = (|| -> Result<Option<(crate::layer::Layer, String)>> {
             let file = vfs.open(&data_path(dir, &temp), true)?;
             let cached = Cached::open(vfs, dir, &temp, file, budget.clone())?;
             // As of the checkpoint found above, however often they are
@@ -847,12 +850,52 @@ impl Engine {
             // The header is the first of it here.
             let mut meta = Store::peek(&*cached)?;
             // The log from there on, file by file: the archive's, where
-            // it has the file whole, and else the copy's.
-            let listing = archive.list(history)?;
+            // it has the file whole, and else the copy's. With a copy,
+            // the archive is listed again now: the server that had the
+            // history may have handed it a file since, which holds more
+            // than the copy (a takeover). Without, it let the database
+            // go, and the archive holds what it did above.
+            let listing = match copy {
+                Some(_) => archive.list(history)?,
+                None => listing.clone(),
+            };
             let (mut generation, mut commits) = (meta.wal_gen, 0u64);
+            // Without a copy, the archive's log files from there on are
+            // read only to find whether any holds a commit: two at a
+            // time, by name, until one is not there. In an object store
+            // a listing of a history with many log files is several
+            // requests one after another; this is one, or two where the
+            // database was let go and its last file holds nothing.
+            if with_log && copy.is_none() {
+                let (archive, old) = (&archive, &old);
+                'files: loop {
+                    let jobs: Vec<crate::layer::Job<Result<u64>>> = [generation, generation + 1]
+                        .into_iter()
+                        .map(|at| -> crate::layer::Job<Result<u64>> {
+                            Box::new(move || {
+                                let mut found = 0;
+                                archive.read_log(history, old, at, &mut |_| {
+                                    found += 1;
+                                    Ok(())
+                                })?;
+                                Ok(found)
+                            })
+                        })
+                        .collect();
+                    for read in crate::layer::at_once(archive.slow(), jobs) {
+                        match read {
+                            // Restored whole, as before.
+                            Ok(found) if found > 0 => return Ok(None),
+                            Ok(_) => generation += 1,
+                            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => break 'files,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
             // As of that checkpoint: what follows is the caller's.
             loop {
-                if !with_log {
+                if !with_log || copy.is_none() {
                     break;
                 }
                 let out = wal::wal_path(dir, &temp, generation);
@@ -892,7 +935,7 @@ impl Engine {
             // Without a copy of the log, a history whose log holds
             // commits after its pages is restored whole, as before.
             if commits > 0 && copy.is_none() {
-                return Ok(false);
+                return Ok(None);
             }
             let mut changed = Vec::new();
             if commits > 0 {
@@ -934,33 +977,45 @@ impl Engine {
             // The new history: where it begins, and the one layer that
             // makes these pages its own: the header under its uuid, and
             // what the log changed.
-            archive.put_from(&child, pages.generation, history)?;
             changed.extend(cached.changed());
             changed.sort_unstable();
             changed.dedup();
             // No commit in it was made after now, where the log gave
             // it any; and else after the pages it was taken up with.
             let time = if commits > 0 { database_protocol::time::now_micros() } else { pages.time };
-            let put = archive.put_layer(&child, meta.wal_gen, time, meta.next_page.max(pages.pages), &changed, &|buf, at| crate::vfs::read_exact_at(&*cached, buf, at));
-            cached.archived(put.is_ok());
-            put?;
+            let len = meta.next_page.max(pages.pages);
+            let layer = Box::new(|| archive.put_layer_opened(&child, meta.wal_gen, time, len, &changed, &|buf, at| crate::vfs::read_exact_at(&*cached, buf, at)));
+            let put = archive.put_from_with(&child, pages.generation, history, &pages.carried(), layer);
+            cached.archived(matches!(put, Ok(Ok(_))));
+            let first = put??;
             cached.set_history(&child)?;
             cached.set_layered(meta.wal_gen)?;
-            Ok(true)
+            // The new history's pages: its one layer, as written, over
+            // those opened above. The database is opened with them, and
+            // does not open them again.
+            Ok(Some((first, child)))
         })();
-        match built {
-            Ok(true) => {}
-            other => {
+        let (first, child) = match built {
+            Ok(Some(made)) => made,
+            Ok(None) => {
                 let _ = sweep();
-                return other;
+                return Ok(false);
             }
-        }
+            Err(e) => {
+                let _ = sweep();
+                return Err(e);
+            }
+        };
         wal::remove_all_logs(vfs, dir, name)?;
         crate::cached::rename_side(vfs, dir, &temp, Some(name))?;
         vfs.rename(&data_path(dir, &temp), &data_path(dir, name))?;
         vfs.sync_dir(dir)?;
+        let mut opened = Arc::try_unwrap(pages).unwrap_or_else(|shared| (*shared).clone());
+        opened.histories.insert(0, child);
+        opened.uptos.insert(0, u64::MAX);
+        opened.add(first);
         let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
-        let db = self.inner.adopt(Database::open(self.inner.vfs.clone(), dir, name, self.inner.cache.clone(), id, self.inner.options_for(name))?);
+        let db = self.inner.adopt(Database::open_taken_up(self.inner.vfs.clone(), dir, name, self.inner.cache.clone(), id, self.inner.options_for(name), Arc::new(opened))?);
         self.inner.databases().insert(name.to_string(), db);
         Ok(true)
     }

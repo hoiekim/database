@@ -1128,9 +1128,11 @@ the old server in between is sent on and nothing takes it up there
 again. Measured on one machine with the archive a local directory, it
 refuses writes for 24 to 42 ms (`PERFORMANCE.md`, "A server added under
 load"), where G7 asks for under a second. In an object store the
-taking up is a few dozen requests made one after another ("What a
-cluster costs"), so at 20 ms a request a move would take about a
-second: not shown against a store. As first written a follower was to
+taking up waits on six requests of the archive one after another, and
+the catalog's few, made at once where they can be: against a store
+that takes 20 ms a request, a database let go is taken up and answers
+in about a third of a second ("What a cluster costs"). A move under
+load in a store is not measured yet. As first written a follower was to
 be added on the server it moves to, which already has the log, and to
 take over as in section 4 without waiting for a timeout: no archive in
 the way, and still the way to take a move in a store under a second.
@@ -1309,8 +1311,10 @@ The names here are to be settled in each phase.
   percentile, memory per server idle and at its peak, binary size, disk
   per warehouse or per row, and CPU for the run (G5).
 - **Where.** Targets in `bench/`, as the comparisons with CockroachDB
-  and rqlite are now. Runs on several machines are made by hand at
-  first, with their machines described in `PERFORMANCE.md`. Their
+  and rqlite are now. The runs of G1 and G2 on several machines are
+  `bench/cluster/run.sh`, which starts the servers, the routers and
+  the clients over ssh and keeps the archive and the catalog in S3;
+  their machines are described in `PERFORMANCE.md` with their figures. Their
   limits go into `bench/thresholds.json` once their spread from run to
   run is known.
 
@@ -1335,9 +1339,12 @@ run; `bench-standard --ycsb` runs YCSB's workloads A, B, C and F. Each has targe
 server, the cluster's router in front of it, Postgres and a single
 node of CockroachDB, and their first figures, one node each on one
 machine, are in `PERFORMANCE.md` ("TPC-C and YCSB, one node each").
-What is left is the run the table names: three servers against
-CockroachDB and TiDB. TiDB speaks MySQL's protocol, for which the
-benchmark has no client; one is added with that run.
+`bench-standard` speaks MySQL's protocol to TiDB too (the target
+`tidb`): TPC-C, with its twelve conditions holding after the run, and
+YCSB ran against one TiDB process on one machine, as a check of the
+client and not a comparison (`PERFORMANCE.md`, "TiDB, spoken to by the
+benchmark"). What is left is the run the table names: three servers
+against CockroachDB and TiDB.
 
 **Phases 1 and 2, as built.** A sharded database is made by `database
 create --shards`, its tables by `create_sharded_table` and
@@ -1357,7 +1364,15 @@ as section 5 hoped: each shard reads a snapshot at the entry's place,
 with no turn and no vote (section 6, "One moment for the whole query"). A
 reading transaction reads each shard as of when it came to it. Left
 for a later phase: routing in the clients other than the Rust one
-(phase 6).
+(phase 6). G2, which phase 1 is done when, is not yet shown: on one machine
+the servers share its cores and its disk, and YCSB A stays flat from
+one shard to eight. The run that shows it, YCSB A and F on three
+servers of their own and on twelve, with clients on machines of their
+own and the log on three copies, is `bench/cluster/run.sh` (`g2 3`,
+`g2 12`, then `ratio`, which prints the durable writes a second of
+each and the one against the other), checked at a small scale on one
+machine and not made, for want of the machines (`PERFORMANCE.md`, "On
+machines of their own").
 
 **Phase 3, as built.** Section 3, as it now reads: a layer for each
 checkpoint, put together sixteen at a time; a data file that is a
@@ -1368,11 +1383,20 @@ copied (`DESIGN.md`, "Pages in the archive"). Measured
 server that has none of it answers its first request in 5 to 11 ms
 from a megabyte to 4.8 GB, where it took 3.7 s at a gigabyte; one of
 4.8 GB is served by servers that keep 400 MB of it. G1's terabyte was
-not run, for want of the disk. In an object store a wake is 39 to 61
-requests of it, made one after another, so about a second where a
-request takes 20 ms: G1's half a second is met with the archive in a
-directory, and not shown against a store. Compressed pages are phase
-5's, and so is reading a shard that sleeps where it lies (section 6).
+not run, for want of the disk. In an object store a wake asks the store
+what it can at once ("Pages in the archive" of `DESIGN.md`): it waits
+on 17 requests one after another, however large the database and
+however many histories it was carried through, where it made 40 to 69
+in turn. Against the tests' stand-in for a store, with each request
+held 20 ms, a database woken on a server that has none of it answers
+its first request in 357 to 360 ms in the middle of five wakes, from a
+megabyte to 980 MB, where it took 0.8 to 1.4 s (`PERFORMANCE.md`, "In
+an object store"). G1 itself is not yet shown: its terabyte, on
+servers of their own whose volumes hold a tenth of it, with the
+archive in S3, is the run that `bench/cluster/run.sh g1` makes
+(`PERFORMANCE.md`, "On machines of their own"), and it has not been
+made, for want of the machines. Compressed pages are phase 5's, and
+so is reading a shard that sleeps where it lies (section 6).
 
 **Phase 4, as built.** Section 4, as it now reads, which is not Raft's
 log: a server that takes a shard over begins a history of its own, so
@@ -1434,7 +1458,9 @@ it starts, answers a fifth of the rows in 9.9 to 14.7 s, which is
 G7's share within a minute, and ends with two of the eight; each of
 the two shards that move refuses writes for 24 to 42 ms, where G7
 asks under a second, and no shard moves more than once. In an object
-store a move is not shown under a second (section 7). And growing in
+store a move is not measured: a shard let go and taken up answers in
+about a third of a second against a store held to 20 ms a request
+(section 7). And growing in
 place (section 7): a server on its own joins a cluster with its
 directory as it is (R-O28), and a database of the cluster is made
 sharded where it is and its shards split (R-O29), with every answered

@@ -25,7 +25,8 @@ use std::sync::Arc;
 
 use database_client::*;
 
-use crate::tpcc::{pg_transaction, Outcome};
+use crate::mysql::P;
+use crate::tpcc::{my_transaction, pg_transaction, Outcome};
 use crate::{measure, mix, Target, Timing};
 
 /// How many records: `BENCH_YCSB_RECORDS`, 100,000 unless set.
@@ -37,6 +38,31 @@ pub fn records() -> u64 {
 /// 100,000 unless set.
 pub fn operations() -> u64 {
     std::env::var("BENCH_YCSB_OPERATIONS").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(100_000)
+}
+
+/// Whether the records are there already, loaded by another client
+/// machine or an earlier run: `BENCH_YCSB_LOADED=1`. The run on several
+/// machines loads them once, from one.
+pub fn loaded() -> bool {
+    std::env::var("BENCH_YCSB_LOADED").is_ok_and(|v| v == "1")
+}
+
+/// Which workloads run: `BENCH_YCSB_WORKLOADS`, their letters separated
+/// by commas (`A,F`), all four unless set.
+pub fn wanted(index: usize) -> bool {
+    match std::env::var("BENCH_YCSB_WORKLOADS") {
+        Ok(list) => list.split(',').any(|letter| WORKLOADS[index].0.starts_with(&format!("{}:", letter.trim()))),
+        Err(_) => true,
+    }
+}
+
+/// Where this client's requests begin in the workload's sequence:
+/// `BENCH_CLIENT`, the number of this client machine among several, 0
+/// unless set. Each then asks for records of its own drawing, from the
+/// same distribution, where machines that drew alike would ask the
+/// same records at the same moments.
+fn client() -> u64 {
+    std::env::var("BENCH_CLIENT").ok().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
 const FIELDS: usize = 10;
@@ -145,6 +171,10 @@ pub async fn load(target: &Target, records: u64) -> Timing {
             let columns: Vec<String> = fields().iter().map(|f| format!("{f} text NOT NULL")).collect();
             target.pg(0).batch_execute(&format!("CREATE TABLE usertable (ycsb_key text PRIMARY KEY, {})", columns.join(", "))).await.expect("the table");
         }
+        Target::My(_) => {
+            let columns: Vec<String> = fields().iter().map(|f| format!("{f} text NOT NULL")).collect();
+            target.my(0).batch_execute(&format!("CREATE TABLE usertable (ycsb_key varchar(64) PRIMARY KEY, {})", columns.join(", "))).await.expect("the table");
+        }
     }
     const PART: u64 = 100;
     let target = target.clone();
@@ -160,9 +190,13 @@ pub async fn load(target: &Target, records: u64) -> Timing {
                     }
                     db.insert(insert).await.expect("loading the records");
                 }
-                Target::Pg(_) => {
+                Target::Pg(_) | Target::My(_) => {
                     let rows: Vec<String> = numbers.map(|n| format!("('{}', {})", key(n), (0..FIELDS as u64).map(|f| format!("'{}'", value(n * 16 + f))).collect::<Vec<_>>().join(", "))).collect();
-                    target.pg(worker).batch_execute(&format!("INSERT INTO usertable VALUES {}", rows.join(", "))).await.expect("loading the records");
+                    let sql = format!("INSERT INTO usertable VALUES {}", rows.join(", "));
+                    match &target {
+                        Target::Pg(_) => target.pg(worker).batch_execute(&sql).await.expect("loading the records"),
+                        _ => target.my(worker).batch_execute(&sql).await.expect("loading the records"),
+                    }
                 }
             }
         }
@@ -178,7 +212,7 @@ pub async fn run(target: &Target, index: usize, records: u64, connections: usize
     measure(connections, operations(), move |worker, n| {
         let (target, zipf) = (target.clone(), zipf.clone());
         async move {
-            let r = mix(n.wrapping_add(0x5C5B_0000 * (index as u64 + 1)));
+            let r = mix(n.wrapping_add(0x5C5B_0000 * (index as u64 + 1)).wrapping_add(client() << 40));
             let record = key(zipf.record(r));
             let read = r % 100 < reads;
             let field = (r >> 8) as usize % FIELDS;
@@ -215,6 +249,22 @@ pub async fn run(target: &Target, index: usize, records: u64, connections: usize
                         let pg = pg_conn;
                         pg.query_one("SELECT * FROM usertable WHERE ycsb_key = $1 FOR UPDATE", &[&record]).await?;
                         pg.execute(&sql, &[&record, &new]).await?;
+                        Ok(Outcome::Committed)
+                    });
+                }
+                (Target::My(_), true, _) => {
+                    assert_eq!(target.my(worker).query("SELECT * FROM usertable WHERE ycsb_key = $1", &[P::S(&record)]).await.expect("a read").len(), 1);
+                }
+                (Target::My(_), false, false) => {
+                    let sql = format!("UPDATE usertable SET field{field} = $2 WHERE ycsb_key = $1");
+                    assert_eq!(target.my(worker).execute(&sql, &[P::S(&record), P::S(&new)]).await.expect("an update"), 1);
+                }
+                (Target::My(my), false, true) => {
+                    let sql = format!("UPDATE usertable SET field{field} = $2 WHERE ycsb_key = $1");
+                    let conn = target.my(worker);
+                    my_transaction!(conn, &my.retried, "a read-modify-write", async {
+                        conn.query_one("SELECT * FROM usertable WHERE ycsb_key = $1 FOR UPDATE", &[P::S(&record)]).await?;
+                        conn.execute(&sql, &[P::S(&record), P::S(&new)]).await?;
                         Ok(Outcome::Committed)
                     });
                 }

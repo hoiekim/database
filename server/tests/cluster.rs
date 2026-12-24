@@ -110,6 +110,17 @@ impl Shared {
         None
     }
 
+    /// Makes every request of the stand-in store wait this long before
+    /// it is answered, as one across a network does. Nothing where the
+    /// store is a directory or a real one.
+    #[cfg_attr(not(feature = "objects"), allow(unused_variables))]
+    fn slow_store(&self, latency: Duration) {
+        #[cfg(feature = "objects")]
+        if let Some(faults) = &self.store.faults {
+            faults.latency.store(latency.as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
     fn catalog(&self) -> Catalog {
         Catalog::at(&self.cluster(), self.objects().as_ref()).unwrap()
     }
@@ -977,6 +988,14 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     if pages > 0 {
         println!("servers keep {pages} MB of their databases' pages");
     }
+    // CLUSTER_STORE_MS: how long each request of the stand-in store
+    // waits before it is answered while databases are let go and woken,
+    // and what they hold is read, as one across a network does. Unset:
+    // no wait.
+    let latency = Duration::from_micros(std::env::var("CLUSTER_STORE_MS").ok().and_then(|ms| ms.parse::<f64>().ok()).map_or(0, |ms| (ms * 1000.0) as u64));
+    if !latency.is_zero() {
+        println!("each request of the store waits {latency:?} while databases are let go, woken and read");
+    }
     let shared = Shared::new();
     let node = |port: u16| {
         let (archive, cluster, objects) = (shared.archive(), shared.cluster(), shared.objects());
@@ -1049,6 +1068,7 @@ async fn what_a_cluster_costs() -> DbResult<()> {
             db.insert(insert).await?;
         }
         drop(db);
+        shared.slow_store(latency);
         let (mut let_go, mut woken, mut again) = (Vec::new(), Vec::new(), Vec::new());
         let (mut to_let_go, mut to_wake, mut to_connect) = (0, 0, 0);
         for _ in 0..5 {
@@ -1058,6 +1078,9 @@ async fn what_a_cluster_costs() -> DbResult<()> {
             holder.admin().detach(&name).await?;
             let_go.push(ms(from));
             let gone = shared.asked().unwrap_or(0);
+            if std::env::var_os("DATABASE_TEST_OBJECTS_TRACE").is_some() {
+                eprintln!("woken from here");
+            }
             let from = Instant::now();
             let db = Client::connect_url(&url(&router, &name)).await?;
             assert!(db.get("events", [rows]).await?.is_some());
@@ -1095,6 +1118,7 @@ async fn what_a_cluster_costs() -> DbResult<()> {
         let all = column::<i64>(&db.query(Query::table("events").planned().select("n", count())).await?, "n")[0];
         assert_eq!(all, rows);
         println!("  every row counted: {:.1} s; on the server's volume: {:.0} MB", from.elapsed().as_secs_f64(), taken(&name));
+        shared.slow_store(Duration::ZERO);
         if shared.asked().is_some() {
             println!("  requests of the store: {} to let go, {} to wake, {} to connect awake", to_let_go / 5, to_wake / 5, to_connect / 5);
         }

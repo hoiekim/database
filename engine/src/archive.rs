@@ -194,6 +194,24 @@ impl Listing {
     }
 }
 
+/// The trailer of the base `name` of `history`, at the end of `file`.
+#[inline(always)]
+fn trailer_of(file: &dyn File, name: &str, history: &str, generation: u64) -> Result<Base> {
+    let len = file.len()?;
+    let bad = || damaged(format!("{name} of {history} in the archive is damaged: it does not end as a base ends"));
+    if len < TRAILER_LEN {
+        return Err(bad());
+    }
+    let mut trailer = vec![0u8; TRAILER_LEN as usize];
+    read_exact_at(file, &mut trailer, len - TRAILER_LEN)?;
+    let field = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap());
+    let base = Base { generation: field(8), time: field(16) as i64, len: field(24), crc: u32::from_le_bytes(trailer[32..36].try_into().unwrap()) };
+    if trailer != base.trailer() || base.generation != generation || base.len != len - TRAILER_LEN {
+        return Err(bad());
+    }
+    Ok(base)
+}
+
 /// What a base's trailer says of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Base {
@@ -262,6 +280,17 @@ impl Archive {
         &*self.vfs
     }
 
+    /// Whether what is asked of the archive waits long (`Vfs::slow`).
+    #[cfg(feature = "cluster")]
+    pub(crate) fn slow(&self) -> bool {
+        self.vfs.slow()
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn vfs_arc(&self) -> Arc<dyn Vfs> {
+        self.vfs.clone()
+    }
+
     pub(crate) fn history_dir(&self, history: &str) -> PathBuf {
         self.dir.join(history)
     }
@@ -276,8 +305,24 @@ impl Archive {
     /// The bases and log files of a history. A file still being written
     /// is not one yet.
     pub fn list(&self, history: &str) -> Result<Listing> {
+        self.list_with(history, |vfs, dir| vfs.list(dir))
+    }
+
+    /// `list`, as far as the log files, which it does not list: what a
+    /// history's pages are found by (`Pages::open`). A history that
+    /// keeps many days of its log has thousands of log files, and in an
+    /// object store a listing of them takes a request for each thousand,
+    /// one after another; the names of its other files all come before
+    /// theirs.
+    #[cfg(feature = "cluster")]
+    pub fn list_pages(&self, history: &str) -> Result<Listing> {
+        self.list_with(history, |vfs, dir| vfs.list_before(dir, "wal-"))
+    }
+
+    #[inline(always)]
+    fn list_with(&self, history: &str, list: impl Fn(&dyn Vfs, &Path) -> std::io::Result<Vec<String>>) -> Result<Listing> {
         let mut listing = Listing::default();
-        let files = match self.vfs.list(&self.history_dir(history)) {
+        let files = match list(&*self.vfs, &self.history_dir(history)) {
             Ok(files) => files,
             // No directory of that name in an archive that can be read
             // is a history with nothing in it yet. An archive that
@@ -508,24 +553,28 @@ impl Archive {
         Ok(self.vfs.open(&self.history_dir(history).join(name), false)?)
     }
 
+    /// `open`, of a file whose last `tail` bytes are read next
+    /// (`Vfs::open_with_tail`).
+    #[cfg(feature = "cluster")]
+    pub(crate) fn open_with_tail(&self, history: &str, name: &str, tail: u64, most: u64) -> Result<Arc<dyn File>> {
+        Ok(self.vfs.open_with_tail(&self.history_dir(history).join(name), tail, most)?)
+    }
+
     /// Reads a base's trailer. The bytes before it are not read: see
     /// `copy_base`.
     pub fn base(&self, history: &str, generation: u64) -> Result<Base> {
         let name = base_file(generation);
         let file = self.open(history, &name)?;
-        let len = file.len()?;
-        let bad = || damaged(format!("{name} of {history} in the archive is damaged: it does not end as a base ends"));
-        if len < TRAILER_LEN {
-            return Err(bad());
-        }
-        let mut trailer = vec![0u8; TRAILER_LEN as usize];
-        read_exact_at(&*file, &mut trailer, len - TRAILER_LEN)?;
-        let field = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap());
-        let base = Base { generation: field(8), time: field(16) as i64, len: field(24), crc: u32::from_le_bytes(trailer[32..36].try_into().unwrap()) };
-        if trailer != base.trailer() || base.generation != generation || base.len != len - TRAILER_LEN {
-            return Err(bad());
-        }
-        Ok(base)
+        trailer_of(&*file, &name, history, generation)
+    }
+
+    /// `base`, and the file opened to read it, for whoever reads its
+    /// pages next: in an object store each opening is a request.
+    #[cfg(feature = "cluster")]
+    pub fn base_opened(&self, history: &str, generation: u64) -> Result<(Base, Arc<dyn File>)> {
+        let name = base_file(generation);
+        let file = self.open(history, &name)?;
+        Ok((trailer_of(&*file, &name, history, generation)?, file))
     }
 
     /// Reads a base whole, giving its bytes to `out` in order if there

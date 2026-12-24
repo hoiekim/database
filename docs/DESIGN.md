@@ -754,9 +754,46 @@ header is brought, given a uuid of its own (`Store::rebrand`), and
 written to the archive as the first layer of the new history, beside
 a file that names the history it carries on and where. Its pages are
 its own layers' and, under them, the old history's as of that point.
-The old history's layers are opened once for all of that, and once
-more by the database it then is, when it first reads a page that is
-not here: in an object store each opening of a layer is a request.
+The old history's layers are opened once for all of that, and the
+database it then is reads them as they were opened, with its first
+layer as it was written: none is opened again.
+
+**A take-up asks the store what it can at once** (`Pages::open_listed`,
+`at_once`). In an object store each listing and each file opened is a
+request, of tens of milliseconds, and a take-up made them one after
+another: 40 for a database carried through two histories, about 0.8 s
+at 20 ms a request. Now the file that names the history carried on
+also holds, a line each, every history under that one and the log file
+each is read as of, so whoever takes the database up next lists them
+all at once, whatever the chain's length; every layer and the base of
+all of them are then opened at once, a layer's head and its index
+together where the layer may be longer than what a first read fetches
+(`Vfs::open_with_tail`; its name says how long it can be); the
+take-up's listings stop at the log files, whose names sort after the
+others' (`Archive::list_pages`), and the log files after the pages are
+looked for by name, two at a time. (`Pages::open` lists the first
+history whole: a read where it lies asks those log files whether any
+commit follows the pages.) And the
+three files of the new history are written at once; and what the
+archive holds of the new history's log is read after the first request
+is answered, by the engine's checkpoints, since there is no log file
+here to give it. A file that names nothing more, as an earlier build
+wrote it, is followed a history at a time, as before; what one names
+is only where to look, and the listings decide which histories are
+read. So a take-up waits on six requests one after another in
+the archive, whatever the database's size and history.
+
+**At once only where the store is slow** (`Vfs::slow`). What is made
+at once runs on threads, one for each request, and a thread costs more
+than a request that is answered in the same machine: against the tests'
+store, which answers in the process, reading 64 shards where they lie
+took a third longer on threads. So the store keeps how long its
+requests have taken lately (an average that weighs the newest an
+eighth), and they are made at once only while that is a millisecond or
+more; a disk, and a store that answers sooner, have them made one after
+another, and the file that names the histories under the one carried
+on is then not read, since it saves only time.
+
 So the invariant of the archive stands, that a database on another
 server is another history: whatever the server that had it may still
 write to the old one is not read. A history that has commits in its
@@ -2623,10 +2660,30 @@ system and no more, and says so of anything else it is asked. A file
 being written is an upload nobody can see, sent in parts of 8 MiB as
 they fill, and the rename completes it under the file's own name: so
 "whole or not at all" is the store's own promise and costs no copy. A
-file is opened by reading its first 8 MiB, which says its length and
-is most files whole; a base is then read in pieces that size. The
-names are the archive's, so a history in a bucket is the directory it
-would have been, and the commands that read an archive read it.
+file is opened by reading its first 128 KiB, which says its length and
+is most files whole. A file of 8 MiB or less is fetched whole at its
+first read past that: one request, as one for a part of it would be.
+In a larger one, a read that goes on forward from what was fetched, by
+no more than 8 MiB, as a base or a log file is read from front to back
+or a layer's pages in their order, fetches 8 MiB ahead; a read anywhere
+else, as one page of a layer is read, fetches 128 KiB from where it is,
+since at tens of megabytes a second 8 MiB would take longer than the
+request. A file keeps the last four stretches it fetched, one for each
+of several readers, as a count reads a layer from every core; nothing
+is held while the store is asked, so readers wait on no one's request
+but their own. The names
+are the archive's, so a history in a bucket is the directory it would
+have been, and the commands that read an archive read it.
+
+**What a wake waits on is asked at once**, where the store is slow
+("Pages in the archive"). A router reads each server's record at the
+same time to choose one; the server it chooses
+asks only whether the database's record it has just read is still the
+newest (`Catalog::still`: one request, for the record after it, where
+reading the newest is two); and the take-up's requests in the archive
+are made together as "Pages in the archive" says. A wake from the
+archive then waits on seventeen requests one after another, at any
+size.
 
 **The catalog needed one thing said in another way.** Its protocol is
 a compare-and-swap made of "create this name only if nobody has". In a
@@ -2663,10 +2720,7 @@ the `tls` feature has already brought.
 
 **What is not there.** Credentials that renew themselves: a key is
 read from the environment once. Any store but those that speak this
-interface. And a wake that does not move the database's bytes twice:
-a database taken up from the archive is a new history, whose base is
-written back, which a directory hides and a store does not
-(`docs/PERFORMANCE.md`, "In an object store").
+interface.
 
 ## Moving a database between two servers (`client.rs`)
 

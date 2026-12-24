@@ -45,6 +45,10 @@ pub struct Faults {
     pub uploads: AtomicUsize,
     /// Requests answered, ever.
     pub requests: AtomicU64,
+    /// How long every request waits before it is answered, in
+    /// microseconds: what a store across a network takes. Requests made
+    /// at once wait at once.
+    pub latency: AtomicU64,
 }
 
 #[derive(Default)]
@@ -180,8 +184,13 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
         seen.drain(..end + len);
         let head = method == "HEAD";
         faults.requests.fetch_add(1, Ordering::Relaxed);
+        let latency = faults.latency.load(Ordering::Relaxed);
+        if latency > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(latency));
+        }
         if std::env::var_os("DATABASE_TEST_OBJECTS_TRACE").is_some() {
-            eprintln!("store: {method} {target} {}", headers.get("range").map_or("", |range| range.as_str()));
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            eprintln!("store: {}.{:03} {method} {target} {}", at.as_secs() % 1000, at.subsec_millis(), headers.get("range").map_or("", |range| range.as_str()));
         }
         // A request is signed, or it is nobody's.
         if !headers.get("authorization").is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 ")) || !headers.contains_key("x-amz-content-sha256") {
@@ -242,8 +251,11 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
                 None => failure(&mut stream, "404 Not Found", "NoSuchKey", head),
                 Some(bytes) => match headers.get("range").filter(|_| !faults.no_ranges.load(Ordering::Relaxed)).and_then(|range| range.strip_prefix("bytes=")).and_then(|range| range.split_once('-')) {
                     Some((first, last)) => {
-                        let first: usize = first.parse().unwrap_or(0);
-                        let last: usize = last.parse::<usize>().unwrap_or(usize::MAX).min(bytes.len().saturating_sub(1));
+                        // `bytes=-N`: the last N.
+                        let (first, last) = match first {
+                            "" => (bytes.len().saturating_sub(last.parse().unwrap_or(0)), bytes.len().saturating_sub(1)),
+                            first => (first.parse().unwrap_or(0), last.parse::<usize>().unwrap_or(usize::MAX).min(bytes.len().saturating_sub(1))),
+                        };
                         if first >= bytes.len() {
                             failure(&mut stream, "416 Range Not Satisfiable", "InvalidRange", head)
                         } else {

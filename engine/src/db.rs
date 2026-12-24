@@ -397,7 +397,7 @@ impl Database {
         }
         let file = vfs.open(&making, true)?;
         #[cfg(feature = "cluster")]
-        let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, true)?;
+        let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, true, None)?;
         let store = Arc::new(Store::create(file, cache, store_id, uuid, options.limits)?);
         let mut wal = Wal::create(vfs.clone(), dir, name, uuid, 1, 0, options.sync)?;
         if options.archive.is_some() {
@@ -418,9 +418,30 @@ impl Database {
     /// Opens a database, replaying whatever its log holds beyond the
     /// last checkpoint.
     pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, cache: Arc<PageCache>, store_id: u32, options: Options) -> Result<Arc<Database>> {
+        Self::open_with(vfs, dir, name, cache, store_id, options, None)
+    }
+
+    /// `open`, of a database just taken up from the archive
+    /// (`Engine::take_up`), with its history's pages as they were just
+    /// opened there: they are not opened again. Nor is the archive read
+    /// for what it holds of the history's log before the first request
+    /// is answered: there is no log file here to give it, and what it
+    /// holds is read when the engine's checkpoints first look at the
+    /// database. In an object store each is a request.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn open_taken_up(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, cache: Arc<PageCache>, store_id: u32, options: Options, pages: Arc<crate::layer::Pages>) -> Result<Arc<Database>> {
+        Self::open_with(vfs, dir, name, cache, store_id, options, Some(pages))
+    }
+
+    // Inlined into `open`, so that a build without `cluster` is what it
+    // was before there was a second way in.
+    #[cfg_attr(not(feature = "cluster"), inline(always))]
+    fn open_with(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, cache: Arc<PageCache>, store_id: u32, options: Options, #[cfg(feature = "cluster")] opened: Option<Arc<crate::layer::Pages>>, #[cfg(not(feature = "cluster"))] _opened: Option<()>) -> Result<Arc<Database>> {
         let file = vfs.open(&data_path(dir, name), false)?;
         #[cfg(feature = "cluster")]
-        let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, false)?;
+        let taken_up = opened.is_some();
+        #[cfg(feature = "cluster")]
+        let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, false, opened)?;
         let (store, meta, catalog_bytes, unchecked) = Store::open(file, cache, store_id, options.limits)?;
         let store = Arc::new(store);
         if let Some(copy) = unchecked {
@@ -566,7 +587,7 @@ impl Database {
         // it, as soon as the checkpointer looks, while the database is
         // served. The log stays here until the archive has it.
         #[cfg(feature = "cluster")]
-        if db.base_due.load(Ordering::Relaxed) {
+        if db.base_due.load(Ordering::Relaxed) || taken_up {
             *held(&db.archive_failed) = Some((Instant::now(), Duration::ZERO));
             return Ok(db);
         }
@@ -588,7 +609,7 @@ impl Database {
     /// wrote meanwhile, among pages of the one before, is a page of
     /// another moment than theirs.
     #[cfg(feature = "cluster")]
-    fn cached(vfs: &dyn Vfs, dir: &Path, name: &str, file: Arc<dyn crate::vfs::File>, options: &Options, new: bool) -> Result<(Arc<dyn crate::vfs::File>, Option<Arc<crate::cached::Cached>>)> {
+    fn cached(vfs: &dyn Vfs, dir: &Path, name: &str, file: Arc<dyn crate::vfs::File>, options: &Options, new: bool, opened: Option<Arc<crate::layer::Pages>>) -> Result<(Arc<dyn crate::vfs::File>, Option<Arc<crate::cached::Cached>>)> {
         use crate::cached::{side_path, Cached};
         let (Some(archive), Some(budget)) = (&options.archive, &options.layers) else { return Ok((file, None)) };
         if new && vfs.exists(&side_path(dir, name)) {
@@ -599,7 +620,11 @@ impl Database {
             let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and what says where the others are is damaged")))?;
             let (from, of) = (archive.clone(), history.clone());
             let upto = cached.layered().filter(|_| options.archive_read_only);
-            cached.read_from(Box::new(move || crate::layer::Pages::open(&from, &of, upto)));
+            let source: crate::cached::Source = Box::new(move || crate::layer::Pages::open(&from, &of, upto));
+            match opened {
+                Some(pages) => cached.read_from_opened(source, pages),
+                None => cached.read_from(source),
+            }
             let whole = cached.layered().is_some() && crate::store::Store::peek(&*cached).is_ok_and(|meta| cached.layered() == Some(meta.wal_gen));
             if !whole {
                 let pages = crate::layer::Pages::open(archive, &history, upto)?.ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and the archive holds none of {history}")))?;
