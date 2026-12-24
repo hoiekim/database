@@ -51,6 +51,8 @@ struct Shared {
     /// What splits a shard by itself, and so merges two: nothing, unless
     /// a test is of that (`ClusterConfig::split_bytes`, `split_commits`).
     split: (u64, u64),
+    /// On how many servers a part's log is kept, where there are three.
+    copies: u8,
     #[cfg(feature = "objects")]
     store: common::store::Store,
 }
@@ -71,6 +73,7 @@ impl Shared {
             settle_after: Duration::from_secs(10),
             balance: Duration::ZERO,
             split: (0, 0),
+            copies: 3,
             #[cfg(feature = "objects")]
             store: common::store::Store::new(),
         }
@@ -124,13 +127,13 @@ impl Shared {
     }
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
-        let (archive, cluster, warm, objects, lock_wait, settle_after, balance, (split_bytes, split_commits)) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after, self.balance, self.split);
+        let (archive, cluster, warm, objects, lock_wait, settle_after, balance, (split_bytes, split_commits), copies) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after, self.balance, self.split, self.copies);
         TestServer::start_with(dir, move |config| {
             config.lock_wait = lock_wait.unwrap_or(config.lock_wait);
             config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { idle, warm, settle_after, balance, split_bytes, split_commits, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
+            config.cluster = Some(ClusterConfig { idle, warm, settle_after, balance, split_bytes, split_commits, copies, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
         .await
     }
@@ -2375,6 +2378,136 @@ async fn what_growing_by_itself_costs() -> DbResult<()> {
     let rows = every_answered_row(&shop, &answered).await?;
     println!("{rows} rows were answered, and every one is there; the database has {} shards", shards());
     drop(servers);
+    Ok(())
+}
+
+/// A sharded database of two shards on one server of three, each shard
+/// written to by two clients with no pause, the cluster's archive and
+/// catalog in the stand-in store, which answers each request `latency`
+/// late: the server gives one shard to another for its load. With
+/// `copies` 3, by the shard's log (`cluster::hand_over`); with 1,
+/// through the archive. Returns the longest the shard that moved went
+/// without an answered write, from when it moved, and whether it went
+/// by its log; every answered row is checked to be there.
+#[cfg(feature = "objects")]
+async fn moved(copies: u8, latency: u64) -> DbResult<(Duration, bool)> {
+    use std::time::Instant;
+    let mut shared = Shared::new();
+    (shared.balance, shared.copies) = (Duration::from_millis(250), copies);
+    let servers = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&format!("{}?pool=8", url(&router, "shop"))).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    // Both on the first server.
+    let direct = |server: &TestServer| {
+        let url = format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}", server.port);
+        async move { Client::connect_url(&url).await }
+    };
+    for name in ["shop--0", "shop--1"] {
+        if let Some(holder) = servers.iter().find(|server| catalog.read(name).unwrap().is_some_and(|record| record.loaded && record.node == at(server))) {
+            if holder.port == servers[0].port {
+                continue;
+            }
+            direct(holder).await?.admin().detach(name).await?;
+        }
+        let taking = direct(&servers[0]).await?;
+        again(false, || {
+            let taking = taking.clone();
+            async move { taking.admin().attach(name, false).await }
+        })
+        .await?;
+    }
+    if let Some(faults) = &shared.store.faults {
+        faults.latency.store(latency, Ordering::Relaxed);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered: Vec<Arc<Mutex<Vec<(i64, Instant)>>>> = (0..2).map(|_| Arc::default()).collect();
+    let mut writing = Vec::new();
+    for shard in 0..2u32 {
+        for writer in 0..2i64 {
+            let (shop, stop, answered) = (shop.clone(), stop.clone(), answered[shard as usize].clone());
+            writing.push(tokio::spawn(async move {
+                let mut id = 3_000_000_000 + writer * 100_000_000;
+                while !stop.load(Ordering::Relaxed) {
+                    id = (id + 1..).find(|id| hoie_database::shard_of(&[Value::Int(*id)], 2) == shard).unwrap();
+                    match tokio::time::timeout(ANSWERED_WITHIN, shop.insert(Insert::into("notes").set("id", id).set("body", "x"))).await {
+                        Ok(Ok(_)) => answered.lock().unwrap().push((id, Instant::now())),
+                        Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(2)).await,
+                        Err(_) => UNANSWERED.lock().unwrap().push(id),
+                    }
+                }
+            }));
+        }
+    }
+    let first = at(&servers[0]);
+    let began = Instant::now();
+    let (shard, moved_at) = loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some(shard) = (0..2usize).find(|n| catalog.read(&format!("shop--{n}")).unwrap().is_some_and(|record| record.node != first)) {
+            break (shard, Instant::now());
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "no shard was given away in two minutes");
+    };
+    let record = catalog.read(&format!("shop--{shard}")).unwrap().unwrap();
+    // Handed by its log, the record that gives it away names the first
+    // server as a follower; through the archive, as no server's to keep.
+    let by_log = record.followers.contains(&first);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    none_unanswered(&catalog, 3_000_000_000..4_000_000_000);
+    if let Some(faults) = &shared.store.faults {
+        faults.latency.store(0, Ordering::Relaxed);
+    }
+    let all: Arc<Mutex<Vec<(i64, Instant)>>> = Arc::new(Mutex::new(answered.iter().flat_map(|rows| rows.lock().unwrap().clone()).collect()));
+    every_answered_row(&shop, &all).await?;
+    // From a second before the record changed, which the hold comes
+    // before.
+    let times: Vec<Instant> = answered[shard].lock().unwrap().iter().map(|(_, at)| *at).filter(|at| *at + Duration::from_secs(1) >= moved_at).collect();
+    let mut sorted = times;
+    sorted.sort();
+    drop(servers);
+    Ok((sorted.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or_default(), by_log))
+}
+
+// R-O33. A shard whose log other servers keep is given to another server
+// by its log: every answered write is there afterwards.
+#[cfg(feature = "objects")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_is_moved_by_its_log_with_every_answered_write() -> DbResult<()> {
+    let _alone = LOAD.write().await;
+    let (_, by_log) = moved(3, 0).await?;
+    assert!(by_log, "the shard went through the archive");
+    Ok(())
+}
+
+/// Not a test: how long a shard refuses writes while it moves to
+/// another server, by its log and through the archive, with the archive
+/// in the stand-in store `CLUSTER_LATENCY_MS` (20) from the servers.
+/// `docs/PERFORMANCE.md`, "A move by the log", has a run of it.
+///
+/// ```sh
+/// cargo test --release -p hoie-database --features cluster,objects --test cluster what_a_move_costs -- --ignored --nocapture
+/// ```
+#[cfg(feature = "objects")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand"]
+async fn what_a_move_costs() -> DbResult<()> {
+    let latency: u64 = std::env::var("CLUSTER_LATENCY_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(20);
+    for (copies, what) in [(3, "by its log"), (1, "through the archive")] {
+        let mut runs = Vec::new();
+        for _ in 0..5 {
+            let (waited, by_log) = moved(copies, latency).await?;
+            assert_eq!(by_log, copies == 3);
+            runs.push(waited);
+        }
+        runs.sort();
+        println!("a shard moved {what}, the store {latency} ms away: no write answered for at most {runs:?}");
+    }
     Ok(())
 }
 

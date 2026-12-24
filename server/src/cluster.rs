@@ -1663,6 +1663,16 @@ async fn grow(state: &Arc<State>, growing: &mut Growing, took: u64) {
 /// up take.
 pub(crate) async fn give(state: &Arc<State>, name: &str, to: &str) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    // One whose log other servers keep goes by having `to` keep it too,
+    // and take it over: nothing goes to the archive while it is held.
+    if let Some(leading) = cluster.following.leading_of(name) {
+        match hand_over(state, name, to, &leading).await {
+            Ok(()) => return Ok(()),
+            // Nothing was given: through the archive, as any other.
+            Err(e) if e.code != ErrorCode::LockTimeout => eprintln!("database: cluster: {name:?} is not handed to {to} by its log ({}): it is given through the archive", e.message),
+            Err(e) => return Err(e),
+        }
+    }
     {
         let _turn = cluster.turn(name).await;
         let (work, asked, target) = (state.clone(), name.to_string(), to.to_string());
@@ -1676,6 +1686,101 @@ pub(crate) async fn give(state: &Arc<State>, name: &str, to: &str) -> DbResult<(
     }
     cluster.peers.forget(name);
     let _ = cluster.peers.ask(state, name, &database_protocol::message::Request::Ping, 1).await;
+    Ok(())
+}
+
+/// How long a database that is handed to another server by its log
+/// waits, held, for that server to say it has the last of it.
+const HANDED_WAIT: Duration = Duration::from_secs(2);
+
+/// Gives the database `name`, whose log this server keeps on followers
+/// (`leading`), to the server `to` by its log (`docs/SCALING.md`,
+/// section 7): `to` is made one of its followers, if it is not, while
+/// the database answers (`Following::replace`); then the database is
+/// held, `to` is waited for until it has every commit, and one write of
+/// the record gives it the database in the next term, with this server
+/// among its followers in place of `to`. `to` takes it up as a server
+/// that takes a database over does, from the archive's pages and the
+/// copy of the log it keeps; nothing of the log goes to the archive
+/// while writes wait. Writes wait for the hold, the last commits to
+/// reach `to`, the record and `to` taking it up.
+///
+/// An error before the record is written leaves the database here,
+/// answering as before.
+async fn hand_over(state: &Arc<State>, name: &str, to: &str, leading: &Arc<crate::follow::Leading>) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    let followers = leading.followers();
+    if !followers.iter().any(|node| node == to) {
+        // In place of a follower that is not `to`: the last named, as
+        // the copies stay three.
+        let out: Vec<String> = followers.iter().rev().take(1).cloned().collect();
+        if !cluster.following.replace(state, leading, &out, Some(vec![to.to_string()]), false).await? {
+            return Err(DbError::new(ErrorCode::Unavailable, format!("the record of {name:?} changed while {to} was given its log")));
+        }
+    }
+    let _turn = cluster.turn(name).await;
+    let db = state.engine.database(name).map_err(|e| e.into_db())?;
+    let wait = GIVE_WAIT.min(state.config.lock_wait);
+    let version = {
+        let db = db.clone();
+        blocking(move || db.hold(wait)).await?.map_err(|e| e.into_db())?
+    };
+    let made = async {
+        {
+            let db = db.clone();
+            blocking(move || db.settle(version)).await?.map_err(|e| e.into_db())?;
+        }
+        if !cluster.following.until_kept_by(leading, to, HANDED_WAIT).await {
+            return Err(DbError::new(ErrorCode::Unavailable, format!("{to} did not have the last of the log of {name:?} within {HANDED_WAIT:?}")));
+        }
+        let (catalog, asked, me, to, history) = (cluster.catalog.clone(), name.to_string(), cluster.node.clone(), to.to_string(), leading.history().to_string());
+        blocking(move || {
+            let Some(now) = catalog.read(&asked).map_err(io_error)?.filter(|now| now.node == me && now.loaded && now.history == history && now.followers.contains(&to)) else {
+                return Err(DbError::new(ErrorCode::Unavailable, format!("the record of {asked:?} changed while it was handed to {to}")));
+            };
+            let followers: Vec<String> = now.followers.iter().filter(|node| **node != to).cloned().chain([me.clone()]).collect();
+            let next = Record { epoch: now.epoch + 1, node: to.clone(), loaded: false, term: now.term + 1, followers, last: String::new(), ..now.clone() };
+            match catalog.swap(&asked, now.epoch, &next).map_err(io_error)? {
+                true => Ok(()),
+                false => Err(DbError::new(ErrorCode::Unavailable, format!("the record of {asked:?} changed while it was handed to {to}"))),
+            }
+        })
+        .await?
+    }
+    .await;
+    if let Err(e) = made {
+        db.release();
+        return Err(e);
+    }
+    // Another's from here on: nobody is answered from this copy, its
+    // commits wait for no follower, and `to` is asked for it at once.
+    cluster.depose(name);
+    cluster.following.hand_over(name, true);
+    cluster.peers.forget(name);
+    {
+        let (state, name) = (state.clone(), name.to_string());
+        tokio::spawn(async move {
+            let Some(cluster) = &state.cluster else { return };
+            let _ = cluster.peers.ask(&state, &name, &database_protocol::message::Request::Ping, 1).await;
+        });
+    }
+    // What this server has of it goes to the archive, as the history it
+    // was, which the server it went to carries on.
+    let (work, asked) = (state.clone(), name.to_string());
+    blocking(move || {
+        let cluster = work.cluster.as_ref().unwrap();
+        if let Err(e) = work.engine.detach_database(&db, false) {
+            eprintln!("database: cluster: {asked:?} was handed over by its log, and its file here could not be let go: {e}");
+        }
+        let _ = work.access.lock().unwrap().remove(&asked);
+        work.gates.lock().unwrap().remove(&asked);
+        cluster.following.stop(&asked);
+        cluster.gone(&asked);
+        cluster.undepose(&asked);
+        crate::memory::settle_again();
+    })
+    .await?;
+    eprintln!("database: cluster: {name:?} is handed to {to} by its log");
     Ok(())
 }
 

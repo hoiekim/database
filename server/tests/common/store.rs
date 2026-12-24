@@ -41,6 +41,9 @@ pub struct Faults {
     /// How long a write of what a server says of itself takes, in
     /// milliseconds.
     pub slow_nodes: AtomicU64,
+    /// How long every request takes before it is answered, in
+    /// milliseconds: a store as far away as one on another network.
+    pub latency: AtomicU64,
     /// Uploads begun and neither completed nor given up.
     pub uploads: AtomicUsize,
     /// Requests answered, ever.
@@ -203,6 +206,10 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
         let query: HashMap<String, String> = query.split('&').filter(|pair| !pair.is_empty()).map(|pair| pair.split_once('=').unwrap_or((pair, ""))).map(|(name, value)| (decode(name), decode(value))).collect();
         // The bucket is the first part of the path.
         let key = decode(path.trim_start_matches('/').split_once('/').map_or("", |(_, key)| key));
+        let latency = faults.latency.load(Ordering::Relaxed);
+        if latency > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(latency));
+        }
         let slow = faults.slow_nodes.load(Ordering::Relaxed);
         if slow > 0 && method == "PUT" && key.contains("/nodes/") {
             std::thread::sleep(std::time::Duration::from_millis(slow));

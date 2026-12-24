@@ -167,6 +167,18 @@ impl Sent {
     }
 }
 
+impl Leading {
+    /// The servers its record names as keeping its log.
+    pub(crate) fn followers(&self) -> Vec<String> {
+        self.sent.lock().unwrap().followers.clone()
+    }
+
+    /// The history it leads.
+    pub(crate) fn history(&self) -> &str {
+        &self.history
+    }
+}
+
 /// A database this server is the primary of, and has the log of kept
 /// on others.
 pub(crate) struct Leading {
@@ -588,6 +600,37 @@ impl Following {
         let Some(leading) = self.leading.lock().unwrap().get(name).cloned() else { return true };
         let kept = leading.sent.lock().unwrap().kept(leading.began);
         kept
+    }
+
+    /// The database `name` as this server leads it, where it keeps its
+    /// log on followers.
+    pub(crate) fn leading_of(&self, name: &str) -> Option<Arc<Leading>> {
+        self.leading.lock().unwrap().get(name).cloned()
+    }
+
+    /// Waits up to `most` until `node` has said it holds the log of the
+    /// database `leading` leads as far as this server's disk has it now.
+    /// For a database that is held, so that this is every commit: the
+    /// server it is handed to then has every one of them. Returns
+    /// whether it did.
+    pub(crate) async fn until_kept_by(&self, leading: &Arc<Leading>, node: &str, most: Duration) -> bool {
+        let began = Instant::now();
+        loop {
+            {
+                let sent = leading.sent.lock().unwrap();
+                if !sent.sends_to(node) {
+                    return false;
+                }
+                if sent.acked.get(node).is_some_and(|acked| *acked >= sent.wanted) {
+                    return true;
+                }
+            }
+            if began.elapsed() > most || leading.stopped.load(Ordering::Relaxed) || leading.deposed.load(Ordering::Relaxed) {
+                return false;
+            }
+            leading.more.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// How long a follower waits without hearing from a primary before
