@@ -5111,3 +5111,14 @@ async fn a_part_whose_log_is_left_on_one_server_is_taken_up_from_it_only_when_an
     drop(servers);
     Ok(())
 }
+
+/// PROTOTYPE: `SERVERS` servers of a core each, by themselves.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn analysis_once() -> DbResult<()> {
+    let rows: i64 = std::env::var("ANALYSIS_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(6_000_000);
+    let servers: usize = std::env::var("SERVERS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    let (rates, _, _) = analysis_over(servers, true, rows).await?;
+    println!("{servers} servers: a core reads Q1 at {:.1}M, Q6 at {:.1}M", rates[0] / servers as f64 / 1e6, rates[1] / servers as f64 / 1e6);
+    Ok(())
+}

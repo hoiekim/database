@@ -276,6 +276,8 @@ impl Default for Limits {
 }
 
 pub struct Store {
+    #[cfg(feature = "cluster")]
+    pub columns: crate::columns::Kept,
     id: u32,
     file: Arc<dyn File>,
     cache: Arc<PageCache>,
@@ -598,6 +600,8 @@ impl Store {
 
     fn assemble(file: Arc<dyn File>, cache: Arc<PageCache>, id: u32, meta: Meta, free: Vec<PageId>, chain_pages: Vec<PageId>, limits: Limits) -> Store {
         Store {
+            #[cfg(feature = "cluster")]
+            columns: crate::columns::Kept::new(cache.clone(), id),
             id,
             file,
             cache,
@@ -751,6 +755,8 @@ impl Store {
                 id
             }
         };
+        #[cfg(feature = "cluster")]
+        self.columns.forget(id);
         alloc.young.insert(id);
         if lent {
             alloc.lent.insert(id);
@@ -1218,6 +1224,10 @@ impl Drop for Store {
 impl Pages for Store {
     fn page(&self, id: PageId) -> Result<Page> {
         self.read(id)
+    }
+    #[cfg(feature = "cluster")]
+    fn columns(&self) -> Option<&crate::columns::Kept> {
+        Some(&self.columns)
     }
 }
 

@@ -57,8 +57,9 @@ use database_protocol::value::{Type, Value};
 
 use crate::btree::{self, Cursor, Pages};
 use crate::catalog::Table;
+use crate::columns::{Form, Kept, Segment, ROOM};
 use crate::error::{Error, Result};
-use crate::page::PageId;
+use crate::page::{PageId, HEADER};
 use crate::eval::{self, AggValues, Ctx, Scope, Way};
 use crate::exec::{self, Acc, Group};
 use crate::plan::{Choice, Tree};
@@ -832,6 +833,87 @@ impl Batch {
     /// value kept outside its row, a column the row was written before,
     /// a tag its column's type does not write.
     fn read(&mut self, page: &[u8], rows: &[(u32, u32)], plan: &Plan, ahead: Option<&[u8]>) -> bool {
+        self.read_from(page, rows, plan, ahead, false)
+    }
+
+    /// The same from a segment's columns: `m` rows from its `from`th.
+    /// `held`: of each column, the block read last.
+    #[inline(never)]
+    fn columns(&mut self, kept: &Kept, held: &mut Vec<Option<(u32, crate::page::Page)>>, seg: &Segment, from: usize, m: usize, plan: &Plan) {
+        let base = self.n;
+        let mut first = true;
+        held.resize(plan.columns.len(), None);
+        for (i, code) in plan.codes.iter().enumerate() {
+            let Some(at) = code.checked_sub(1) else { continue };
+            let column = &plan.columns[usize::from(at)];
+            let col = seg.cols[i].as_ref().expect("a column it serves");
+            if let Some(nulls) = &col.nulls {
+                let nulls = &nulls[from..from + m];
+                if nulls.contains(&true) {
+                    self.any[column.null] = true;
+                    self.nulls[column.null * BATCH + base..][..m].copy_from_slice(nulls);
+                }
+            }
+            if !column.key && column.keep == Keep::Flag {
+                continue;
+            }
+            // The rows as they lie in the column's blocks.
+            let width = col.form.width();
+            let (per, mut done) = (ROOM / width, 0);
+            while done < m {
+                let (block, inside) = ((from + done) / per, (from + done) % per);
+                let n = (per - inside).min(m - done);
+                let block = col.first + block as u32;
+                let held = &mut held[usize::from(at)];
+                if held.as_ref().is_none_or(|(have, _)| *have != block) {
+                    *held = Some((block, kept.block(block)));
+                }
+                let raw = &held.as_ref().expect("just read").1[HEADER + inside * width..][..n * width];
+                let place = base + done;
+                done += n;
+                match column.keep {
+                    Keep::Float(reg) => {
+                        let out = self.regs[reg * BATCH + place..][..n].iter_mut();
+                        match &col.form {
+                            Form::F64 => out.zip(raw.chunks_exact(8)).for_each(|(out, x)| *out = f64::from_le_bytes(x.try_into().unwrap())),
+                            Form::Cents => out.zip(raw.chunks_exact(4)).for_each(|(out, x)| *out = f64::from(i32::from_le_bytes(x.try_into().unwrap())) / 100.0),
+                            Form::DictF(dict) => out.zip(raw).for_each(|(out, c)| *out = dict[*c as usize]),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Keep::Int(slot) => {
+                        let out = self.ints[slot * BATCH + place..][..n].iter_mut();
+                        match &col.form {
+                            Form::I8(min) => out.zip(raw).for_each(|(out, x)| *out = min + i64::from(*x)),
+                            Form::I16(min) => out.zip(raw.chunks_exact(2)).for_each(|(out, x)| *out = min + i64::from(u16::from_le_bytes(x.try_into().unwrap()))),
+                            Form::I32(min) => out.zip(raw.chunks_exact(4)).for_each(|(out, x)| *out = min + i64::from(u32::from_le_bytes(x.try_into().unwrap()))),
+                            Form::I64 => out.zip(raw.chunks_exact(8)).for_each(|(out, x)| *out = i64::from_le_bytes(x.try_into().unwrap())),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Keep::Flag => {}
+                }
+                if column.key {
+                    let Form::DictB(keys) = &col.form else { unreachable!() };
+                    let rows = self.words[place..][..n].iter_mut().zip(&mut self.lens[place..][..n]).zip(raw);
+                    if first {
+                        rows.for_each(|((word, len), c)| (*word, *len) = keys[*c as usize]);
+                    } else {
+                        rows.for_each(|((word, len), c)| {
+                            let (w, l) = keys[*c as usize];
+                            *word |= w << (*len * 8);
+                            *len += l;
+                        });
+                    }
+                }
+            }
+            first &= !column.key;
+        }
+        self.n += m;
+    }
+
+    /// `known`: each row's place is where its fifth column begins.
+    fn read_from(&mut self, page: &[u8], rows: &[(u32, u32)], plan: &Plan, ahead: Option<&[u8]>, known: bool) -> bool {
         // The next leaf's memory is asked for a part before each step,
         // and not all at once: a processor follows only so many such
         // asks at a time, and stops at the next until one is done.
@@ -883,11 +965,15 @@ impl Batch {
         };
         // First the count of the row's columns: `row.rs`.
         for ((start, _), place) in rows.iter().zip(at.iter_mut()) {
+            if known {
+                *place = *start;
+                continue;
+            }
             let Some((_, next)) = number(page, *start as usize) else { return false };
             *place = next as u32;
         }
         ask(per_step);
-        for op in &plan.ops {
+        for op in &plan.ops[usize::from(known)..] {
             ask(per_step);
             match *op {
                 Op::Skip(columns) => each!(|at| (0..columns).try_fold(at, |at, _| step_over(page, at))),
@@ -1523,9 +1609,14 @@ fn runs_of(spans: Vec<Run>, cut: &[Vec<u8>]) -> Vec<Run> {
 fn read_run<P: Pages + ?Sized>(pages: &P, root: PageId, plan: &Plan, run: &Run, batch: &mut Batch, groups: &mut Groups, rows: &mut u64, deadline: Option<Instant>) -> Result<bool> {
     let mut leaf = Vec::new();
     let mut cursor = Cursor::new(pages, root);
-    match &run.0 {
-        Some(start) => cursor.seek(start)?,
-        None => cursor.first()?,
+    if crate::columns::MODE.load(Relaxed) == 0 || pages.columns().is_none() {
+        match &run.0 {
+            Some(start) => cursor.seek(start)?,
+            None => cursor.first()?,
+        }
+    }
+    if let (1..=2, Some(kept)) = (crate::columns::MODE.load(Relaxed), pages.columns()) {
+        return read_apart(pages, root, plan, run, batch, groups, rows, deadline, kept);
     }
     while let Some(page) = cursor.rest_of_leaf(run.1.as_deref(), &mut leaf)? {
         // A leaf's rows, as many at a time as there is room for.
@@ -1548,6 +1639,106 @@ fn read_run<P: Pages + ?Sized>(pages: &P, root: PageId, plan: &Plan, run: &Run, 
         }
     }
     Ok(true)
+}
+
+/// `read_run`, from the columns kept of each leaf that has them.
+#[allow(clippy::too_many_arguments)]
+fn read_apart<P: Pages + ?Sized>(pages: &P, root: PageId, plan: &Plan, run: &Run, batch: &mut Batch, groups: &mut Groups, rows: &mut u64, deadline: Option<Instant>, kept: &crate::columns::Kept) -> Result<bool> {
+    let (start, end) = (run.0.as_deref(), run.1.as_deref());
+    let leaves = btree::leaves(pages, root, start, end)?;
+    let offsets = crate::columns::MODE.load(Relaxed) == 2;
+    let short = offsets && matches!(plan.ops.first(), Some(Op::Past(codec::TAG_INT, 4)));
+    let mut last: Option<(std::sync::Arc<Segment>, usize)> = None;
+    let mut usable = false;
+    // The rows of leaves side by side, not yet read.
+    let (mut from, mut to) = (0, 0);
+    let mut spans = Vec::new();
+    let mut starts = Vec::new();
+    let mut ahead: Option<(PageId, crate::page::Page)> = None;
+    let mut held = Vec::new();
+    macro_rules! flush {
+        () => {
+            while from < to {
+                let n = (to - from).min(BATCH - batch.n);
+                let (seg, _) = last.as_ref().expect("rows of a segment");
+                batch.columns(kept, &mut held, seg, from, n, plan);
+                from += n;
+                *rows += n as u64;
+                if batch.n == BATCH {
+                    take(plan, batch, groups)?;
+                    if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                        return Err(Error::db(ErrorCode::Timeout, "the statement ran past its deadline"));
+                    }
+                }
+            }
+        };
+    }
+    for (l, (id, partial)) in leaves.iter().enumerate() {
+        if !partial && !offsets {
+            if let Some((seg, k)) = kept.find(*id, last.as_ref().map(|(seg, k)| (seg, *k))) {
+                let same = last.as_ref().is_some_and(|(before, _)| std::sync::Arc::ptr_eq(before, &seg));
+                if !same || to != seg.starts[k] as usize {
+                    flush!();
+                    if !same {
+                        usable = serves(&seg, plan);
+                    }
+                    last = Some((seg, k));
+                    if usable {
+                        from = last.as_ref().unwrap().0.starts[k] as usize;
+                        to = from;
+                    }
+                } else {
+                    last.as_mut().unwrap().1 = k;
+                }
+                if usable {
+                    to = last.as_ref().unwrap().0.starts[k + 1] as usize;
+                    continue;
+                }
+            }
+        }
+        flush!();
+        let page = match ahead.take() {
+            Some((asked, page)) if asked == *id => page,
+            _ => pages.page_once(*id)?,
+        };
+        if let Some((next, _)) = leaves.get(l + 1).filter(|_| offsets) {
+            ahead = Some((*next, pages.page_once(*next)?));
+        }
+        let known = short && !partial && kept.offsets(*id, &mut starts);
+        if known {
+            spans.clear();
+            spans.extend(starts.iter().map(|at| (u32::from(*at), page.len() as u32)));
+        } else {
+            btree::entries(&page, start.filter(|_| *partial), end.filter(|_| *partial), &mut spans);
+        }
+        let mut left = &spans[..];
+        while !left.is_empty() {
+            let (now, later) = left.split_at(left.len().min(BATCH - batch.n));
+            let next = ahead.as_ref().filter(|_| left.len() == spans.len()).map(|(_, page)| &page[..]);
+            if !batch.read_from(&page, now, plan, next, known) {
+                return Ok(false);
+            }
+            *rows += now.len() as u64;
+            if batch.n == BATCH {
+                take(plan, batch, groups)?;
+            }
+            left = later;
+        }
+    }
+    flush!();
+    Ok(true)
+}
+
+/// Whether a segment has every column the plan reads, as it reads it.
+fn serves(seg: &Segment, plan: &Plan) -> bool {
+    plan.codes.iter().enumerate().filter_map(|(i, code)| Some((i, &plan.columns[usize::from(code.checked_sub(1)?)]))).all(|(i, column)| {
+        let Some(Some(col)) = seg.cols.get(i) else { return false };
+        match &col.form {
+            Form::DictB(keys) => matches!(column.keep, Keep::Flag) && (!column.key || keys.iter().all(|(_, len)| *len <= 8)),
+            Form::None => !column.key && column.keep == Keep::Flag,
+            _ => !column.key,
+        }
+    }) && plan.keys <= 2
 }
 
 /// Reads the runs a table was cut into on `threads` threads, this one
@@ -1666,6 +1857,15 @@ pub(crate) fn groups(ctx: &Ctx, q: &Query, table: &Table, alias: &str, chosen: O
         _ => return Ok(None),
     };
     let Some(plan) = plan_of(table, alias, ctx.params, q, plain, agg_nodes) else { return Ok(None) };
+
+    // PROTOTYPE: a server told to makes the columns of a table the
+    // first time it is read whole.
+    if let (Some(kept), true, [(None, None)]) = (ctx.pages.columns(), std::env::var_os("DATABASE_COLUMNS").is_some(), &spans[..]) {
+        if kept.is_empty() {
+            kept.build(ctx.pages, table)?;
+        }
+        crate::columns::MODE.store(1, Relaxed);
+    }
 
     // A table of any size is cut into runs where its tree divides,
     // and each run is read by whichever thread is free: this one, and

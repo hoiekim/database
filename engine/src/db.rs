@@ -1989,9 +1989,29 @@ impl Pages for Recent<'_> {
     fn shared(&self) -> Option<&(dyn Pages + Sync)> {
         Some(self)
     }
+    #[cfg(feature = "cluster")]
+    fn columns(&self) -> Option<&crate::columns::Kept> {
+        Some(&self.store.columns)
+    }
 }
 
 impl ReadTxn {
+    /// PROTOTYPE.
+    #[cfg(feature = "cluster")]
+    pub fn build_columns(&self, table: &str, offsets: bool) {
+        let table = self.snapshot.catalog.table(table).expect("the table");
+        let kept = &self.db.store.columns;
+        if offsets { kept.build_offsets(&*self.db.store, table) } else { kept.build(&*self.db.store, table) }.unwrap();
+    }
+    #[cfg(feature = "cluster")]
+    pub fn kept_columns(&self) -> &crate::columns::Kept {
+        &self.db.store.columns
+    }
+    #[cfg(feature = "cluster")]
+    pub fn column_sizes(&self) -> Vec<(usize, usize)> {
+        self.db.store.columns.sizes()
+    }
+
     pub fn ctx(&self, deadline: Option<Instant>) -> Ctx<'_> {
         Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None }
     }

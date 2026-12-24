@@ -80,6 +80,11 @@ pub trait Pages {
     fn shared(&self) -> Option<&(dyn Pages + Sync)> {
         None
     }
+
+    #[cfg(feature = "cluster")]
+    fn columns(&self) -> Option<&crate::columns::Kept> {
+        None
+    }
 }
 
 /// Keys that cut the entries of a tree into runs, at most `most` of
@@ -129,6 +134,72 @@ pub fn cuts<P: Pages + ?Sized>(pages: &P, root: PageId, most: usize, small: bool
         keys = (1..most).map(|run| std::mem::take(&mut keys[run * all / most - 1])).collect();
     }
     Ok(keys)
+}
+
+/// The leaves that hold a run of a tree's keys, in order, found from the
+/// branches alone; and of each whether it may hold others too.
+#[cfg(feature = "cluster")]
+pub fn leaves<P: Pages + ?Sized>(p: &P, root: PageId, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<(PageId, bool)>> {
+    let mut out = Vec::new();
+    if root == NO_PAGE {
+        return Ok(out);
+    }
+    let (mut depth, mut id) = (0, root);
+    loop {
+        let page = p.page(id)?;
+        let node = Node::new(&page, id)?;
+        if node.is_leaf() {
+            break;
+        }
+        depth += 1;
+        id = node.child(0);
+    }
+    // `low` and `high`: whether the page's own bounds are known to be
+    // inside the run's.
+    #[allow(clippy::too_many_arguments)]
+    fn rec<P: Pages + ?Sized>(p: &P, id: PageId, depth: usize, start: Option<&[u8]>, end: Option<&[u8]>, low: bool, high: bool, out: &mut Vec<(PageId, bool)>) -> Result<()> {
+        if depth == 0 {
+            out.push((id, !(low && high)));
+            return Ok(());
+        }
+        let page = p.page(id)?;
+        let node = Node::new(&page, id)?;
+        let n = node.len();
+        let from = start.map_or(0, |start| node.child_for(start));
+        for i in from..n {
+            if i > 0 && end.is_some_and(|end| node.key(i) >= end) {
+                break;
+            }
+            let low = if i == 0 { low } else { start.is_none_or(|start| node.key(i) >= start) };
+            let high = if i + 1 == n { high } else { end.is_none_or(|end| node.key(i + 1) <= end) };
+            rec(p, node.child(i), depth - 1, start, end, low, high, out)?;
+        }
+        Ok(())
+    }
+    rec(p, root, depth, start, end, start.is_none(), end.is_none(), &mut out)?;
+    Ok(out)
+}
+
+/// Where the values of a leaf's entries in a run of keys lie.
+#[cfg(feature = "cluster")]
+pub fn entries(page: &[u8], start: Option<&[u8]>, end: Option<&[u8]>, out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    let node = Node { page };
+    for i in 0..node.len() {
+        let offset = node.offset(i);
+        let cell = &page[offset..];
+        let (klen, pos) = short_count(cell, 0);
+        let (vlen, pos) = short_count(cell, pos);
+        let value = offset + pos + klen;
+        let key = &page[offset + pos..value];
+        if start.is_some_and(|start| key < start) {
+            continue;
+        }
+        if end.is_some_and(|end| key >= end) {
+            break;
+        }
+        out.push((value as u32, (value + vlen) as u32));
+    }
 }
 
 pub trait PagesMut: Pages {

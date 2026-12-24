@@ -1075,3 +1075,61 @@ fn tpch_answers_for_duckdb() {
     }
     println!("{rows} rows and the answers of Q1 and Q6 written to {}", dir.display());
 }
+
+/// PROTOTYPE: the ways to read the table, side by side.
+#[test]
+#[ignore = "a measurement"]
+fn what_columns_cost() {
+    use hoie_database_engine::columns::{LEAVES, MODE};
+    let _alone = alone();
+    let rows: i64 = std::env::var("SCAN_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(3_000_000);
+    if let Ok(n) = std::env::var("SEG") {
+        LEAVES.store(n.parse().unwrap(), Relaxed);
+    }
+    let engine = try_open_with(&MemVfs::new(), hoie_database_engine::engine::EngineOptions { cache_bytes: 3 << 30, ..Default::default() }).unwrap();
+    let db = engine.create_database("h").unwrap();
+    let began = std::time::Instant::now();
+    lineitem(&db, rows);
+    println!("{rows} rows loaded in {:.1} s", began.elapsed().as_secs_f64());
+    let time = |what: &str, f: &dyn Fn()| {
+        let began = std::time::Instant::now();
+        f();
+        let s = began.elapsed().as_secs_f64();
+        println!("{what}: {s:.3} s, {:.2}M rows/s", rows as f64 / s / 1e6);
+    };
+    let txn = db.begin_read();
+    txn.query(&pricing_summary(), None).unwrap();
+    time("build columns", &|| txn.build_columns("lineitem", false));
+    if std::env::var("OFFSETS").is_ok() {
+        time("build offsets", &|| txn.build_columns("lineitem", true));
+    }
+    let (mut plain, mut packed) = (0, 0);
+    for (i, (a, b)) in txn.column_sizes().into_iter().enumerate() {
+        println!("  column {i}: {:.2} bytes a row, packed {:.2}", a as f64 / rows as f64, b as f64 / rows as f64);
+        plain += a;
+        packed += b;
+    }
+    println!("  all: {:.2} bytes a row, packed {:.2}", plain as f64 / rows as f64, packed as f64 / rows as f64);
+    let modes: &[(&str, usize)] = if std::env::var("OFFSETS").is_ok() { &[("rows", 0), ("offsets", 2), ("columns", 1)] } else { &[("rows", 0), ("columns", 1)] };
+    for threads in [1, 4] {
+        THREADS.store(threads, Relaxed);
+        for (name, q) in [("Q1", pricing_summary()), ("Q6", forecast_revenue())] {
+            let mut least = vec![f64::MAX; modes.len()];
+            let mut first = None;
+            for _ in 0..15 {
+                for ((_, mode), least) in modes.iter().zip(&mut least) {
+                    MODE.store(*mode, Relaxed);
+                    let began = std::time::Instant::now();
+                    let answer = format!("{:?}", txn.query(&q, None).unwrap());
+                    *least = least.min(began.elapsed().as_secs_f64());
+                    assert_eq!(first.get_or_insert_with(|| answer.clone()), &answer);
+                }
+            }
+            for ((mode, _), least) in modes.iter().zip(&least) {
+                println!("{name}, {threads} threads, {mode}: {:.1}M rows/s", rows as f64 / least / 1e6);
+            }
+        }
+    }
+    MODE.store(0, Relaxed);
+    THREADS.store(0, Relaxed);
+}
