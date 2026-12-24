@@ -2178,6 +2178,21 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     // Every number below the count is a shard.
     let record = catalog.read("shop").unwrap().unwrap();
     assert!((0..record.shards.len() as u32).all(|n| u64::from(n) < 1u64 << record.shards[n as usize]), "{:?}", record.shards);
+    // Readers by key too, which no copy of the log waits on: each server
+    // with shards answers the 200 requests a second it gives one away at
+    // however slowly a write is kept by three, as on a slow debug build.
+    for reader in 0..4i64 {
+        let (shop, stop) = (shop.clone(), stop.clone());
+        writing.push(tokio::spawn(async move {
+            let mut id = 1_000_000_000 + reader * 7;
+            while !stop.load(Ordering::Relaxed) {
+                id += 4;
+                if tokio::time::timeout(ANSWERED_WITHIN, shop.query(Query::table("notes").key([id]))).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
     // Three servers added: each is given shards, and answers a share.
     for _ in 0..3 {
         servers.push(shared.node(Duration::ZERO).await);
