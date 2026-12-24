@@ -3109,20 +3109,20 @@ mod tests {
         catalog.register(&alive, 0, Some(10), "", &[]).unwrap();
         let mine = [("a".to_string(), 300), ("b".to_string(), 300)];
         let mut given = None;
-        let (to, names, said) = choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()).unwrap();
+        let (to, names, said) = choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new(), WORTH_BALANCING).unwrap();
         // Worked out again without it: half of what is between the two.
         assert_eq!((to.as_str(), names, said), (alive.as_str(), vec!["a".to_string(), "b".to_string()], 10));
         // Waited for, until it says; and then given more, if that is
         // still due.
         given = Some(Given { to: alive.clone(), said: 10, at: std::time::Instant::now() });
-        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()), None);
+        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new(), WORTH_BALANCING), None);
         assert!(given.is_some());
         catalog.register(&alive, 1, Some(20), "", &[]).unwrap();
-        assert!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()).is_some());
+        assert!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new(), WORTH_BALANCING).is_some());
         assert!(given.is_none());
         // None that answers: nothing given.
         drop(listening);
-        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut None, &Gave::new()), None);
+        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut None, &Gave::new(), WORTH_BALANCING), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
