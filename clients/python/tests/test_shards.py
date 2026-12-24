@@ -287,7 +287,7 @@ class Servers:
             noted += " " + ["read", "exclusive", "optimistic"][r.u8()]
         elif asked in ("savepoint", "rollback_to", "release"):
             noted += f" {r.text()}"
-        if asked in ("shard begin_with", "begin_with"):
+        if asked == "begin_with" or (asked == "shard begin_with" and r.flag()):
             # Begun with a statement: the statement, as it would be alone.
             if asked == "begin_with":
                 r.varint()
@@ -323,10 +323,12 @@ class Servers:
             return framed(tables)
         if asked not in STATEMENTS:
             return answer("response.ok")
-        if self.database in self.refusing:
+        if self.database in self.refusing and (asked != "shard begin_with" or within is not None):
             return answer("response.error.WrongShard")
         if asked == "shard begin_with":
-            return framed(lambda w: (w.u8(6), w.zigzag(BEGUN_AT)) and None) + answer("response.rows.empty")
+            # The time and the shard's ticket, then the statement's answer.
+            begun = framed(lambda w: (w.u8(6), w.zigzag(BEGUN_AT)) and None) + framed(lambda w: (w.u8(9), w.blob(ticket(int(self.database.split("--")[1])))) and None)
+            return begun if within is None else begun + answer("response.rows.empty")
         # A batch is answered for each of its statements.
         return answer("response.rows.empty") * (r.count() if tag == 21 else 1)
 
@@ -429,7 +431,7 @@ class Across(unittest.TestCase):
                 "shop--2 savepoint b",
                 "shop--2 release b",
                 "shop--2 savepoint c",
-                f"shop--1 shard begin at {BEGUN_AT}",
+                f"shop--1 shard begin_with at {BEGUN_AT}",
                 "shop--1 savepoint a",
                 "shop--1 savepoint c",
                 "shop--1 update",
@@ -478,9 +480,9 @@ class Across(unittest.TestCase):
         errors.clear()
         self.assertEqual(log[2:], ["shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"])
         del log[:]
-        # A shard that cannot seal its part: every shard is asked at once,
-        # the one that could not is rolled back, and the database is asked
-        # nothing.
+        # A shard that cannot seal its part: the seals and the commit go at
+        # once, the one that could not seal is rolled back, and the seal's
+        # error is the transaction's, whatever the database answered.
         map_ = ShardMap.parse(MAP, [ORDERS.spec, ITEMS.spec])
         third = next(c for c in range(3, 100) if map_.shard_of([c]) not in (1, 2))
         errors["shop--1 shard seal"] = "TransactionAborted"
@@ -490,7 +492,8 @@ class Across(unittest.TestCase):
         tx.get("orders", [third, 1])
         self.refused(ErrorCode.TRANSACTION_ABORTED, tx.commit)
         errors.clear()
-        self.assertEqual(log[3:], ["shop--2 shard seal", "shop--1 shard seal", f"shop--{map_.shard_of([third])} shard seal", "shop--1 rollback"])
+        last = map_.shard_of([third])
+        self.assertEqual(log[3:], ["shop--2 shard seal", "shop--1 shard seal", f"shop--{last} shard seal", f"shop shard commit 2:2,1:1,{last}:{last}", "shop--1 rollback"])
 
     def test_a_transaction_refuses_what_it_cannot_run_on_its_shards_and_after_a_failed_statement_only_ends(self) -> None:
         log: List[str] = []
@@ -527,7 +530,7 @@ class Across(unittest.TestCase):
                 "shop--2 shard begin_with query",
                 "shop--2 savepoint s",
                 "shop--2 rollback_to s",
-                f"shop--1 shard begin at {BEGUN_AT}",
+                f"shop--1 shard begin_with at {BEGUN_AT}",
                 "shop--1 savepoint s",
                 "shop--1 query",
                 "shop--2 rollback",
@@ -567,12 +570,12 @@ class Across(unittest.TestCase):
         tx.get("orders", [2, 1])
         tx.rollback()
         del log[:]
-        errors["shop--1 shard begin"] = "closed"
+        errors["shop--1 shard begin_with"] = "closed"
         tx = db.begin_optimistic()
         tx.savepoint("s")
         tx.get("orders", [2, 1])
         tx.commit()
-        self.assertEqual(log, ["shop--1 shard begin", "shop--1 shard begin", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"])
+        self.assertEqual(log, ["shop--1 shard begin_with", "shop--1 shard begin_with", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"])
         del log[:]
 
         # A shard that says the map is old: the map is read again, and the

@@ -759,6 +759,10 @@ class Across:
         #: The shards it has begun on, each with the connection it holds,
         #: in the order it came to them.
         self._open: List[Tuple[int, Lease]] = []
+        #: The ticket each shard gave an optimistic transaction when it
+        #: began there, for its part once sealed: the seals go with the
+        #: commit that names them.
+        self._tickets: Dict[int, bytes] = {}
         #: The savepoints that stand, the oldest first: a shard it comes to
         #: later is given them before anything else.
         self._savepoints: List[str] = []
@@ -832,7 +836,7 @@ class Across:
         assert conn is not None
         try:
             if self._kind == ast.TxnKind.OPTIMISTIC:
-                answers = conn.call_batch(codec.request(codec.SHARD, codec.SHARD_BEGIN_WITH, self._time, statement), 2)
+                answers = conn.call_batch(codec.request(codec.SHARD, codec.SHARD_BEGIN_WITH, self._time, statement), 3)
             else:
                 answers = [conn.call(codec.request(codec.BEGIN_WITH, self._kind, self._lock_wait_ms, statement))]
         except DbError as e:
@@ -849,11 +853,17 @@ class Across:
         self._held(shard, lease)
         if self._kind != ast.TxnKind.OPTIMISTIC:
             return answers[0]
-        time, answer = answers
-        if time.kind != codec.R_TIME:
+        self._begun(shard, answers)
+        return answers[2]
+
+    def _begun(self, shard: int, answers: List[ast.Response]) -> None:
+        """Takes the time and the ticket a shard answered an optimistic
+        transaction's beginning with."""
+        time, ticket = answers[0], answers[1]
+        if time.kind != codec.R_TIME or ticket.kind != codec.R_CHUNK:
             raise _unexpected("the beginning of a transaction")
         self._time = time.value
-        return answer
+        self._tickets[shard] = ticket.value
 
     def _held(self, shard: int, lease: Lease) -> None:
         """Notes a connection that holds the transaction on its shard."""
@@ -871,7 +881,7 @@ class Across:
         lease = pool.acquire()
         try:
             try:
-                self._begin(lease)
+                self._begin(shard, lease)
             except DbError as e:
                 if e.code != ErrorCode.CONNECTION:
                     raise
@@ -883,7 +893,7 @@ class Across:
                 lease.release()
                 pool.clear()
                 lease = pool.acquire()
-                self._begin(lease)
+                self._begin(shard, lease)
             assert lease.conn is not None
             for name in self._savepoints:
                 lease.conn.call(codec.request(codec.SAVEPOINT, name))
@@ -895,15 +905,12 @@ class Across:
         self._open.append((shard, lease))
         return lease
 
-    def _begin(self, lease: Lease) -> None:
+    def _begin(self, shard: int, lease: Lease) -> None:
         """Begins the transaction on a shard's connection."""
         conn = lease.conn
         assert conn is not None
         if self._kind == ast.TxnKind.OPTIMISTIC:
-            answer = conn.call(codec.request(codec.SHARD, codec.SHARD_BEGIN, self._time))
-            if answer.kind != codec.R_TIME:
-                raise _unexpected("the beginning of a transaction")
-            self._time = answer.value
+            self._begun(shard, conn.call_batch(codec.request(codec.SHARD, codec.SHARD_BEGIN_WITH, self._time, None), 2))
         else:
             answer = conn.call(codec.request(codec.BEGIN, self._kind, self._lock_wait_ms))
             if answer.kind != codec.R_OK:
@@ -993,25 +1000,30 @@ class Across:
             if outcome is not None:
                 raise outcome
             return
-        # On several shards: each seals its part, all at once, and the
-        # database commits them at one place in its order, or none of them.
-        sealed = call_each([(_conn(lease), codec.request(codec.SHARD, codec.SHARD_SEAL)) for _, lease in open_])
-        parts: List[Tuple[int, bytes]] = []
+        # On several shards: each seals its part, under the ticket it gave
+        # the transaction when it began there, and the database is asked to
+        # commit the parts, at one place in its order or none of them: all
+        # at once. A shard brought the commit before the seal waits for it.
+        parts = [(shard, self._tickets[shard]) for shard, _ in open_]
+        with self._whole.acquire() as whole:
+            answers = call_each([*((_conn(lease), codec.request(codec.SHARD, codec.SHARD_SEAL)) for _, lease in open_), (whole, codec.request(codec.SHARD, codec.SHARD_COMMIT, parts))])
+        committed = answers.pop()
         failed: Optional[DbError] = None
         unsealed: List[Lease] = []
-        for (shard, lease), answer in zip(open_, sealed):
+        for (_, lease), answer in zip(open_, answers):
             if isinstance(answer, ast.Response) and answer.kind == codec.R_CHUNK:
                 lease.held = False
                 lease.release()
-                parts.append((shard, answer.value))
                 continue
             failed = failed or (answer if isinstance(answer, DbError) else _unexpected("the sealing of a transaction"))
             unsealed.append(lease)
         if failed is not None:
-            # What was sealed is never committed, and is let go of in
-            # time; what was not is rolled back.
+            # A part not sealed is not committed: the database's answer
+            # says so, and the seal's says why. What was not sealed is
+            # rolled back.
             end(unsealed, codec.ROLLBACK)
             raise failed
-        with self._whole.acquire() as conn:
-            if conn.call(codec.request(codec.SHARD, codec.SHARD_COMMIT, parts)).kind != codec.R_OK:
-                raise _unexpected("the commit of a transaction")
+        if isinstance(committed, DbError):
+            raise committed
+        if committed.kind != codec.R_OK:
+            raise _unexpected("the commit of a transaction")

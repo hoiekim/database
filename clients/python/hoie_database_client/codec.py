@@ -1129,13 +1129,17 @@ def _put_shard(w: Writer, sub: int, args: Sequence[Any]) -> None:
         if at is not None:
             w.zigzag(at)
     elif sub == SHARD_BEGIN_WITH:
-        # ``SHARD_BEGIN`` and the transaction's first statement on the
-        # shard, in one round trip. From protocol version 12.
+        # ``SHARD_BEGIN``, which also gives the transaction the ticket its
+        # part will be sealed under, and its first statement on the shard
+        # if there is one (``None``: none), in one round trip. From
+        # protocol version 12.
         at, statement = args
         w.flag(at is not None)
         if at is not None:
             w.zigzag(at)
-        put_request(w, statement)
+        w.flag(statement is not None)
+        if statement is not None:
+            put_request(w, statement)
     elif sub == SHARD_SEAL:
         pass
     elif sub == SHARD_COMMIT:

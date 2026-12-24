@@ -199,8 +199,9 @@ class Administration(unittest.TestCase):
         # "Requests of version 12, byte by byte": a shard begun with its
         # first statement.
         statement = codec.request(codec.PREPARED, 7, None, (1,))
-        self.assertEqual(shard(codec.SHARD_BEGIN_WITH, None, statement), hexed("e8 07 17 0d 00 13 07 00 01 03 02"))
-        self.assertEqual(shard(codec.SHARD_BEGIN_WITH, 1_700_000_000_000_000, statement), hexed("e8 07 17 0d 01 80 80 f2 81 83 89 85 06 13 07 00 01 03 02"))
+        self.assertEqual(shard(codec.SHARD_BEGIN_WITH, None, statement), hexed("e8 07 17 0d 00 01 13 07 00 01 03 02"))
+        self.assertEqual(shard(codec.SHARD_BEGIN_WITH, 1_700_000_000_000_000, statement), hexed("e8 07 17 0d 01 80 80 f2 81 83 89 85 06 01 13 07 00 01 03 02"))
+        self.assertEqual(shard(codec.SHARD_BEGIN_WITH, None, None), hexed("e8 07 17 0d 00 00"))
 
 
 def orders() -> TableDef:
