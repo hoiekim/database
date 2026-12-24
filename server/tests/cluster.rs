@@ -3520,8 +3520,12 @@ async fn a_transaction_on_a_shard_let_go_since_the_last_begins_there_again() -> 
     };
     // The client keeps a connection to each shard after this one.
     both(10).await?;
+    // Let go by the server that has each: a server lets go only of what
+    // it has.
+    let catalog = shared.catalog();
     for shard in ["shop--0", "shop--1"] {
-        admin(&router).await.admin().detach(shard).await?;
+        let holder = catalog.read(shard).unwrap().unwrap().node;
+        Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{holder}")).await?.admin().detach(shard).await?;
     }
     both(5).await?;
     assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (85, 115));
