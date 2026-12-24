@@ -76,7 +76,7 @@ func newAcrossServer(t *testing.T) *acrossServer {
 		}
 		// Begun with a statement: the statement, as it would be alone.
 		var statement []byte
-		if asked == "begin_with" || asked == "shard begin_with" {
+		if asked == "begin_with" || (asked == "shard begin_with" && r.flag()) {
 			if asked == "begin_with" {
 				r.varint()
 			}
@@ -111,14 +111,19 @@ func newAcrossServer(t *testing.T) *acrossServer {
 		case asked == "shard commit" || asked == "begin" || asked == "savepoint" || asked == "rollback_to" || asked == "release":
 			return [][]byte{okAnswer}
 		case asked == "shard begin_with":
-			answer := plays(statement, before)
-			if answer[0][0] == resError {
-				return answer
+			// The time and the shard's ticket, then the statement's answer.
+			var answer [][]byte
+			if statement != nil {
+				if answer = plays(statement, before); answer[0][0] == resError {
+					return answer
+				}
 			}
-			w := &writer{}
+			w, t := &writer{}, &writer{}
 			w.u8(resTime)
 			w.zigzag(begunAt)
-			return append([][]byte{w.buf}, answer...)
+			t.u8(resChunk)
+			t.blob(ticketOf(database[len(database)-1] - '0'))
+			return append([][]byte{w.buf, t.buf}, answer...)
 		}
 		return plays(req, before)
 	}
@@ -133,13 +138,32 @@ func (s *acrossServer) noted() []string {
 	defer s.mu.Unlock()
 	log := s.log
 	s.log = nil
-	asked := func(line string) string { return line[strings.Index(line, " ")+1:] }
+	// The seals and the commit go at once too: the commit is put after
+	// them.
+	asked := func(line string) string {
+		request := line[strings.Index(line, " ")+1:]
+		if request == "shard seal" || strings.HasPrefix(request, "shard commit") {
+			return "shard seal"
+		}
+		return request
+	}
 	for start := 0; start < len(log); {
 		end := start + 1
 		for end < len(log) && asked(log[end]) == asked(log[start]) {
 			end++
 		}
-		slices.Sort(log[start:end])
+		slices.SortFunc(log[start:end], func(x, y string) int {
+			if c := strings.Compare(asked(x), asked(y)); c != 0 {
+				return c
+			}
+			if xc, yc := strings.Contains(x, "shard commit"), strings.Contains(y, "shard commit"); xc != yc {
+				if xc {
+					return 1
+				}
+				return -1
+			}
+			return strings.Compare(x, y)
+		})
 		start = end
 	}
 	return log
@@ -223,7 +247,7 @@ func TestATransactionBeginsOnEachShardItComesToAndCommitsOnOneThereAndOnSeveralT
 	sameLog(t, s.noted(),
 		"test shard map", "test describe",
 		"test--2 shard begin_with query", "test--2 savepoint a", "test--2 savepoint b", "test--2 release b", "test--2 savepoint c",
-		"test--1 shard begin "+at, "test--1 savepoint a", "test--1 savepoint c", "test--1 update",
+		"test--1 shard begin_with "+at, "test--1 savepoint a", "test--1 savepoint c", "test--1 update",
 		"test--2 query", "test--1 rollback_to a", "test--2 rollback_to a", "test--2 insert",
 		"test--1 shard seal", "test--2 shard seal", "test shard commit 2:2,1:1")
 	// On one shard it is that shard's transaction, and commits there.
@@ -270,9 +294,9 @@ func TestATransactionBeginsOnEachShardItComesToAndCommitsOnOneThereAndOnSeveralT
 	}
 	s.clear()
 	sameLog(t, s.noted()[2:], "test--1 shard seal", "test--2 shard seal", "test shard commit 2:2,1:1")
-	// A shard that cannot seal its part: every shard is asked at once,
-	// the one that could not is rolled back, and the database is asked
-	// nothing.
+	// A shard that cannot seal its part: the seals and the commit go at
+	// once, the one that could not seal is rolled back, and the seal's
+	// error is the transaction's, whatever the database answered.
 	s.fail("test--1 shard seal", CodeTransactionAborted)
 	tx, err = db.BeginOptimistic(ctx)
 	must(nil, err)
@@ -288,7 +312,8 @@ func TestATransactionBeginsOnEachShardItComesToAndCommitsOnOneThereAndOnSeveralT
 		}
 	}
 	// The rollback may come before another shard's seal: in any order.
-	asked := []string{"test--1 shard seal", "test--2 shard seal", third + " shard seal", "test--1 rollback"}
+	n := third[len(third)-1:]
+	asked := []string{"test--1 shard seal", "test--2 shard seal", third + " shard seal", "test shard commit 2:2,1:1," + n + ":" + n, "test--1 rollback"}
 	slices.Sort(asked)
 	got := slices.Clone(log[3:])
 	slices.Sort(got)
@@ -336,7 +361,7 @@ func TestATransactionRefusesWhatItCannotRunOnItsShardsAndAfterAFailedStatementOn
 	refusedWith(t, tx.CreateTable(ctx, NewTable("t").Column(NewColumn("id", TypeInt)).PrimaryKey("id")), CodeInvalidRequest, "outside a transaction")
 	refusedWith(t, tx.Commit(ctx), CodeTransactionAborted, "")
 	sameLog(t, s.noted(), "test--2 shard begin_with query", "test--2 savepoint s", "test--2 rollback_to s",
-		"test--1 shard begin "+at, "test--1 savepoint s", "test--1 query", "test--1 rollback", "test--2 rollback")
+		"test--1 shard begin_with "+at, "test--1 savepoint s", "test--1 query", "test--1 rollback", "test--2 rollback")
 	// A statement a shard refuses does the same; in a transaction that
 	// only reads, it leaves it reading.
 	s.fail("test--2 update", CodeUniqueViolation)
@@ -372,14 +397,14 @@ func TestATransactionRefusesWhatItCannotRunOnItsShardsAndAfterAFailedStatementOn
 	sameLog(t, s.noted(), "test--1 shard begin_with query", "test--1 shard begin_with query", "test--1 commit")
 	// So does one begun on its own, where a savepoint stands.
 	s.mu.Lock()
-	s.closing["test--1 shard begin"] = true
+	s.closing["test--1 shard begin_with"] = true
 	s.mu.Unlock()
 	tx, err = db.BeginOptimistic(ctx)
 	must(nil, err)
 	must(nil, tx.Savepoint(ctx, "s"))
 	must(tx.Query(ctx, QueryTable("orders").Key(inOne, 1)))
 	must(nil, tx.Commit(ctx))
-	sameLog(t, s.noted(), "test--1 shard begin", "test--1 shard begin", "test--1 savepoint s", "test--1 query", "test--1 commit")
+	sameLog(t, s.noted(), "test--1 shard begin_with", "test--1 shard begin_with", "test--1 savepoint s", "test--1 query", "test--1 commit")
 
 	// A shard that says the map is old: the map is read again, and the
 	// transaction conflicts, to be run again by the map as it is now.
@@ -499,8 +524,8 @@ func TestTheRequestsOfATransactionAcrossShardsAreTheDocumentsBytes(t *testing.T)
 		req  request
 		want string
 	}{
-		{shardBeginWithRequest(nil, statement), "17 0d 00 13 07 00 01 03 02"},
-		{shardBeginWithRequest(&at, statement), "17 0d 01 80 80 f2 81 83 89 85 06 13 07 00 01 03 02"},
+		{shardBeginWithRequest(nil, &statement), "17 0d 00 01 13 07 00 01 03 02"},
+		{shardBeginWithRequest(&at, &statement), "17 0d 01 80 80 f2 81 83 89 85 06 01 13 07 00 01 03 02"},
 	} {
 		w := &writer{omit: map[uint64]bool{7: true}}
 		putRequest(w, c.req)
@@ -510,5 +535,10 @@ func TestTheRequestsOfATransactionAcrossShardsAreTheDocumentsBytes(t *testing.T)
 		if !slices.Equal(c.req.prepared, []uint64{7}) {
 			t.Errorf("it holds the prepared statements %v", c.req.prepared)
 		}
+	}
+	w := &writer{}
+	putRequest(w, shardBeginWithRequest(nil, nil))
+	if got := hex.EncodeToString(w.buf); got != "170d0000" {
+		t.Errorf("begun with no statement: %s", got)
 	}
 }

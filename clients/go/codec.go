@@ -1427,19 +1427,27 @@ func shardBeginRequest(at *int64) request {
 	}}
 }
 
-// shardBeginWithRequest is shardBeginRequest and the transaction's
-// first statement on the shard, in one round trip; the shard answers
-// with the time, then with the statement's answer. From protocol
-// version 12.
-func shardBeginWithRequest(at *int64, statement request) request {
+// shardBeginWithRequest is shardBeginRequest, which also gives the
+// transaction the ticket its part will be sealed under, and the
+// transaction's first statement on the shard if there is one (nil:
+// none), in one round trip; the shard answers with the time, the ticket,
+// then the statement's answer. From protocol version 12.
+func shardBeginWithRequest(at *int64, statement *request) request {
+	var prepared []uint64
+	if statement != nil {
+		prepared = statement.prepared
+	}
 	return request{tag: reqShard, fields: func(w *writer) {
 		w.u8(shardBeginWith)
 		w.flag(at != nil)
 		if at != nil {
 			w.zigzag(*at)
 		}
-		putRequest(w, statement)
-	}, prepared: statement.prepared}
+		w.flag(statement != nil)
+		if statement != nil {
+			putRequest(w, *statement)
+		}
+	}, prepared: prepared}
 }
 
 // shardSealRequest ends a shard's part of a transaction across shards

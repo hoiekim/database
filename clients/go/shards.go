@@ -1047,6 +1047,10 @@ type across struct {
 	// open is the shards it has begun on, each with the connection it
 	// holds, in the order it came to them.
 	open []openShard
+	// tickets is the ticket each shard gave an optimistic transaction
+	// when it began there, for its part once sealed: the seals go with
+	// the commit that names them.
+	tickets map[uint32][]byte
 	// savepoints is the savepoints that stand, the oldest first: a shard
 	// it comes to later is given them before anything else.
 	savepoints []string
@@ -1191,7 +1195,7 @@ func (a *across) first(ctx context.Context, shard uint32, l *lease, statement re
 	var answers []response
 	var err error
 	if a.kind == ast.TxnOptimistic {
-		answers, err = l.conn.callBatch(ctx, shardBeginWithRequest(a.time, statement), 2)
+		answers, err = l.conn.callBatch(ctx, shardBeginWithRequest(a.time, &statement), 3)
 	} else {
 		var res response
 		res, err = l.conn.call(ctx, beginWithRequest(a.kind, a.lockWaitMs, statement))
@@ -1211,11 +1215,24 @@ func (a *across) first(ctx context.Context, shard uint32, l *lease, statement re
 	if a.kind != ast.TxnOptimistic {
 		return answers[0], nil
 	}
-	if answers[0].tag != resTime {
-		return response{}, unexpectedOfShard("the beginning of a transaction")
+	if err := a.begun(shard, answers); err != nil {
+		return response{}, err
+	}
+	return answers[2], nil
+}
+
+// begun takes the time and the ticket a shard answered an optimistic
+// transaction's beginning with.
+func (a *across) begun(shard uint32, answers []response) error {
+	if len(answers) < 2 || answers[0].tag != resTime || answers[1].tag != resChunk {
+		return unexpectedOfShard("the beginning of a transaction")
 	}
 	a.time = &answers[0].micros
-	return answers[1], nil
+	if a.tickets == nil {
+		a.tickets = map[uint32][]byte{}
+	}
+	a.tickets[shard] = answers[1].chunk
+	return nil
 }
 
 // on is the transaction's connection to a shard, begun there if it has
@@ -1236,14 +1253,13 @@ func (a *across) on(ctx context.Context, shard uint32) (*lease, error) {
 	}
 	begin := func() error {
 		if a.kind == ast.TxnOptimistic {
-			res, err := l.conn.call(ctx, shardBeginRequest(a.time))
+			answers, err := l.conn.callBatch(ctx, shardBeginWithRequest(a.time, nil), 2)
 			if err != nil {
 				return err
 			}
-			if res.tag != resTime {
-				return unexpectedOfShard("the beginning of a transaction")
+			if err := a.begun(shard, answers); err != nil {
+				return err
 			}
-			a.time = &res.micros
 		} else {
 			res, err := l.conn.call(ctx, beginRequest(a.kind, a.lockWaitMs))
 			if err != nil {
@@ -1411,32 +1427,48 @@ func (a *across) finish(ctx context.Context, commit bool) error {
 		}
 		return outcome
 	}
-	// On several shards: each seals its part, all at once, and the
-	// database commits them at one place in its order, or none of them.
+	// On several shards: each seals its part, under the ticket it gave
+	// the transaction when it began there, and the database is asked to
+	// commit the parts, at one place in its order or none of them: all at
+	// once. A shard brought the commit before the seal waits for it.
 	parts := make([]sealed, len(open))
-	failed := firstOf(each(open, func(i int, o openShard) error {
-		res, err := o.lease.conn.call(ctx, shardSealRequest())
-		if err == nil && res.tag != resChunk {
-			err = unexpectedOfShard("the sealing of a transaction")
+	for i, o := range open {
+		ticket, given := a.tickets[o.shard]
+		if !given {
+			return unexpectedOfShard("the beginning of a transaction")
 		}
-		if err != nil {
-			// What was sealed elsewhere is never committed, and is let
-			// go of in time; this one is rolled back.
-			end(ctx, o.lease, reqRollback)
-			return err
-		}
-		o.lease.held = false
-		o.lease.release()
-		parts[i] = sealed{o.shard, res.chunk}
-		return nil
-	}))
-	if failed != nil {
-		return failed
+		parts[i] = sealed{o.shard, ticket}
 	}
 	l, err := a.whole.acquire(ctx)
 	if err != nil {
 		return err
 	}
 	defer l.release()
-	return ok(l.conn.call(ctx, shardCommitRequest(parts)))
+	var committed error
+	var asked sync.WaitGroup
+	asked.Add(1)
+	go func() {
+		defer asked.Done()
+		committed = ok(l.conn.call(ctx, shardCommitRequest(parts)))
+	}()
+	failed := firstOf(each(open, func(_ int, o openShard) error {
+		res, err := o.lease.conn.call(ctx, shardSealRequest())
+		if err == nil && res.tag != resChunk {
+			err = unexpectedOfShard("the sealing of a transaction")
+		}
+		if err != nil {
+			// A part not sealed is not committed: the database's answer
+			// says so, and the seal's says why. This one is rolled back.
+			end(ctx, o.lease, reqRollback)
+			return err
+		}
+		o.lease.held = false
+		o.lease.release()
+		return nil
+	}))
+	asked.Wait()
+	if failed != nil {
+		return failed
+	}
+	return committed
 }
