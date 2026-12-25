@@ -2350,9 +2350,10 @@ async fn shards_are_split_while_writes_for_several_of_them_run() -> DbResult<()>
                 while !stop.load(Ordering::Relaxed) {
                     match again(false, || shop.insert(insert(next..next + 16))).await {
                         Ok(_) => there.push(next),
-                        // The map changed twice under it: nothing of it
-                        // took effect, and the same rows are written again.
-                        Err(e) if e.code == ErrorCode::WrongShard => continue,
+                        // The map changed twice under it, or a shard was
+                        // not to be had: nothing of it took effect, and the
+                        // same rows are written again.
+                        Err(e) if matches!(e.code, ErrorCode::WrongShard | ErrorCode::Unavailable) => continue,
                         Err(e) if e.code == ErrorCode::Connection => unknown.push(next),
                         Err(e) => return Err(e),
                     }
@@ -2384,10 +2385,17 @@ async fn shards_are_split_while_writes_for_several_of_them_run() -> DbResult<()>
 /// transaction that has ended: with no write under way, it has none.
 async fn none_waited_for(router: &Router, shards: usize) -> DbResult<()> {
     for n in 0..shards {
-        let shard = Client::connect_url(&url(router, &format!("shop--{n}"))).await?;
         let began = std::time::Instant::now();
-        while waiting_on(&shard).await? > 0 {
-            assert!(began.elapsed() < Duration::from_secs(30), "shard {n} waits for the outcome of a transaction that ended half a minute ago");
+        loop {
+            // Asked anew each time: a shard just split or merged may be on
+            // its way to be taken up, and says to connect again.
+            let asked = async { waiting_on(&Client::connect_url(&url(router, &format!("shop--{n}"))).await?).await };
+            let waiting = match asked.await {
+                Ok(0) => break,
+                Err(e) if !matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection) => return Err(e),
+                waiting => waiting.map_err(|e| e.message),
+            };
+            assert!(began.elapsed() < Duration::from_secs(30), "shard {n} waits for the outcome of a transaction that ended half a minute ago: {waiting:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -2462,8 +2470,10 @@ async fn two_shards_are_merged_while_writes_for_both_of_them_run() -> DbResult<(
                     };
                     match wrote {
                         Ok(_) => there.extend(rows),
-                        // The map changed under it: nothing took effect.
-                        Err(e) if e.code == ErrorCode::WrongShard => {}
+                        // The map changed under it, or a shard was not to be
+                        // had: nothing took effect, as the count at the end
+                        // is to show.
+                        Err(e) if matches!(e.code, ErrorCode::WrongShard | ErrorCode::Unavailable) => {}
                         Err(e) if e.code == ErrorCode::Connection => unknown.extend(rows),
                         Err(e) => return Err(e),
                     }
