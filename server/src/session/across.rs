@@ -363,10 +363,14 @@ impl Session {
     /// Answers a request to a sharded database.
     pub(super) async fn across(&mut self, request: Box<Request>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         // The map may have changed under the one this server keeps: a
-        // shard says so, having run nothing, and the request is sent
+        // shard says so, and then nothing of the request took effect on
+        // any (a write of several shards did not commit in their order;
+        // where that is not known, the error is another), so it is sent
         // again by the map as it is now. Shards may be split several
         // times in a row, so that map may be old in its turn: after the
-        // second try it is waited for, a little longer each time.
+        // second try it is waited for, a little longer each time. No try
+        // begins past the request's deadline.
+        let past = |wait: Duration| deadline.is_some_and(|deadline| Instant::now() + wait >= deadline);
         let mut tried = 0;
         loop {
             let error = match self.across_once(request.clone(), deadline).await {
@@ -375,11 +379,14 @@ impl Session {
             };
             tried += 1;
             let wait = Duration::from_millis(if tried == 1 { 0 } else { 10 << tried.min(6) });
-            if tried == TRIES || deadline.is_some_and(|deadline| Instant::now() + wait >= deadline) {
+            if tried == TRIES || past(wait) {
                 return Err(error);
             }
             tokio::time::sleep(wait).await;
             self.known(true).await?;
+            if past(Duration::ZERO) {
+                return Err(error);
+            }
         }
     }
 
