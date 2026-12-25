@@ -797,7 +797,9 @@ pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts
         // outcome.
         let unknown = |e: DbError| DbError::new(ErrorCode::Connection, format!("the transaction across shards was given its place in the database's order, and this server could not see it to its end ({}): whether it commits is not known here, and the server that has the order finishes it", e.message));
         let Some((commit, words)) = settle(state, database, &entry).await.map_err(unknown)? else {
-            return Err(DbError::new(ErrorCode::Internal, "an entry just put in the order was found settled long since"));
+            // By another server, and so long since that no shard keeps
+            // what came of it.
+            return Err(unknown(DbError::new(ErrorCode::Unavailable, "another server saw it to its end first, and its shards have let go of the outcome")));
         };
         if commit {
             return Ok(Outcome::Committed(answered(words, &parts)?));
