@@ -792,6 +792,16 @@ impl Engine {
     /// `resume_database` has it back without reading the archive.
     #[cfg(feature = "cluster")]
     pub fn detach_database(&self, db: &Arc<Database>, keep: bool) -> Result<String> {
+        self.detach_database_with(db, || keep).map(|(history, _)| history)
+    }
+
+    /// `detach_database`, which asks `keep` once the database is here for
+    /// nobody who does not have it yet, and says with the history whether
+    /// the file was kept. Whoever says it reads a database before it has
+    /// it is so either seen by `keep`, or finds the database gone: a kept
+    /// file may be written again, and must have no reader from before.
+    #[cfg(feature = "cluster")]
+    pub fn detach_database_with(&self, db: &Arc<Database>, keep: impl FnOnce() -> bool) -> Result<(String, bool)> {
         self.archive()?;
         // The database the caller holds, and no other: the name may have
         // been given to another since, which was never held, and whose
@@ -810,6 +820,7 @@ impl Engine {
         self.take(name, db)?;
         db.retire();
         let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
+        let keep = keep();
         if keep {
             // With its log file, which the checkpoint left empty: found
             // again, the database carries on from it as after a stop in
@@ -840,7 +851,7 @@ impl Engine {
         } else {
             Database::destroy(vfs, dir, name)?;
         }
-        Ok(history)
+        Ok((history, keep))
     }
 
     /// Removes from this server a database it holds a copy of that is

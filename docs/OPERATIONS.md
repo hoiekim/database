@@ -485,6 +485,10 @@ database drop shop              # on the server that has it, or from the archive
 database password shop
 ```
 
+A server drops only what is its own. Asked to drop a database that was
+taken from it by force, it answers which server has it, and stops
+serving the copy it had.
+
 `dump`, `check`, `stats`, `checkpoint`, `base` and the commands about
 roles are about the databases the server asked has at that moment.
 A `restore`, and a `recover --as`, enter what they make in the catalog,
@@ -495,7 +499,10 @@ brought in.
 `database detach shop` lets a database go from the server that has it:
 its connections are told `Unavailable` at their next request, connect
 again, and it wakes on the server with the fewest. That is also how
-one is moved off a busy server by hand.
+one is moved off a busy server by hand. A dump of it that is under way
+is not waited for and goes on, as of the moment it began; the server
+then keeps no file of the database. No database is let go of as idle
+while it is dumped, nor while the others of the same dump are.
 
 **Servers spread what they are asked by themselves.** Every few seconds
 (`DATABASE_BALANCE_SECONDS`, 5) a server counts the requests it

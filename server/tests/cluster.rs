@@ -1298,6 +1298,114 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     Ok(())
 }
 
+/// Takes a dump as a client on a slow line does: nothing after its
+/// first bytes, until it is told to go on.
+struct SlowLine {
+    taken: Vec<u8>,
+    begun: Option<tokio::sync::oneshot::Sender<()>>,
+    on: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    going: bool,
+}
+
+impl tokio::io::AsyncWrite for SlowLine {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, bytes: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        if let Some(begun) = self.begun.take() {
+            let _ = begun.send(());
+        }
+        if !self.going {
+            std::task::ready!(self.on.as_mut().poll(cx));
+            self.going = true;
+        }
+        self.taken.extend_from_slice(bytes);
+        std::task::Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+// R-O11, R-O17, R-O18. An administrator dumps a database that nobody
+// else uses, over a slow line. It is not let go of as idle meanwhile.
+// Let go of when that is asked for, it goes at once, and its file is not
+// kept: it is taken up again and written over, and the dump holds the
+// database as it was when the dump began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_let_go_of_and_written_again_under_a_dump_is_dumped_as_it_was() -> DbResult<()> {
+    const ROWS: i64 = 6000;
+    let shared = Shared::keeping(256 << 20);
+    let idle = Duration::from_millis(200);
+    let node = shared.node(idle).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let direct = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&node))).await?;
+    let kept = |name: &str| node.dir.path().join(format!("{name}--asleep.db")).exists();
+    direct.admin().create_database("shop", PASSWORD).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    again(false, || shop.create_table(events())).await?;
+    let filled = |first: i64| (first..first + 200).fold(Insert::into("events").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("a".repeat(4000))]));
+    for first in (0..ROWS).step_by(200) {
+        again(false, || shop.insert(filled(first))).await?;
+    }
+    // More than the sockets hold on the way, so that the server is still
+    // reading when the client has the first of it.
+    let (dumping, go_on) = loop {
+        direct.admin().attach("shop", false).await?;
+        let (begun, has_begun) = tokio::sync::oneshot::channel();
+        let (go_on, going_on) = tokio::sync::oneshot::channel::<()>();
+        let dumping = tokio::spawn({
+            let direct = direct.clone();
+            async move {
+                let mut line = SlowLine { taken: Vec::new(), begun: Some(begun), on: Box::pin(async { drop(going_on.await) }), going: false };
+                direct.admin().dump(&["shop"], &mut line).await.map(|_| line.taken)
+            }
+        });
+        if has_begun.await.is_ok() {
+            break (dumping, go_on);
+        }
+        // Idle since the last request to it, and gone before the dump
+        // was asked for.
+        assert_eq!(dumping.await.unwrap().unwrap_err().code, ErrorCode::NotFound);
+    };
+
+    // Another database, made since, comes and goes for being idle, twice.
+    direct.admin().create_database("other", PASSWORD).await?;
+    for _ in 0..2 {
+        until("a database nobody reads to be let go", || catalog.read("other").unwrap().is_some_and(|now| now.node.is_empty())).await;
+        direct.admin().attach("other", false).await?;
+    }
+    assert!(has_files(&node, "shop"), "the database was let go of as idle, under its dump");
+
+    direct.admin().detach("shop").await?;
+    assert!(!dumping.is_finished(), "the dump was waited for");
+    assert!(!kept("shop") && !has_files(&node, "shop"));
+    assert_eq!(catalog.read("shop").unwrap().unwrap().last, "", "no server is asked first for a file it has not kept");
+
+    // Taken up by the same server, and written over, more than once.
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    for letter in ["b", "c", "d"] {
+        again(false, || shop.update(Update::table("events").whole().set("body", letter.repeat(4000)))).await?;
+        direct.admin().checkpoint().await?;
+    }
+    go_on.send(()).unwrap();
+    let dump = dumping.await.unwrap()?;
+    let alone = TestServer::start().await;
+    let administrator = alone.admin().await;
+    administrator.admin().restore(&mut dump.as_slice(), false).await?;
+    let restored = Client::connect_url(&alone.url("shop")).await?.query(Query::table("events").whole()).await?;
+    assert_eq!(restored.len(), ROWS as usize);
+    assert!(column::<String>(&restored, "body").iter().all(|body| body.len() == 4000 && body.bytes().all(|byte| byte == b'a')), "the dump holds what was written after it began");
+
+    // Nobody reads it any more: it goes for being idle, and is kept.
+    until("the database to be let go again", || catalog.read("shop").unwrap().is_some_and(|now| now.node.is_empty())).await;
+    assert!(kept("shop"));
+    Ok(())
+}
+
 // R-O27. A server that is asked far more than another gives it
 // databases until the two are asked about as much, and none is given
 // back: also where the other is slow to say what it answers once it
@@ -1386,6 +1494,43 @@ async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<(
         assert!(lost.is_empty(), "{name}: answered and not there: {lost:?}");
     }
     drop((first, second));
+    Ok(())
+}
+
+// R-O18. A server drops only what is its own: one whose database was
+// taken from it by force, and which has not heard of it, is told whose
+// it is. The database stays as it is on the server that has it; and the
+// first server serves its copy no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_is_not_dropped_by_the_server_it_was_taken_from() -> DbResult<()> {
+    let shared = Shared::new();
+    let nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let direct = [Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&nodes[0]))).await?, Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&nodes[1]))).await?];
+    direct[0].admin().create_database("shop", PASSWORD).await?;
+    let shop = Client::connect_url(&nodes[0].url("shop")).await?;
+    shop.create_table(events()).await?;
+    shop.insert(Insert::into("events").set("id", 1)).await?;
+    shop.close();
+    direct[0].admin().checkpoint().await?;
+    direct[1].admin().attach("shop", true).await?;
+    assert!(has_files(&nodes[0], "shop") && has_files(&nodes[1], "shop"));
+
+    let refused = direct[0].admin().drop_database("shop").await.unwrap_err();
+    assert!(refused.code == ErrorCode::Unavailable && refused.message.contains(&at(&nodes[1])), "{refused:?}");
+    let record = catalog.read("shop").unwrap().expect("another server's database is dropped in the catalog");
+    assert!(record.node == at(&nodes[1]) && record.loaded, "{record:?}");
+    until("the first server to be rid of its copy", || !has_files(&nodes[0], "shop")).await;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    assert_eq!(ids(&shop).await?, BTreeSet::from([1]));
+    shop.insert(Insert::into("events").set("id", 2)).await?;
+
+    // Dropped by the server that has it, it is gone, and its name free.
+    direct[1].admin().drop_database("shop").await?;
+    assert_eq!(catalog.read("shop").unwrap(), None);
+    direct[0].admin().create_database("shop", PASSWORD).await?;
+    assert!(Client::connect_url(&nodes[0].url("shop")).await?.describe().await?.is_empty());
     Ok(())
 }
 

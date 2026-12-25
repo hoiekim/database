@@ -347,9 +347,7 @@ fn make_here(state: &Arc<State>, name: &str, tables: &[(String, Vec<String>)]) -
         made.checkpoint().map_err(|e| e.into_db())?;
         // Its order, as a sharded database that is made has: one left by
         // a making that was given up goes first.
-        if cluster.catalog.read(&order).map_err(cluster::io_error)?.is_some_and(|left| !left.dropped) {
-            cluster::forget(state, &order)?;
-        }
+        cluster::forget_left(state, &order)?;
         if let Ok(left) = engine.database(&order) {
             engine.abandon_database(&left).map_err(|e| e.into_db())?;
         }
@@ -438,7 +436,9 @@ pub(crate) fn finish_split(cluster: &cluster::Cluster, database: &str) -> DbResu
             // shard of the map (`cluster::admit`).
             if history.is_empty() {
                 if let Some(now) = cluster.catalog.read(&half).map_err(cluster::io_error)? {
-                    let _ = cluster.catalog.swap(&half, now.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(cluster::io_error)?;
+                    if !cluster.catalog.swap(&half, now.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(cluster::io_error)? {
+                        continue 'again;
+                    }
                 }
                 continue;
             }
@@ -462,7 +462,12 @@ pub(crate) fn finish_split(cluster: &cluster::Cluster, database: &str) -> DbResu
             // or as the live record of its name had where that is more.
             let copies = live.map_or(0, |now| now.copies).max(if cluster::copies_for(cluster)? { 3 } else { 0 });
             let fresh = Record { epoch: now.as_ref().map_or(0, |now| now.epoch + 1), node: String::new(), loaded: false, history: history.clone(), note: record.note.clone(), roles: record.roles.clone(), copies, ..Record::default() };
-            let _ = cluster.catalog.swap(&half, now.map_or(0, |now| now.epoch), &fresh).map_err(cluster::io_error)?;
+            // Refused where another finished the split, or where the
+            // server that had the shard noted something of it, with the
+            // history from before: read again, which tells the two apart.
+            if !cluster.catalog.swap(&half, now.map_or(0, |now| now.epoch), &fresh).map_err(cluster::io_error)? {
+                continue 'again;
+            }
         }
         let done = Record { epoch: record.epoch + 1, split: Vec::new(), ..record.clone() };
         if cluster.catalog.swap(database, record.epoch, &done).map_err(cluster::io_error)? {
