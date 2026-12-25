@@ -14,12 +14,31 @@
 //! here is kept beside it, in `<name>.pages`:
 //!
 //! ```text
-//! 4096 bytes   what the archive holds of this file: the newest
-//!              checkpoint whose pages are all there, and whether any
-//!              page is missing here
-//! 4096 bytes   a bit for each of the first 32,736 pages: it is here
+//! 512 bytes    what the archive holds of this file: the newest
+//!              checkpoint whose pages are all there, whether any page
+//!              is missing here, and the history that holds them; with
+//!              a checksum
+//! 4096 bytes   from byte 4096 on: a bit for each of the first 32,736
+//!              pages: it is here
 //! ...          and so on, each with a checksum of its own
 //! ```
+//!
+//! **What comes first is written over itself in place, and no power cut
+//! tears it.** A disk writes a sector of 512 bytes whole or not at all,
+//! as the data file's header relies on too (`store.rs`), so what is
+//! there after a cut is what was said before or what was said last. It is
+//! synced where it must be the last (`note`).
+//!
+//! One that does not check, or that names another history than the data
+//! file's own header, is not taken to say that pages are missing: the
+//! data file is read through, and if every page its checkpoint names is
+//! in it, it is whole (`Named::all_in`). A server stopped as it put a
+//! database restored in the place of another leaves it so. If pages are
+//! missing, the database is refused.
+//!
+//! **The blocks of bits are written in place as well**, and a cut may
+//! tear one. It then does not check, no page is taken for here, and the
+//! file is filled again from the archive and the log.
 //!
 //! **A bit that says a page is here is on disk only after the page.**
 //! The file is synced before the bits are written, and the bits of
@@ -43,11 +62,16 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::layer::Pages;
 use crate::page::{PageId, PAGE_SIZE};
+use crate::store::{Named, Store};
 use crate::vfs::{read_exact_at, File, Vfs};
 
-const MAGIC: &[u8; 8] = b"dbpages1";
+const MAGIC: &[u8; 8] = b"dbpages2";
 /// The bytes of one block of the file kept beside the data file.
 const BLOCK: usize = 4096;
+/// The bytes at its beginning that say what the archive holds, their
+/// checksum in the last four: a sector, which is written whole or not at
+/// all.
+const TOLD: usize = 512;
 /// The pages one block of bits answers for.
 const PER_BLOCK: usize = (BLOCK - 4) * 8;
 /// How many pages are let go of at a time, once there are too many.
@@ -179,6 +203,10 @@ pub struct Cached {
     /// The pages written since the archive last took any, and those of
     /// them a layer being written holds: none of either is let go.
     changed: Mutex<(BTreeSet<PageId>, BTreeSet<PageId>)>,
+    /// Whether pages here may be in no layer though `changed` does not
+    /// name them: those written before the file was opened, since the
+    /// archive last took any. None is then let go of (`keep_all`).
+    unknown: AtomicBool,
     /// The blocks of bits to write at the next sync.
     stale: Mutex<BTreeSet<usize>>,
     /// The newest checkpoint whose pages the archive holds all of.
@@ -204,6 +232,41 @@ fn other(what: impl std::fmt::Display) -> io::Error {
     io::Error::other(what.to_string())
 }
 
+/// What the file begins with.
+struct Told {
+    layered: u64,
+    sparse: bool,
+    history: Option<String>,
+}
+
+impl Told {
+    /// Reads it. `None` if it is not what was written.
+    fn read(side: &dyn File) -> io::Result<Option<Told>> {
+        let mut told = vec![0u8; TOLD];
+        match read_exact_at(side, &mut told, 0) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            read => read?,
+        }
+        if &told[..8] != MAGIC || crc32fast::hash(&told[..TOLD - 4]).to_le_bytes() != told[TOLD - 4..] {
+            return Ok(None);
+        }
+        let named = usize::from(u16::from_le_bytes(told[17..19].try_into().unwrap()));
+        Ok(Some(Told {
+            layered: u64::from_le_bytes(told[8..16].try_into().unwrap()),
+            sparse: told[16] != 0,
+            history: told.get(19..19 + named).and_then(|name| String::from_utf8(name.to_vec()).ok()).filter(|name| !name.is_empty()),
+        }))
+    }
+
+    /// Whether it is of the data file `local`, and not of one that had
+    /// the name before: a server stopped as it put one in the other's
+    /// place. A file whose header is not here says nothing against it.
+    fn is_of(&self, local: &dyn File) -> bool {
+        let named = self.history.as_deref().and_then(crate::archive::parse_history).map(|(_, uuid)| uuid);
+        named.is_none_or(|uuid| Store::peek(local).map_or(true, |meta| meta.uuid == uuid))
+    }
+}
+
 impl Cached {
     /// Opens the data file `local` of database `name` with what is kept
     /// beside it, or with nothing if nothing is: every page is then
@@ -213,20 +276,17 @@ impl Cached {
         let pages = local.len()?.div_ceil(PAGE_SIZE as u64);
         let mut here = Here::default();
         let (mut sparse, mut layered, mut history) = (false, NONE, None);
+        let mut whole = true;
         let len = side.len()?;
         if len > 0 {
-            let mut block = vec![0u8; BLOCK];
-            let whole = len >= BLOCK as u64 && read_exact_at(&*side, &mut block, 0).is_ok() && &block[..8] == MAGIC && crc32fast::hash(&block[..BLOCK - 4]).to_le_bytes() == block[BLOCK - 4..];
-            if whole {
-                layered = u64::from_le_bytes(block[8..16].try_into().unwrap());
-                sparse = block[16] != 0;
-                let named = usize::from(u16::from_le_bytes(block[17..19].try_into().unwrap()));
-                history = block.get(19..19 + named).and_then(|name| String::from_utf8(name.to_vec()).ok()).filter(|name| !name.is_empty());
-            } else {
-                // Not what was written: nothing is known of the pages
-                // here, and none is taken for one.
-                sparse = true;
+            match Told::read(&*side)?.filter(|told| told.is_of(&*local)) {
+                Some(told) => (layered, sparse, history) = (told.layered, told.sparse, told.history),
+                None if Named::all_in(&*local).map_err(other)? => {}
+                // Nothing is known of the pages here, and none is taken
+                // for one.
+                None => (whole, sparse) = (false, true),
             }
+            let mut block = vec![0u8; BLOCK];
             if sparse {
                 here.have.room_for(pages);
                 here.lately.room_for(pages);
@@ -284,6 +344,7 @@ impl Cached {
             gate: RwLock::new(()),
             filling: Mutex::new(()),
             changed: Mutex::new((BTreeSet::new(), BTreeSet::new())),
+            unknown: AtomicBool::new(false),
             stale: Mutex::new(BTreeSet::new()),
             layered: AtomicU64::new(layered),
             history: Mutex::new(history),
@@ -353,17 +414,18 @@ impl Cached {
         (self.mine.load(Ordering::Relaxed), self.brought.load(Ordering::Relaxed), self.let_go.load(Ordering::Relaxed))
     }
 
-    fn head(&self) -> Vec<u8> {
-        let mut block = vec![0u8; BLOCK];
-        block[..8].copy_from_slice(MAGIC);
-        block[8..16].copy_from_slice(&self.layered.load(Ordering::Relaxed).to_le_bytes());
-        block[16] = u8::from(self.sparse.load(Ordering::Relaxed));
+    /// What the file begins with, as it is now.
+    fn told(&self) -> Vec<u8> {
+        let mut told = vec![0u8; TOLD];
+        told[..8].copy_from_slice(MAGIC);
+        told[8..16].copy_from_slice(&self.layered.load(Ordering::Relaxed).to_le_bytes());
+        told[16] = u8::from(self.sparse.load(Ordering::Relaxed));
         let history = self.history.lock().unwrap().clone().unwrap_or_default();
-        block[17..19].copy_from_slice(&(history.len() as u16).to_le_bytes());
-        block[19..19 + history.len()].copy_from_slice(history.as_bytes());
-        let crc = crc32fast::hash(&block[..BLOCK - 4]);
-        block[BLOCK - 4..].copy_from_slice(&crc.to_le_bytes());
-        block
+        told[17..19].copy_from_slice(&(history.len() as u16).to_le_bytes());
+        told[19..19 + history.len()].copy_from_slice(history.as_bytes());
+        let crc = crc32fast::hash(&told[..TOLD - 4]);
+        told[TOLD - 4..].copy_from_slice(&crc.to_le_bytes());
+        told
     }
 
     /// Writes the blocks of bits that have changed, as they are now.
@@ -394,13 +456,14 @@ impl Cached {
         self.note()
     }
 
-    /// Writes what the file's first block says: synced where pages of
+    /// Writes what the file begins with: synced where pages of
     /// the file may be missing, since what is said is then how they
     /// are found again. With every page here it is written and no
     /// more: lost in a power cut, it is said again when the file is
     /// next opened, and the archive is given a base it may have had.
+    /// Lost, and not torn: it is one sector.
     fn note(&self) -> io::Result<()> {
-        self.side.write_at(&self.head(), 0)?;
+        self.side.write_at(&self.told(), 0)?;
         if self.sparse.load(Ordering::Relaxed) {
             self.side.sync()?;
         }
@@ -433,6 +496,14 @@ impl Cached {
         self.changed.lock().unwrap().0.extend(pages.iter().copied());
     }
 
+    /// Has every page stay here until the archive has been given all of
+    /// them, as a base: for a file with every page here whose last
+    /// checkpoint the archive may not have the pages of. Which of them it
+    /// lacks was known to the server that wrote them, before it stopped.
+    pub fn keep_all(&self) {
+        self.unknown.store(true, Ordering::Relaxed);
+    }
+
     /// Told that what was to hold the pages of `changed` is in the
     /// archive, a layer or a base, or that it could not be written.
     pub fn archived(&self, done: bool) {
@@ -443,6 +514,7 @@ impl Cached {
         }
         drop(changed);
         if done {
+            self.unknown.store(false, Ordering::Relaxed);
             // What is read from the archive is read anew, with it.
             *self.pages.write().unwrap() = None;
             // And what it now holds may go from here, if there is too
@@ -453,7 +525,8 @@ impl Cached {
     }
 
     /// Forgets every page that is here: the file is filled again from
-    /// the archive, as its pages are asked for.
+    /// the archive, as its pages are asked for. Until `set_layered` says
+    /// of which checkpoint, a server that stops has it to do again.
     pub fn forget_all(&self, pages: u64) -> io::Result<()> {
         let _alone = self.gate.write().unwrap();
         let mut here = self.here.write().unwrap();
@@ -465,9 +538,15 @@ impl Cached {
         self.budget.used.fetch_sub(self.mine.swap(0, Ordering::Relaxed), Ordering::Relaxed);
         *self.changed.lock().unwrap() = (BTreeSet::new(), BTreeSet::new());
         self.stale.lock().unwrap().clear();
-        self.side.set_len(0)?;
-        self.side.write_at(&self.head(), 0)?;
+        self.layered.store(NONE, Ordering::Relaxed);
+        // On disk before the bits go, and those before the pages: a file
+        // that is not known to miss pages must have them all.
+        self.side.write_at(&self.told(), 0)?;
         self.side.sync()?;
+        if self.side.len()? > BLOCK as u64 {
+            self.side.set_len(BLOCK as u64)?;
+            self.side.sync()?;
+        }
         self.local.set_len(0)?;
         self.local.set_len(pages * PAGE_SIZE as u64)?;
         self.local.sync()
@@ -536,24 +615,23 @@ impl Cached {
     fn let_some_go(&self) -> io::Result<usize> {
         // Read before anything is let go: every page that goes must be
         // one that can be had again.
+        if self.unknown.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
         let Ok(_) = self.archive_pages() else { return Ok(0) };
         let _alone = self.gate.write().unwrap();
         let pages = self.local.len()?.div_ceil(PAGE_SIZE as u64);
-        if !self.sparse.load(Ordering::Relaxed) {
-            // From here on the bits say which pages are here: all.
+        let first = !self.sparse.load(Ordering::Relaxed);
+        if first {
+            // Every page is here, and the bits come to say so. The file
+            // is gone by them once a page goes, and not before: until
+            // then nothing says here or on disk that any is missing.
             let mut here = self.here.write().unwrap();
             here.have.room_for(pages);
             here.lately.room_for(pages);
             for page in 0..pages {
                 here.have.set(page as PageId);
             }
-            self.stale.lock().unwrap().extend(0..pages.div_ceil(PER_BLOCK as u64) as usize);
-            // Counted by its bits from here on, and no longer by how
-            // far the file was written.
-            let before = self.mine.swap(pages, Ordering::Relaxed);
-            self.budget.used.fetch_add(pages, Ordering::Relaxed);
-            self.budget.used.fetch_sub(before, Ordering::Relaxed);
-            self.sparse.store(true, Ordering::Relaxed);
         }
         let mut going = Vec::new();
         {
@@ -587,16 +665,33 @@ impl Cached {
             return Ok(0);
         }
         let gone = going.len() as u64;
-        self.mine.fetch_sub(gone, Ordering::Relaxed);
-        self.budget.used.fetch_sub(gone, Ordering::Relaxed);
+        if !first {
+            self.mine.fetch_sub(gone, Ordering::Relaxed);
+            self.budget.used.fetch_sub(gone, Ordering::Relaxed);
+        }
         self.let_go.fetch_add(gone, Ordering::Relaxed);
         // The pages marked as here are on disk before the bits say so;
         // the bits of those that go are on disk, cleared, before their
         // holes are made.
         self.local.sync()?;
-        self.sparse.store(true, Ordering::Relaxed);
-        self.write_bits()?;
-        self.side.write_at(&self.head(), 0)?;
+        if first {
+            // The first bits there are, on disk before anything says to
+            // go by them, whoever writes that (`note`): without them
+            // every page would be taken for one to be had from the
+            // archive, which may not have the last checkpoint's yet.
+            self.stale.lock().unwrap().extend(0..pages.div_ceil(PER_BLOCK as u64) as usize);
+            self.write_bits()?;
+            self.side.sync()?;
+            // Counted by its bits from here on, and no longer by how
+            // far the file was written.
+            let before = self.mine.swap(pages - gone, Ordering::Relaxed);
+            self.budget.used.fetch_add(pages - gone, Ordering::Relaxed);
+            self.budget.used.fetch_sub(before, Ordering::Relaxed);
+            self.sparse.store(true, Ordering::Relaxed);
+        } else {
+            self.write_bits()?;
+        }
+        self.side.write_at(&self.told(), 0)?;
         self.side.sync()?;
         going.sort_unstable();
         let mut run = (going[0], 1u64);
@@ -864,6 +959,58 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         thread.is_finished()
+    }
+
+    // R-X10: with more here than may be, and nothing that may go, the
+    // file is still one with every page here, whatever is noted of it
+    // then. And when the first pages go, wherever the power does, what
+    // is on disk says of the page that stays that it is here.
+    #[test]
+    fn a_file_is_gone_by_its_bits_once_a_page_goes_and_its_bits_are_on_disk() {
+        let mut lacking = 0;
+        for at in 0..12 {
+            for seed in 0..60 {
+                let vfs = MemVfs::new();
+                let dir = Path::new("/data");
+                let (file, base) = (vfs.open(&dir.join("t.db"), true).unwrap(), vfs.open(&dir.join("base"), true).unwrap());
+                let open = |vfs: &MemVfs| Cached::open(vfs, dir, "t", vfs.open(&dir.join("t.db"), false).unwrap(), Arc::new(Budget::new(PAGE_SIZE as u64))).unwrap();
+                for page in 0..4 {
+                    base.write_at(&archived(page), page * PAGE_SIZE as u64).unwrap();
+                }
+                file.sync().unwrap();
+                let cached = open(&vfs);
+                cached.read_from(Box::new(move || Ok(Some(Pages::of_base(base.clone(), 4)))));
+                vfs.sync_dir(dir).unwrap();
+                // Every page waits for the archive.
+                for page in 0..4 {
+                    cached.write_at(&archived(page), page * PAGE_SIZE as u64).unwrap();
+                }
+                assert_eq!(cached.let_some_go().unwrap(), 0);
+                cached.sync().unwrap();
+                cached.set_layered(5).unwrap();
+                // On disk: this file is no database's, to be read through
+                // where nothing is said of it.
+                cached.side.sync().unwrap();
+                assert!(!cached.is_sparse() && !open(&vfs).is_sparse());
+                assert_eq!(cached.counts().0, 4);
+                // It has all of them, and one is written again.
+                cached.changed.lock().unwrap().0 = BTreeSet::from([3]);
+                vfs.crash_after(at, at * 100 + seed);
+                let gone = cached.let_some_go();
+                let Some(image) = vfs.take_crash_image() else {
+                    assert_eq!((gone.unwrap(), cached.counts().0), (3, 1));
+                    assert!(lacking > 0, "no cut left the file with pages missing");
+                    return;
+                };
+                let again = open(&image);
+                if again.is_sparse() {
+                    lacking += 1;
+                    assert_eq!(again.layered(), Some(5), "cut at operation {at}, seed {seed}");
+                    assert!(again.here.read().unwrap().have.get(3), "cut at operation {at}, seed {seed}: the page that stays is said to be missing");
+                }
+            }
+        }
+        panic!("letting pages go is fewer operations than that");
     }
 
     #[test]

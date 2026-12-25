@@ -1074,13 +1074,14 @@ impl File for MemFile {
         Ok(())
     }
     // A hole in a file of memory is its bytes made zeros, so that a
-    // test finds out a page read where there is none.
+    // test finds out a page read where there is none: written as any
+    // bytes are, so that a power cut keeps the hole, or loses it.
     #[cfg(feature = "cluster")]
     fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
-        let mut data = self.data.lock().unwrap();
-        let end = ((offset + len) as usize).min(data.current.len());
-        let start = (offset as usize).min(end);
-        data.current[start..end].fill(0);
+        let end = (offset + len).min(self.len()?);
+        if offset < end {
+            self.write_at(&vec![0u8; (end - offset) as usize], offset)?;
+        }
         Ok(())
     }
     fn sync(&self) -> io::Result<()> {
