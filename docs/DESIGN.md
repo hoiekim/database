@@ -2563,6 +2563,77 @@ column of a split table is dealt in strides, each shard its own
 numbers, so that they are unique across the database with no shard
 asking another.
 
+### A query answered in steps (`server/src/session/steps.rs`, `engine/src/given.rs`)
+
+A query whose inner queries each shard can answer for its own rows
+goes to the shards as above, and nothing here is run for it. Where
+`Map::apart` says one cannot be, the server that answers for the
+database takes those inner queries out, leaving a hole for each
+(`Steps::take`), and fills the holes one by one.
+
+**One that names nothing outside itself** is a query like any other: it
+is answered, by these same steps if it needs them, and its value or
+list is written into the hole. An inner query that a shard could have
+answered, but that is the same for every row, is worked out once here
+as well, since the executor would work it out for each row; if it
+fails it is left where it was, for the shard to say so if it comes to
+it.
+
+**One that finds its rows by a key** is taken apart (`keyed`): the
+conditions `own = outer`, the leading values of its range that are the
+outer query's, and the rest, which must name nothing outside. Then:
+
+1. **The keys.** The outer query is asked for the distinct values of its
+   side of those conditions (`loosened`), without the conditions that
+   hold a hole, and without those after one that could fail on a row the
+   hole would have kept from them (`cannot_fail`). So it gives every key
+   the outer query can come to ask for, maybe more, and fails on no row
+   that query would not.
+2. **What each key has.** The inner query is grouped by its own side of
+   the conditions, for those keys alone: over its index, a range for
+   each; else by a look at the keys for each row, in the place among
+   its conditions where the first of them stood. It is a grouping, so
+   `asked_of_each_shard` and `of_shards` do the rest.
+3. **The hole** becomes a look at that result by the outer side: whether
+   the key is there, or its value. A key with no rows has what the
+   aggregate gives for none, 0 for a count, which is asked for once.
+
+**A given table** (`Given`) is how 2 and 3 are run. It goes with the
+request (`Shard::With`), is found by name before the catalog is asked
+(its name begins with a zero byte, which `check_name` refuses to any
+table), and is read by its whole key alone, through a hash of the key's
+bytes. The bytes agree exactly where values of one type are equal; a
+value of another type than the keys' (a float looked up among
+integers) is compared with each key, as `=` compares them. Queries that
+read one are run by the executor, not by the scan of `fast.rs`, and so
+read rows and no columns kept apart; a step that reads none is read as
+any query of its form.
+
+**One version of each shard.** The server begins a reading transaction
+on each shard as it first comes to it, on a connection it keeps until
+the last step, and asks the shard which keys it holds. A shard that was
+split or merged since the map was read says other bits than the map, and
+one that is split, merged or moved from there on closes the connection,
+since what has its name afterwards is another database. Either way the
+map is read again and the query begun again from its first step, eight
+times at the most. The statement's deadline holds over all of the steps.
+A batch's transactions are begun at one place in the order
+(`order::hold_moment`): `Shard::Read` with a part of no queries waits
+for the place as a part with some does, and leaves the reading
+transaction it found it in to the connection.
+
+**What a query may hold** (`ClusterConfig::steps`) is counted as the
+rows are in memory (`given::weight`): the given tables and the lists
+written into the query, as they are made, and the shards' answers,
+each held to an even share of what is left. The shard counts its own
+answer and refuses one that is over. The last step's answer is the
+query's, and is not counted.
+
+**What `each` does with a long list** is in a cluster's build told by
+the items' bytes and not by comparing each with every other
+(`exec::each_once`), which takes the square of the list's length: a
+query over the rows of another gives lists of many thousands.
+
 ### Shards that sleep, and one moment across shards (`engine/src/asleep.rs`, `server/src/asleep.rs`, `order::moment`)
 
 **A shard that no server has is read where it lies.** A query that
@@ -2717,7 +2788,9 @@ query. A shard read where it lies, with no server to ask, is checked
 against the bits the database's record gives it, read after its pages:
 a shard is split or merged only where a server has it, which the
 record says first. Any way the server reads the map again and sends
-the statement once more by it.
+the statement again by it (`across`): eight times at most, as shards may
+be split several times in a row, the second at once and each after that
+a little later than the last.
 
 A log file is read while it is written: a read ends where the file
 ended when the read began, and once the next file is begun, nothing

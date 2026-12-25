@@ -68,6 +68,8 @@ struct Shared {
     /// (`ServerConfig::sync`): what a server answers is the same either
     /// way, short of a crash of its machine.
     sync: bool,
+    /// How much a query answered in steps may hold on these servers.
+    steps: u64,
     #[cfg(feature = "objects")]
     store: common::store::Store,
 }
@@ -93,6 +95,7 @@ impl Shared {
             hold_take_up: Duration::ZERO,
             archive_every: None,
             sync: true,
+            steps: 64 << 20,
             #[cfg(feature = "objects")]
             store: common::store::Store::new(),
         }
@@ -158,6 +161,7 @@ impl Shared {
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
         let (archive, cluster, warm, objects, lock_wait, settle_after, balance, (split_bytes, split_commits), copies, sync, worth_balancing, hold_take_up, archive_every) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after, self.balance, self.split, self.copies, self.sync, self.worth_balancing, self.hold_take_up, self.archive_every);
+        let steps = self.steps;
         TestServer::start_with(dir, move |config| {
             config.lock_wait = lock_wait.unwrap_or(config.lock_wait);
             config.sync = sync;
@@ -165,7 +169,7 @@ impl Shared {
             config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { idle, warm, settle_after, balance, split_bytes, split_commits, copies, worth_balancing, hold_take_up, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
+            config.cluster = Some(ClusterConfig { idle, warm, settle_after, balance, split_bytes, split_commits, copies, worth_balancing, hold_take_up, steps, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
         .await
     }
@@ -702,6 +706,24 @@ impl Process {
             .spawn()
             .expect("the server binary starts");
         Process::up(Process { child }, port).await
+    }
+
+    /// What the system says of the server's memory, in bytes, where it
+    /// says it.
+    fn memory(&self, what: &str) -> Option<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id())).ok()?;
+        status.lines().find_map(|line| line.strip_prefix(what)?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()).map(|kilobytes| kilobytes << 10)
+    }
+
+    /// The memory the server has now, from which on its `peak` counts.
+    fn from_here(&self) -> Option<u64> {
+        std::fs::write(format!("/proc/{}/clear_refs", self.child.id()), "5").ok()?;
+        self.memory("VmRSS:")
+    }
+
+    /// The most memory the server has had since `from_here`.
+    fn peak(&self) -> Option<u64> {
+        self.memory("VmHWM:")
     }
 
     /// A server on its own, on `dir`: no cluster and no archive.
@@ -1391,8 +1413,8 @@ async fn silent_for_a_while(committing: bool) -> DbResult<()> {
     // part's log: until then it answers what it has, a read of an
     // earlier moment. The connection it had is told then.
     let learned = Instant::now();
-    while balance(&held, id).await.is_ok() {
-        assert!(learned.elapsed() < Duration::from_secs(10), "the server that was silent still answers for the part ten seconds on");
+    while let Ok(answered) = balance(&held, id).await {
+        assert!(learned.elapsed() < Duration::from_secs(10), "the server that was silent still answers for the part ten seconds on: {answered}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let stops = committing.is_some();
@@ -2307,6 +2329,16 @@ impl Drop for Stopping {
     }
 }
 
+/// Has sharded database `name`, of `from` shards, split until it has
+/// `to`, one split to a request: however long all of them take, each is
+/// answered in the time a client waits for one.
+async fn split_one_by_one(administrator: &Client, name: &str, from: u32, to: u32) -> DbResult<()> {
+    for shards in from + 1..=to {
+        administrator.admin().shard_database(name, shards, &[]).await?;
+    }
+    Ok(())
+}
+
 fn notes() -> TableDef {
     TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"])
 }
@@ -2467,6 +2499,56 @@ fn database_protocol_shard_of(bits: &[u8], id: i64) -> u32 {
     (0..bits.len() as u32).find(|n| hash & ((1u32 << bits[*n as usize]) - 1) == *n & ((1u32 << bits[*n as usize]) - 1)).unwrap()
 }
 
+// R-O34. Shards split many times in a row: a statement for all of them,
+// alone or in a batch, is sent again by the map as it then is as often as
+// it changes under it, and answered of every row. Many ask at once, as a
+// second split has to fall within one try for one try more to be too few.
+// (`Unavailable`, while a shard is taken up, is asked again by the client.)
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_for_every_shard_are_answered_while_shards_are_split_many_times_in_a_row() -> DbResult<()> {
+    // Asked and written to without a pause: not beside a test of
+    // placement's timing.
+    let _alone = LOAD.write().await;
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&format!("{}?pool=24", url(&router, "shop"))).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    shop.insert((1..=400i64).fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]))).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stopping = Stopping(stop.clone());
+    let every = || Query::table("notes").whole().select("id", col("id"));
+    let asking: Vec<_> = (0..12)
+        .map(|n| {
+            let (shop, stop) = (shop.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut refused = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let answered = match n % 4 {
+                        0 => again(true, || shop.batch(Batch::new().add(every()).add(every()))).await.map(|answers| answers.iter().map(|rows| rows.len()).collect::<Vec<_>>()),
+                        _ => again(true, || shop.query(every())).await.map(|rows| vec![rows.len()]),
+                    };
+                    match answered {
+                        Ok(rows) => assert!(rows.iter().all(|rows| *rows == 400), "{rows:?} rows of 400"),
+                        Err(e) => refused.push(format!("{:?}: {}", e.code, e.message)),
+                    }
+                }
+                refused
+            })
+        })
+        .collect();
+    let split = split_one_by_one(&admin(&router).await, "shop", 2, 16).await;
+    stop.store(true, Ordering::Relaxed);
+    split?;
+    let mut refused = Vec::new();
+    for asked in asking {
+        refused.extend(asked.await.unwrap());
+    }
+    assert!(refused.is_empty(), "{} were refused: {:?}", refused.len(), &refused[..refused.len().min(5)]);
+    Ok(())
+}
+
 // R-O34. Two shards that hold and commit little are merged into one by
 // themselves, the one on another server given to the server of the
 // other first, while rows are written to both: every answered row is
@@ -2535,10 +2617,22 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     // after the database's.
     until("the shard merged in to have no live record", || catalog.read("shop--1").unwrap().is_none()).await;
     // Writes go on after it, by the client whose map had two shards.
+    // Within a second where the archive is files, with which a merge has
+    // been seen to hold writes up for 50 ms. Over a store it waits for
+    // the store's answers, 0.6 s of them and 2 s beside a test that loads
+    // the store: there, within ten.
+    let within = Duration::from_secs(if std::env::var_os("DATABASE_TEST_OBJECTS_ENDPOINT").is_some() { 10 } else { 1 });
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = answered.lock().unwrap().len();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(answered.lock().unwrap().len() > after, "no write was answered in the second after the merge");
+    let began = std::time::Instant::now();
+    while answered.lock().unwrap().len() == after && began.elapsed() < within {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut times: Vec<std::time::Instant> = answered.lock().unwrap().iter().skip(400).map(|(_, at)| *at).collect();
+    times.sort();
+    let pause = times.windows(2).map(|two| two[1] - two[0]).max().unwrap_or_default();
+    println!("{} writes answered, the longest pause between two {pause:?}, and none for {:?} until now", times.len(), times.last().map(|last| last.elapsed()));
+    assert!(answered.lock().unwrap().len() > after, "no write was answered in the {within:?} from a second after the merge");
     stop.store(true, Ordering::Relaxed);
     for writer in writing {
         writer.await.unwrap();
@@ -3340,7 +3434,6 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     assert_eq!(column::<i64>(&read, "price"), [7]);
     // Over every shard a query may join a reference table, or a table
     // split by the same key on that key: each shard has what it needs.
-    // What would read another shard's rows is refused, not half read.
     let priced = shop.query(Query::table("orders").planned().join(Query::table("items").alias("i").key([col("item")])).select("customer", col("customer")).select("price", Expr::Column(Some("i".into()), "price".into())).order_by(col("customer").desc()).order_by(col("n")).limit(3)).await?;
     assert_eq!((column::<i64>(&priced, "customer"), column::<i64>(&priced, "price")), (vec![40, 39, 38], vec![7, 7, 7]));
     let first = |column: &str| Expr::Column(Some("a".into()), column.into());
@@ -3355,11 +3448,13 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     let counted = shop.batch(Batch::new().add(Query::table("orders").planned().select("n", count())).add(Query::table("orders").key([7, 1]))).await?;
     assert_eq!((column::<i64>(&counted[0], "n"), counted[1].len()), (vec![60], 1));
     let others = scalar(Query::table("orders").key([7, 1]).columns(["item"]));
-    for refused in [shop.query(Query::table("orders").planned().filter(col("item").eq(others.clone()))).await.map(|_| ()), shop.update(Update::table("orders").planned().filter(col("n").eq(1)).set("item", others)).await.map(|_| ())] {
-        let refused = refused.unwrap_err();
-        assert_eq!(refused.code, ErrorCode::InvalidRequest);
-        assert!(refused.message.contains("another shard"), "{refused}");
-    }
+    // A query's own inner query is answered first; a write's is not.
+    let item = column::<i64>(&shop.query(Query::table("orders").key([7, 1])).await?, "item")[0];
+    let same = shop.query(Query::table("orders").planned().filter(col("item").eq(item))).await?.len();
+    assert_eq!(shop.query(Query::table("orders").planned().filter(col("item").eq(others.clone()))).await?.len(), same);
+    let refused = shop.update(Update::table("orders").planned().filter(col("n").eq(1)).set("item", others)).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("another shard"), "{refused}");
 
     // A write that names no key is made on every shard, at once.
     let dearer = shop.update(Update::table("orders").planned().filter(col("n").eq(2)).set("quantity", col("quantity") + 1)).await?;
@@ -3538,6 +3633,371 @@ async fn a_query_that_counts_or_groups_answers_over_every_shard_as_over_one_data
     // By its key a customer is on one shard, which answers as it always did.
     let seven = Query::table("sales").range(KeyRange::eq([7])).select("notes", count_of(col("note")).distinct()).select("total", total());
     assert_eq!(answer(&shop.query(seven.clone()).await?), answer(&one.query(seven).await?));
+    Ok(())
+}
+
+// R-O37. A query whose inner queries read rows of every shard answers as over
+// one database: an inner query that stands alone, one that finds its
+// rows by a key its table is not split by, a query over the rows of
+// another, and these inside one another. The same queries are asked of
+// a sharded database and of a database with the same rows, and the
+// answers compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_with_queries_of_every_shard_inside_it_answers_as_over_one_database() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    administrator.admin().create_database("one", PASSWORD).await?;
+    let (shop, one) = (Client::connect_url(&url(&router, "shop")).await?, Client::connect_url(&url(&router, "one")).await?);
+    // People and goods on every shard; sales split by their own number,
+    // so that a person's, and an item's, are on all of them.
+    let people = || TableDef::new("people").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("name", Type::Text)).column(ColumnDef::new("friend", Type::Int).nullable()).column(ColumnDef::new("limit", Type::Float)).primary_key(["id"]);
+    let goods = || TableDef::new("goods").column(ColumnDef::new("code", Type::Text)).column(ColumnDef::new("kind", Type::Int)).primary_key(["code"]);
+    let sales = || {
+        TableDef::new("sales")
+            .column(ColumnDef::new("sale", Type::Int))
+            .column(ColumnDef::new("person", Type::Int).nullable())
+            .column(ColumnDef::new("code", Type::Text))
+            .column(ColumnDef::new("amount", Type::Int))
+            .column(ColumnDef::new("day", Type::Date))
+            .primary_key(["sale"])
+            .index(IndexDef::new("sales_by_person").on(["person", "day"]))
+            .index(IndexDef::new("sales_totals").on(["person"]).summary(["person"], [("kind", count())]))
+    };
+    shop.create_reference_table(people()).await?;
+    shop.create_reference_table(goods()).await?;
+    shop.create_sharded_table(sales(), ["sale"]).await?;
+    for def in [people(), goods(), sales()] {
+        one.create_table(def).await?;
+    }
+    let mut rows = Insert::into("people").columns(["id", "name", "friend", "limit"]);
+    for id in 0..40i64 {
+        let friend = if id % 6 == 0 { Value::Null } else { Value::Int((id * 7) % 45) };
+        rows = rows.values([Value::Int(id), Value::Text(format!("person {id}")), friend, Value::Float((id % 9) as f64 * 40.5)]);
+    }
+    let kinds = (0..12i64).fold(Insert::into("goods").columns(["code", "kind"]), |insert, n| insert.values([Value::Text(format!("g{n}")), Value::Int(n % 4)]));
+    // Some of nobody, some of people there are none of, and nobody's
+    // from 30 on but one.
+    let sold = (0..400i64).fold(Insert::into("sales").columns(["sale", "person", "code", "amount", "day"]), |insert, n| {
+        let person = match n {
+            7 => Value::Int(35),
+            _ if n % 13 == 0 => Value::Null,
+            _ if n % 29 == 0 => Value::Int(77),
+            _ => Value::Int(n * n % 30),
+        };
+        insert.values([Value::Int(n), person, Value::Text(format!("g{}", n * 5 % 14)), Value::Int(n * 37 % 101 - 10), Value::Date((n % 50) as i32)])
+    });
+    for db in [&shop, &one] {
+        for insert in [rows.clone(), kinds.clone(), sold.clone()] {
+            db.insert(insert).await?;
+        }
+    }
+    let every = || Query::table("people").alias("p").planned();
+    let theirs = || Query::table("sales").alias("s").planned().filter(col("s.person").eq(col("p.id")));
+    let how_many = || scalar(theirs().select("n", count()));
+    let average = || scalar(Query::table("sales").alias("x").planned().filter(col("x.code").eq(col("s.code"))).select("mean", avg(col("x.amount"))));
+    let by_code = || Query::table("sales").planned().group_by([col("code")]).select("total", sum(col("amount")));
+    let named = |q: Query| q.select("id", col("p.id")).order_by(col("id"));
+    let of_sales = |q: Query| q.select("sale", col("s.sale")).order_by(col("sale"));
+    let queries: Vec<(&str, Query)> = vec![
+        ("an average of the row's kind, of the table itself", of_sales(Query::table("sales").alias("s").planned().filter(col("s.amount").gt(average())))),
+        ("the same, counted and joined", Query::table("sales").alias("s").planned().join(Query::table("goods").alias("g").key([col("s.code")])).filter(col("g.kind").eq(1).and(col("s.amount").lt(average()))).group_by([col("g.code")]).select("code", col("g.code")).select("n", count()).select("total", sum(col("s.amount"))).order_by(col("code"))),
+        ("who has some", named(every().filter(exists(theirs())))),
+        ("who has none", named(every().filter(exists(theirs()).not()))),
+        ("who has one of a kind", named(every().filter(exists(theirs().join(Query::table("goods").alias("g").key([col("s.code")]).filter(col("g.kind").eq(2))).filter(col("s.amount").gt(60)))))),
+        ("how many each has, those with none too", named(every().select("n", how_many()))),
+        ("how many have how many", every().group_by([how_many()]).select("n", how_many()).select("people", count()).order_by(col("people").desc()).order_by(col("n").desc())),
+        ("ordered and cut by it", every().select("id", col("p.id")).order_by(how_many().desc()).order_by(col("id")).limit(7).offset(2)),
+        ("what holds an aggregate of no row", named(every().select("n", scalar(theirs().select("t", coalesce([sum(col("s.amount")), val(-1)]) + count() * 2))))),
+        ("by a run of an index", named(every().select("last", scalar(Query::table("sales").alias("s").index("sales_by_person", KeyRange::eq([col("p.id")])).select("last", max(col("s.day"))))))),
+        ("by a run of an index within bounds", named(every().select("n", scalar(Query::table("sales").alias("s").index("sales_by_person", KeyRange::within([col("p.id")], Bound::included([Value::Date(5)]), Bound::excluded([Value::Date(31)]))).filter(col("s.amount").gt(0)).select("n", count()))))),
+        ("by a run of an index and a condition", named(every().filter(exists(Query::table("sales").alias("s").index("sales_by_person", KeyRange::eq([col("p.id")])).filter(col("s.sale").eq(col("p.friend"))))))),
+        ("by a key that may be NULL", named(every().select("n", scalar(Query::table("sales").alias("s").planned().filter(col("s.person").eq(col("p.friend"))).select("n", count()))))),
+        ("by two keys, one worked out", named(every().select("n", scalar(theirs().filter((col("s.amount") % 5).eq(col("p.id") % 5)).select("n", count()))))),
+        ("by a key of another type", named(every().select("n", scalar(Query::table("sales").alias("s").planned().filter(col("s.amount").eq(col("p.limit"))).select("n", count()))))),
+        ("in a joined table's condition", Query::table("goods").alias("g").planned().join(Query::table("people").alias("p").planned().filter(exists(theirs().filter(col("s.code").eq(col("g.code"))))).filter(col("p.id").lt(9))).select("code", col("g.code")).select("id", col("p.id")).order_by(col("code")).order_by(col("id"))),
+        ("of a row joined or of none", named(every().left_join(Query::table("people").alias("f").key([col("p.friend")])).filter(exists(Query::table("sales").alias("s").planned().filter(col("s.person").eq(coalesce([col("f.id"), val(35)]))))))),
+        ("either of two", named(every().filter(col("p.id").lt(3).or(exists(theirs().filter(col("s.amount").gt(80))))))),
+        ("one of a list of every shard's", named(every().filter(col("p.id").in_list(list_of(Query::table("sales").planned().filter(col("amount").gt(85)).select("person", col("person"))))))),
+        ("none of a list that holds a NULL", named(every().filter(col("p.id").not_in_list(list_of(Query::table("sales").planned().filter(col("amount").gt(85)).select("person", col("person"))))))),
+        ("a list inside a list's condition", Query::table("goods").planned().filter(col("code").in_list(list_of(Query::table("sales").alias("s").planned().filter(col("s.person").in_list(list_of(every().filter(how_many().gt(15)).select("id", col("p.id"))))).select("code", col("s.code"))))).select("code", col("code")).order_by(col("code"))),
+        ("the greatest of a grouping's rows", Query::row().each("total", list_of(by_code())).select("most", max(col("total"))).select("least", min(col("total")))),
+        ("the groups that are it", by_code().select("code", col("code")).having(sum(col("amount")).eq(scalar(Query::row().each("total", list_of(by_code())).select("most", max(col("total")))))).order_by(col("code"))),
+        ("a grouping of a grouping's rows, with their keys", Query::row().each("row", list_of(Query::table("sales").planned().group_by([col("person")]).select("row", call(Func::JsonArray, [col("person"), count()])))).group_by([col("row").json([1])]).select("n", col("row").json([1]).cast(Type::Int)).select("people", count()).order_by(col("n"))),
+        ("of one shard's rows, a query of every shard's", Query::table("sales").alias("s").key([11]).filter(col("s.amount").lt(scalar(Query::table("sales").planned().select("most", max(col("amount")))))).select("sale", col("s.sale"))),
+        ("with a condition after it that fails on the rows it leaves out", named(every().filter(exists(theirs())).filter((val(100) / (col("p.id") - 33)).lt(1000)))),
+        ("where no row asks for it", named(every().filter(col("p.id").gt(1000).and(exists(theirs()))))),
+    ];
+    let answer = |rows: &Rows| (rows.columns().to_vec(), rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>());
+    for (what, query) in &queries {
+        let plain = one.query(query.clone()).await.map_err(|e| DbError::new(e.code, format!("{what}, of one database: {}", e.message)))?;
+        let sharded = shop.query(query.clone()).await.map_err(|e| DbError::new(e.code, format!("{what}: {}", e.message)))?;
+        assert_eq!(answer(&sharded), answer(&plain), "{what}");
+        assert!(!plain.is_empty() || *what == "where no row asks for it" || what.contains("NULL"), "{what}: the plain database answers something");
+    }
+    // With values given each time.
+    let above = Prepared::new(named(every().filter(col("p.id").lt(param(1)).and(exists(theirs().filter(col("s.amount").gt(param(0))))))));
+    for (floor, below) in [(-100i64, 40i64), (60, 20), (90, 40), (1000, 40)] {
+        assert_eq!(answer(&shop.execute(&above, [floor, below]).await?), answer(&one.execute(&above, [floor, below]).await?), "above {floor}");
+    }
+    // What would need the rows themselves moved, or cannot be asked for
+    // every key at once, is refused, and so is a write.
+    let other = Query::table("sales").alias("s").planned().join(Query::table("sales").alias("t").index("sales_by_person", KeyRange::eq([col("s.person")]))).select("n", count());
+    let compared = named(every().filter(exists(Query::table("sales").alias("s").planned().filter(col("s.person").gt(col("p.id"))))));
+    let listed = named(every().filter(val(5).in_list(list_of(theirs().select("amount", col("s.amount"))))));
+    // Left out of a left join, a condition would change which rows are
+    // joined to none, and so which keys are asked for.
+    let joined = named(every().left_join(Query::table("people").alias("f").key([col("p.friend")]).filter(exists(Query::table("sales").alias("s").planned().filter(col("s.person").eq(col("f.id")))))));
+    // `kind` is the index's own total, and not the goods' column.
+    let of_groups = Query::table("goods").planned().filter(exists(Query::table("sales").index("sales_totals", KeyRange::all()).filter(col("person").eq(col("kind"))))).select("code", col("code"));
+    for refused in [other, compared, listed, joined, of_groups] {
+        let refused = shop.query(refused.clone()).await.expect_err("a query that needs rows moved");
+        assert_eq!(refused.code, ErrorCode::InvalidRequest, "{refused}");
+        assert!(refused.message.contains("another shard"), "{refused}");
+    }
+    // In a batch of queries, with one that needs no steps; and not in
+    // one that writes.
+    let have_some = one.query(named(every().filter(exists(theirs())))).await?.len() as u64;
+    let both = || Batch::new().add(named(every().filter(exists(theirs())))).expect(have_some).add(Query::table("sales").planned().select("n", count()));
+    let (sharded, plain) = (shop.batch(both()).await?, one.batch(both()).await?);
+    assert_eq!((answer(&sharded[0]), answer(&sharded[1])), (answer(&plain[0]), answer(&plain[1])));
+    assert_eq!(shop.batch(both().add(named(every().filter(exists(theirs())))).expect(have_some + 1)).await.unwrap_err().code, ErrorCode::Unmet);
+    assert_eq!(shop.batch(both().add(Insert::into("sales").columns(["sale", "person", "code", "amount", "day"]).values([Value::Int(1000), Value::Int(1), Value::Text("g1".into()), Value::Int(1), Value::Date(1)]))).await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(shop.delete(Delete::from("people").planned().filter(col("id").in_list(list_of(Query::table("sales").planned().select("person", col("person")))))).await.unwrap_err().code, ErrorCode::InvalidRequest);
+    // A role is held to its rights on the tables inside, as it is there.
+    for (db, name) in [(&shop, "shop"), (&one, "one")] {
+        db.roles().create("clerk", "clerk-password").await?;
+        db.roles().grant("clerk", Rights::READ, "people").await?;
+        let clerk = Client::connect_url(&format!("database://{name}:clerk-password@{}?role=clerk", router.addr())).await?;
+        let refused = clerk.query(named(every().filter(exists(theirs())))).await.expect_err("sales are not the clerk's to read");
+        assert_eq!(refused.code, ErrorCode::AccessDenied, "{name}: {refused}");
+        db.roles().grant("clerk", Rights::READ, "sales").await?;
+        assert_eq!(answer(&clerk.query(named(every().filter(exists(theirs())))).await?), answer(&one.query(named(every().filter(exists(theirs())))).await?), "{name}");
+    }
+    Ok(())
+}
+
+// R-O37. The steps of one query find each shard at one version, whatever is
+// written between them; and a query answered in steps by a server that
+// kept nothing of where the shards are, or has the map from before a
+// split, is answered from the shards as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_steps_of_a_query_find_each_shard_at_one_version_wherever_it_is() -> DbResult<()> {
+    // Written to without a pause: not beside a test of placement's timing.
+    let _alone = LOAD.write().await;
+    let shared = Shared::new();
+    let idle = Duration::from_secs(600);
+    let nodes = [shared.node(idle).await, shared.node(idle).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    // Both connections to one server, which answers for the database.
+    let shop = Client::connect_url(&format!("database://shop:{PASSWORD}@{}", at(&nodes[0]))).await?;
+    again(false, || shop.create_sharded_table(orders(), ["customer"])).await?;
+    let mut load = Insert::into("orders").columns(["customer", "n", "item"]);
+    for customer in 0..200i64 {
+        load = load.values([customer, 1, customer % 7]);
+    }
+    again(false, || shop.insert(load.clone())).await?;
+    // The items sold the most, and the customers of an item that has
+    // the greatest of its orders: of one version, there always are some.
+    let sold = || Query::table("orders").planned().group_by([col("item")]).select("n", count());
+    let most = || sold().having(count().eq(scalar(Query::row().each("n", list_of(sold())).select("most", max(col("n")))))).select("item", col("item"));
+    let newest = || Query::table("orders").alias("o").planned().filter(col("o.n").eq(scalar(Query::table("orders").alias("x").planned().filter(col("x.item").eq(col("o.item"))).select("most", max(col("x.n")))))).group_by([col("o.item")]).select("item", col("o.item")).order_by(col("item"));
+
+    // While rows come and go.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (shop, stop) = (Client::connect_url(&url(&router, "shop")).await?, stop.clone());
+        tokio::spawn(async move {
+            let mut n = 2i64;
+            while !stop.load(Ordering::Relaxed) {
+                for customer in 0..14i64 {
+                    shop.insert(Insert::into("orders").set("customer", customer).set("n", n).set("item", (customer + n) % 7)).await?;
+                }
+                n += 1;
+            }
+            Ok::<_, DbError>(n)
+        })
+    };
+    for _ in 0..40 {
+        assert!(!shop.query(most()).await?.is_empty(), "the most of the groups is one of them");
+        assert_eq!(column::<i64>(&shop.query(newest()).await?, "item"), (0..7).collect::<Vec<_>>(), "each item has a newest order");
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(writer.await.expect("it ran")? > 2, "it wrote");
+
+    // Every shard let go: each step finds it, or has it taken up.
+    let before = shop.query(newest()).await?.len();
+    for n in 0..2 {
+        let name = format!("shop--{n}");
+        let record = catalog.read(&name).unwrap().expect("a shard has a record");
+        let holder = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", record.node)).await?;
+        let holder = holder.admin();
+        again(false, || holder.detach(&name)).await?;
+    }
+    assert_eq!(sleeping(&catalog, "shop", 2).len(), 2, "every shard sleeps");
+    assert_eq!(shop.query(newest()).await?.len(), before);
+
+    // Split through the other server: this one has the map of two.
+    let count_of = || Query::table("orders").alias("o").planned().filter(exists(Query::table("orders").alias("x").planned().filter(col("x.item").eq(col("o.item"))))).select("n", count());
+    let all = column::<i64>(&shop.query(count_of()).await?, "n");
+    let other = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&nodes[1]))).await?;
+    other.admin().shard_database("shop", 8, &[]).await?;
+    assert_eq!(column::<i64>(&shop.query(count_of()).await?, "n"), all, "of all eight shards");
+    Ok(())
+}
+
+// R-O37. A batch of queries finds every shard at one moment through every step
+// of each of them: what is moved from shard to shard meanwhile is in
+// one place or the other to the inner query and to the outer, and to
+// the query after them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_of_queries_answered_in_steps_finds_every_shard_at_one_moment() -> DbResult<()> {
+    // Written to without a pause: not beside a test of placement's timing.
+    let _alone = LOAD.write().await;
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("bank", PASSWORD, 4).await?;
+    let bank = Client::connect_url(&url(&router, "bank")).await?;
+    bank.create_sharded_table(accounts(), ["id"]).await?;
+    bank.insert((0..32i64).fold(Insert::into("accounts").columns(["id", "balance"]), |insert, id| insert.values([id, 100]))).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mover = {
+        let (bank, stop) = (Client::connect_url(&url(&router, "bank")).await?, stop.clone());
+        tokio::spawn(async move {
+            let mut moved = 0i64;
+            while !stop.load(Ordering::Relaxed) {
+                let (from, to) = (moved % 32, (moved * 7 + 3) % 32);
+                if from != to {
+                    bank.batch(Batch::new().add(Update::table("accounts").key([from]).set("balance", col("balance") - 1)).add(Update::table("accounts").key([to]).set("balance", col("balance") + 1))).await?;
+                }
+                moved += 1;
+            }
+            Ok::<_, DbError>(moved)
+        })
+    };
+    let all = || Query::table("accounts").planned().select("all", sum(col("balance")));
+    let twice = || all().select("inside", scalar(all()));
+    for _ in 0..40 {
+        // The mover's writes may pass a place each time it is given:
+        // that is told as a conflict, and asked again.
+        let answered = loop {
+            match bank.batch(Batch::new().add(twice()).add(all())).await {
+                Err(e) if e.code == ErrorCode::Conflict => continue,
+                other => break other?,
+            }
+        };
+        assert_eq!((column::<i64>(&answered[0], "all"), column::<i64>(&answered[0], "inside"), column::<i64>(&answered[1], "all")), (vec![3200], vec![3200], vec![3200]));
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(mover.await.expect("it ran")? > 0, "it moved some");
+    Ok(())
+}
+
+/// Asks queries answered in steps, alone and in a batch, over and over
+/// until `done`, and holds each to what it was at first: the rows do
+/// not change, whatever becomes of the shards they are in.
+async fn steps_answer_the_same_until(shop: &Client, what: &str, done: impl Fn() -> bool) -> DbResult<()> {
+    let of_an_item = || Query::table("orders").alias("o").planned().filter(exists(Query::table("orders").alias("x").planned().filter(col("x.item").eq(col("o.item")).and(col("x.customer").lt(50))))).select("n", count());
+    let most = || Query::table("orders").planned().group_by([col("item")]).select("n", count());
+    let greatest = || Query::row().each("n", list_of(most())).select("most", max(col("n")));
+    let began = std::time::Instant::now();
+    let mut asked = 0;
+    // Once more after it is done, by the map as it is then.
+    let mut last = false;
+    while !last {
+        last = done();
+        assert!(began.elapsed() < Duration::from_secs(150), "{what}: not done after two and a half minutes");
+        assert_eq!(column::<i64>(&shop.query(of_an_item()).await?, "n"), [500], "{what}: alone, asked {asked} times before");
+        let batch = loop {
+            match shop.batch(Batch::new().add(of_an_item()).add(greatest())).await {
+                Err(e) if e.code == ErrorCode::Conflict => continue,
+                other => break other?,
+            }
+        };
+        assert_eq!((column::<i64>(&batch[0], "n"), column::<i64>(&batch[1], "most")), (vec![500], vec![10]), "{what}: in a batch, asked {asked} times before");
+        asked += 1;
+        // Two shards are merged when no entry of the order touches them.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    Ok(())
+}
+
+/// A sharded database of `shards` shards with 500 orders, ten of each
+/// of fifty items, asked through its router.
+async fn five_hundred_orders(router: &Router, shards: u32) -> DbResult<Client> {
+    admin(router).await.admin().create_sharded_database("shop", PASSWORD, shards).await?;
+    let shop = Client::connect_url(&url(router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    shop.insert((0..500i64).fold(Insert::into("orders").columns(["customer", "n", "item"]), |insert, customer| insert.values([customer, 1, customer % 50]))).await?;
+    Ok(shop)
+}
+
+// R-O37. A query answered in steps, and a batch of them, answers the same while
+// the shards it reads are split, one after another, between its steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_in_steps_answers_the_same_while_its_shards_are_split() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    let shop = five_hundred_orders(&router, 2).await?;
+    let splitting = tokio::spawn({
+        let administrator = admin(&router).await;
+        async move { split_one_by_one(&administrator, "shop", 2, 16).await }
+    });
+    steps_answer_the_same_until(&shop, "split", || splitting.is_finished()).await?;
+    splitting.await.expect("it ran")?;
+    assert_eq!(shared.catalog().read("shop").unwrap().unwrap().shards.len(), 16);
+    Ok(())
+}
+
+// R-O37. And while the two of them are merged into one, by themselves: about
+// a minute after they were made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_in_steps_answers_the_same_while_its_shards_are_merged() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_millis(250);
+    shared.split = (64 << 20, 10_000);
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    let shop = five_hundred_orders(&router, 2).await?;
+    let catalog = shared.catalog();
+    steps_answer_the_same_until(&shop, "merged", || catalog.read("shop").unwrap().unwrap().shards.len() == 1).await
+}
+
+// R-O37. A query whose inner queries come to more than the server may hold for
+// one query is refused, and says why; the server answers on, and the
+// same query for fewer rows is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_whose_steps_would_hold_too_much_is_refused() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.steps = 64 << 10;
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    for start in (0..4000i64).step_by(1000) {
+        shop.insert((start..start + 1000).fold(Insert::into("orders").columns(["customer", "n", "item"]), |insert, customer| insert.values([customer, 1, customer]))).await?;
+    }
+    let ordered = |below: i64| Query::table("orders").alias("o").planned().filter(col("o.customer").lt(below).and(exists(Query::table("orders").alias("x").planned().filter(col("x.item").eq(col("o.item")))))).select("n", count());
+    let listed = |below: i64| Query::table("orders").planned().filter(col("item").in_list(list_of(Query::table("orders").planned().filter(col("customer").lt(below)).select("item", col("item"))))).select("n", count());
+    for query in [ordered(4000), listed(4000)] {
+        let refused = shop.query(query).await.expect_err("four thousand keys are more than 64 KiB");
+        assert_eq!(refused.code, ErrorCode::InvalidRequest);
+        assert!(refused.message.contains("DATABASE_STEPS_MB"), "{refused}");
+    }
+    for query in [ordered(100), listed(100)] {
+        assert_eq!(column::<i64>(&shop.query(query).await?, "n"), [100]);
+    }
+    // What the whole query answers is not held to it.
+    let rows = Query::table("orders").planned().filter(col("item").not_in_list(list_of(Query::table("orders").planned().filter(col("customer").lt(10)).select("item", col("item")))));
+    assert_eq!(shop.query(rows).await?.len(), 3990);
     Ok(())
 }
 
@@ -5166,11 +5626,48 @@ fn stock_value() -> Expr {
     col("ps.ps_supplycost").mul(col("ps.ps_availqty"))
 }
 
+/// How many orders a customer `c` has that say nothing of a special
+/// request: Q13's.
+fn orders_of_customer() -> Expr {
+    scalar(Query::table("orders").planned().filter(col("o_custkey").eq(col("c.c_custkey")).and(col("o_comment").not_like("%special%requests%"))).select("orders", count()))
+}
+
+/// Q15's view: a quarter's lines by their supplier.
+fn revenue_of_suppliers() -> Query {
+    Query::table("lineitem")
+        .planned()
+        .filter(col("l_shipdate").ge(date("1996-01-01")).and(col("l_shipdate").lt(date("1996-04-01"))))
+        .join(by_key("supplier", &["l_suppkey"]))
+        .group_by([col("s_suppkey"), col("s_name"), col("s_address"), col("s_phone")])
+}
+
+/// The suppliers whose revenue is `most`: Q15's rows.
+fn best_suppliers(most: Expr) -> Query {
+    revenue_of_suppliers()
+        .having(sum(revenue()).eq(most))
+        .select("s_suppkey", col("s_suppkey"))
+        .select("s_name", col("s_name"))
+        .select("s_address", col("s_address"))
+        .select("s_phone", col("s_phone"))
+        .select("total_revenue", sum(revenue()))
+        .order_by(col("s_suppkey"))
+}
+
+/// Whether a customer's telephone is in one of Q22's countries.
+fn in_countries(of: &str) -> Expr {
+    col(&format!("{of}.c_phone")).substr(1, 2).in_list(list(["13", "31", "23", "29", "30", "18", "17"].map(val)))
+}
+
 /// TPC-H's queries with the substitution parameters of its validation
-/// run, as `bench/tpch_tables.py` asks DuckDB them: those a sharded
-/// database answers, each with the same columns in the same order.
+/// run, as `bench/tpch_tables.py` asks DuckDB them: each
+/// with the same columns in the same order.
 /// Where the benchmark orders by keys that two rows may share, a last
 /// key is added to both, so that the order is one.
+///
+/// Five of them no shard can answer, and are answered in steps
+/// (`docs/SCALING.md`, section 6). Q13 groups the customers by how many
+/// orders each has, a query over what a query gave; and Q15's greatest
+/// revenue is of the rows of the query that adds up each supplier's.
 ///
 /// Q11 is given what its subquery comes to, `german_stock`: the
 /// executor works a subquery out again for each group it tests, though
@@ -5340,12 +5837,27 @@ fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
                 .order_by(col("l_shipmode")),
         ),
         (
+            13,
+            Query::table("customer")
+                .alias("c")
+                .planned()
+                .group_by([orders_of_customer()])
+                .select("c_count", orders_of_customer())
+                .select("custdist", count())
+                .order_by(col("custdist").desc())
+                .order_by(col("c_count").desc()),
+        ),
+        (
             14,
             Query::table("lineitem")
                 .planned()
                 .filter(col("l_shipdate").ge(date("1995-09-01")).and(col("l_shipdate").lt(date("1995-10-01"))))
                 .join(by_key("part", &["l_partkey"]))
                 .select("promo_revenue", val(100.0).mul(sum(when(col("p_type").like("PROMO%"), revenue(), val(0)))).div(sum(revenue()))),
+        ),
+        (
+            15,
+            best_suppliers(scalar(Query::row().each("total", list_of(revenue_of_suppliers().select("total", sum(revenue())))).select("most", max(col("total"))))),
         ),
         (
             16,
@@ -5365,6 +5877,15 @@ fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
                 .order_by(col("p_brand"))
                 .order_by(col("p_type"))
                 .order_by(col("p_size")),
+        ),
+        (
+            17,
+            Query::table("lineitem")
+                .alias("l")
+                .planned()
+                .join(by_key("part", &["l.l_partkey"]).filter(col("p_brand").eq("Brand#23").and(col("p_container").eq("MED BOX"))))
+                .filter(col("l.l_quantity").lt(scalar(Query::table("lineitem").alias("x").planned().filter(col("x.l_partkey").eq(col("l.l_partkey"))).select("q", val(0.2).mul(avg(col("x.l_quantity")))))))
+                .select("avg_yearly", sum(col("l.l_extendedprice")).div(7.0)),
         ),
         (
             18,
@@ -5409,6 +5930,28 @@ fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
                 .select("revenue", sum(revenue())),
         ),
         (
+            20,
+            Query::table("supplier")
+                .planned()
+                .join(by_key("nation", &["s_nationkey"]).filter(col("n_name").eq("CANADA")))
+                .filter(col("s_suppkey").in_list(list_of(
+                    Query::table("partsupp")
+                        .alias("ps")
+                        .planned()
+                        .join(by_key("part", &["ps.ps_partkey"]).filter(col("p_name").like("forest%")))
+                        .filter(col("ps.ps_availqty").gt(scalar(
+                            Query::table("lineitem")
+                                .planned()
+                                .filter(col("l_partkey").eq(col("ps.ps_partkey")).and(col("l_suppkey").eq(col("ps.ps_suppkey"))).and(col("l_shipdate").ge(date("1994-01-01"))).and(col("l_shipdate").lt(date("1995-01-01"))))
+                                .select("half", val(0.5).mul(sum(col("l_quantity")))),
+                        )))
+                        .select("ps_suppkey", col("ps.ps_suppkey")),
+                )))
+                .select("s_name", col("s_name"))
+                .select("s_address", col("s_address"))
+                .order_by(col("s_name")),
+        ),
+        (
             21,
             Query::table("lineitem")
                 .alias("l1")
@@ -5428,7 +5971,96 @@ fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
                 .order_by(col("s_name"))
                 .limit(100),
         ),
+        (
+            22,
+            Query::table("customer")
+                .alias("c")
+                .planned()
+                .filter(in_countries("c").and(col("c.c_acctbal").gt(scalar(Query::table("customer").alias("x").planned().filter(col("x.c_acctbal").gt(0.0).and(in_countries("x"))).select("mean", avg(col("x.c_acctbal")))))))
+                .filter(exists(Query::table("orders").planned().filter(col("o_custkey").eq(col("c.c_custkey")))).not())
+                .group_by([col("c.c_phone").substr(1, 2)])
+                .select("cntrycode", col("c.c_phone").substr(1, 2))
+                .select("numcust", count())
+                .select("totacctbal", sum(col("c.c_acctbal")))
+                .order_by(col("cntrycode")),
+        ),
     ]
+}
+
+/// A line of a table `bench/tpch_tables.py` wrote, as a row.
+fn tpch_row(line: &str, columns: &[ColumnDef]) -> Vec<Value> {
+    line.split('|')
+        .zip(columns)
+        .map(|(field, column)| match column.ty {
+            Type::Int => Value::Int(field.parse().expect("an integer")),
+            Type::Float => Value::Float(field.parse().expect("a number")),
+            Type::Date => date(field),
+            _ => Value::Text(field.to_string()),
+        })
+        .collect()
+}
+
+/// Writes an answer as `bench/tpch_tables.py compare` reads one.
+fn write_answer<'a>(path: &Path, columns: &[String], rows: impl Iterator<Item = &'a [Value]>) {
+    let text = |value: &Value| match value {
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => format!("{f:?}"),
+        Value::Date(d) => d.to_string(),
+        Value::Text(t) => t.to_string(),
+        Value::Null => String::new(),
+        other => panic!("no text for {other:?}"),
+    };
+    let mut out = columns.join("\t") + "\n";
+    for row in rows {
+        out += &row.iter().map(text).collect::<Vec<_>>().join("\t");
+        out.push('\n');
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+/// Not a check that runs by itself: TPC-H's thirteenth and fifteenth
+/// queries, each a query over the rows of a grouping, asked in that
+/// form (`each` over a `list_of`) of one database that is not sharded.
+/// Writes `TPCH_DIR/answers/q13-one.tsv` and `q15-one.tsv`, which
+/// `bench/tpch_tables.py compare` compares with DuckDB's too. Run as
+/// `tpch_over_servers` is, at scale factor 0.1: each customer's row is
+/// compared with every other's.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "reads tables written for a comparison with DuckDB, run by hand"]
+async fn tpch_groupings_of_groupings_over_one_database() -> DbResult<()> {
+    let dir = std::path::PathBuf::from(std::env::var("TPCH_DIR").expect("TPCH_DIR: where bench/tpch_tables.py wrote the tables"));
+    let (data, port) = (TempDir::new(), free_port());
+    let _server = Process::alone(data.path(), port).await;
+    let administrator = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{port}")).await?;
+    administrator.admin().create_database("h", PASSWORD).await?;
+    let h = Client::connect_url(&format!("database://h:{PASSWORD}@127.0.0.1:{port}")).await?;
+    for (def, _) in tpch_tables().into_iter().filter(|(def, _)| ["customer", "orders", "supplier", "lineitem"].contains(&def.name.as_str())) {
+        let (name, columns) = (def.name.clone(), def.columns.clone());
+        h.create_table(if name == "orders" { def.index(IndexDef::new("orders_by_customer").on(["o_custkey"])) } else { def }).await?;
+        let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+        let text = std::fs::read_to_string(dir.join(format!("{name}.tbl"))).expect("a table bench/tpch_tables.py wrote");
+        let lines: Vec<&str> = text.lines().collect();
+        for lines in lines.chunks(2_000) {
+            h.insert(lines.iter().fold(Insert::into(&name).columns(&names), |insert, line| insert.values(tpch_row(line, &columns)))).await?;
+        }
+    }
+    let answers = dir.join("answers");
+    std::fs::create_dir_all(&answers).unwrap();
+    // The customer beside its count, for each customer to be a row of
+    // its own: `each` gives equal rows once.
+    let theirs = Query::table("orders").index("orders_by_customer", KeyRange::eq([col("c_custkey")])).filter(col("o_comment").not_like("%special%requests%"));
+    let counted = Expr::Agg { func: AggFunc::Count, arg: Some(Box::new(col("o_orderkey"))), filter: None, distinct: false };
+    let customers = Query::table("customer").planned().left_join(theirs).group_by([col("c_custkey")]).select("row", call(Func::JsonArray, [col("c_custkey"), counted]));
+    let orders = || col("row").json([1]).cast(Type::Int);
+    let q13 = Query::row().each("row", list_of(customers)).group_by([orders()]).select("c_count", orders()).select("custdist", count()).order_by(col("custdist").desc()).order_by(col("c_count").desc());
+    let written = |name: &str, answer: Rows| write_answer(&answers.join(name), answer.columns(), answer.iter().map(|row| row.values()));
+    written("q13-one.tsv", h.query(q13).await?);
+    // The greatest in a statement of its own, as Q11's subquery is and
+    // for the same reason.
+    let most = Query::row().each("total", list_of(revenue_of_suppliers().select("total", sum(revenue())))).select("most", max(col("total")));
+    let most = column::<f64>(&h.query(most).await?, "most")[0];
+    written("q15-one.tsv", h.query(best_suppliers(val(most))).await?);
+    Ok(())
 }
 
 /// Not a check that runs by itself: TPC-H's queries over its eight
@@ -5445,14 +6077,17 @@ fn tpch_queries(german_stock: f64) -> Vec<(u32, Query)> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "reads tables written for a comparison with DuckDB, run by hand"]
 async fn tpch_over_servers() -> DbResult<()> {
+    use database_protocol::message::{Request, Response};
     use std::time::Instant;
     const SHARDS: u32 = 4;
     let dir = std::path::PathBuf::from(std::env::var("TPCH_DIR").expect("TPCH_DIR: where bench/tpch_tables.py wrote the tables"));
     let shared = Shared::new();
     let dirs: Vec<TempDir> = (0..2).map(|_| TempDir::new()).collect();
-    let mut running = Vec::new();
+    let (mut running, mut ats) = (Vec::new(), Vec::new());
     for dir in &dirs {
-        running.push(Process::pinned(&shared, dir.path(), free_port(), None).await);
+        let port = free_port();
+        running.push(Process::pinned(&shared, dir.path(), port, None).await);
+        ats.push(format!("127.0.0.1:{port}"));
     }
     let router = shared.router().await;
     admin(&router).await.admin().create_sharded_database("h", PASSWORD, SHARDS).await?;
@@ -5466,17 +6101,7 @@ async fn tpch_over_servers() -> DbResult<()> {
             h.create_sharded_table(def, shard.iter().copied()).await?;
         }
         let text = std::fs::read_to_string(dir.join(format!("{name}.tbl"))).expect("a table bench/tpch_tables.py wrote");
-        let rows = text.lines().map(|line| {
-            line.split('|')
-                .zip(&columns)
-                .map(|(field, column)| match column.ty {
-                    Type::Int => Value::Int(field.parse().expect("an integer")),
-                    Type::Float => Value::Float(field.parse().expect("a number")),
-                    Type::Date => date(field),
-                    _ => Value::Text(field.to_string()),
-                })
-                .collect::<Vec<Value>>()
-        });
+        let rows = text.lines().map(|line| tpch_row(line, &columns));
         let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
         // A split table's rows in inserts of their own shard, which go
         // straight to it; a reference table's to every shard at once.
@@ -5501,45 +6126,66 @@ async fn tpch_over_servers() -> DbResult<()> {
         }
     }
     h.admin().checkpoint().await?;
+    // Asked of a server that has none of the shards: its memory is what
+    // answering for the database takes, and the others' what a shard's
+    // part of a query does. On one connection to it, since a client of
+    // the database would send some of the queries to a shard itself.
+    let (asked, port) = (TempDir::new(), free_port());
+    running.push(Process::pinned(&shared, asked.path(), port, None).await);
+    let mut h = Client::connect_url(&format!("database://h:{PASSWORD}@127.0.0.1:{port}")).await?.keep().await?;
+    let mut ask = async |q: Query| match h.ask(Request::Query(q), 1).await?.pop() {
+        Some(Response::Rows { set, .. }) => Ok(set),
+        other => panic!("a query is answered with rows, not {other:?}"),
+    };
     println!("TPC-H's tables written in {:.1} s", began.elapsed().as_secs_f64());
     let answers = dir.join("answers");
+    // None left from a run before, for the comparison to take for ours.
+    let _ = std::fs::remove_dir_all(&answers);
     std::fs::create_dir_all(&answers).unwrap();
-    let text = |value: &Value| match value {
-        Value::Int(i) => i.to_string(),
-        Value::Float(f) => format!("{f:?}"),
-        Value::Date(d) => d.to_string(),
-        Value::Text(t) => t.to_string(),
-        Value::Null => String::new(),
-        other => panic!("no text for {other:?}"),
-    };
-    let german_stock = match h.query(german_parts().select("all", sum(stock_value()))).await?.iter().next().map(|row| row.values()[0].clone()) {
+    let german_stock = match ask(german_parts().select("all", sum(stock_value()))).await?.rows.first().map(|row| row[0].clone()) {
         Some(Value::Float(all)) => all,
         other => panic!("Q11's subquery came to {other:?}"),
     };
-    for (n, q) in tpch_queries(german_stock) {
-        let began = Instant::now();
-        let answer = h.query(q).await.map_err(|e| DbError::new(e.code, format!("Q{n}: {}", e.message)))?;
-        let mut out = answer.columns().join("\t") + "\n";
-        for row in answer.iter() {
-            out += &row.values().iter().map(text).collect::<Vec<_>>().join("\t");
-            out.push('\n');
+    // Asked once, and again when the columns that scans read of the split
+    // tables are kept (R-O36), as they are of a table asked twice: the
+    // answers written are the second ones.
+    let mut first = Vec::new();
+    for asked in ["first", "again"] {
+        if asked == "again" {
+            let until = Instant::now() + Duration::from_secs(120);
+            let kept = async || {
+                let mut kept = 0;
+                for at in &ats {
+                    kept += rows_kept_as_columns(at, "h").await?;
+                }
+                DbResult::Ok(kept)
+            };
+            let (mut before, mut now) = (-1, kept().await?);
+            while (now == 0 || now != before) && Instant::now() < until {
+                ask(tpch_queries(german_stock).swap_remove(0).1).await?;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                (before, now) = (now, kept().await?);
+            }
+            println!("the columns of {now} rows are kept");
         }
-        std::fs::write(answers.join(format!("q{n}.tsv")), out).unwrap();
-        println!("Q{n}: {} rows in {:.2} s", answer.len(), began.elapsed().as_secs_f64());
-    }
-    // Q17 and Q20 read the lines of a part, and Q22 the orders of a
-    // customer, in a subquery: rows of every shard, by a key the table
-    // is not split by. Each is refused, as section 1 says.
-    let small_quantity = Query::table("lineitem")
-        .alias("l")
-        .planned()
-        .join(by_key("part", &["l.l_partkey"]).filter(col("p_brand").eq("Brand#23").and(col("p_container").eq("MED BOX"))))
-        .filter(col("l.l_quantity").lt(scalar(Query::table("lineitem").alias("x").planned().filter(col("x.l_partkey").eq(col("l.l_partkey"))).select("q", val(0.2).mul(avg(col("x.l_quantity")))))))
-        .select("avg_yearly", sum(col("l.l_extendedprice")).div(7.0));
-    let no_orders = Query::table("customer").alias("c").planned().filter(exists(Query::table("orders").planned().filter(col("o_custkey").eq(col("c.c_custkey")))).not()).select("numcust", count());
-    for (n, q) in [(17, small_quantity), (22, no_orders)] {
-        let refused = h.query(q).await.expect_err("a subquery by a key the table is not split by");
-        assert_eq!(refused.code, ErrorCode::InvalidRequest, "Q{n}: {refused:?}");
+        for (at, (n, q)) in tpch_queries(german_stock).into_iter().enumerate() {
+            let before: Vec<Option<u64>> = running.iter().map(Process::from_here).collect();
+            let began = Instant::now();
+            let answer = ask(q).await.map_err(|e: DbError| DbError::new(e.code, format!("Q{n}, asked {asked}: {}", e.message)))?;
+            let took = began.elapsed().as_secs_f64();
+            write_answer(&answers.join(format!("q{n}.tsv")), &answer.columns, answer.rows.iter().map(|row| &row[..]));
+            let more: Vec<Option<u64>> = running.iter().zip(&before).map(|(server, before)| Some(server.peak()?.saturating_sub((*before)?) >> 20)).collect();
+            let memory = match (more.last().copied().flatten(), more[..more.len() - 1].iter().copied().flatten().max()) {
+                (Some(asked), Some(shards)) => format!("; at its peak {asked} MB more on the server asked, {shards} MB on one with shards"),
+                _ => String::new(),
+            };
+            println!("Q{n}, asked {asked}: {} rows in {took:.2} s{memory}", answer.rows.len());
+            let rows = vec![answer.rows.iter().map(|row| row.to_vec()).collect::<Vec<Vec<Value>>>()];
+            match first.get(at) {
+                None => first.push(rows),
+                Some(before) => assert!(same_but_for_rounding(&rows, before), "Q{n} answers otherwise with columns kept"),
+            }
+        }
     }
     Ok(())
 }

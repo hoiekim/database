@@ -488,15 +488,15 @@ impl Catalog {
         Ok(self.said()?.into_iter().map(|(node, _, _, zone)| (node, zone)).collect())
     }
 
-    /// The servers that take databases and say how many requests a
-    /// second they answer, and how many each said, in the order of
-    /// their addresses.
     /// The servers that say none of what they are asked is theirs to give
     /// away now (`register`'s `keeps_all`).
     pub fn keeping(&self) -> io::Result<std::collections::HashSet<String>> {
         Ok(self.texts()?.iter().filter(|text| text.lines().any(|line| line == "keeps all")).filter_map(|text| text.lines().next().filter(|node| !node.is_empty()).map(str::to_string)).collect())
     }
 
+    /// The servers that take databases and say how many requests a
+    /// second they answer, and how many each said, in the order of
+    /// their addresses.
     pub fn rates(&self) -> io::Result<Vec<(String, u64)>> {
         Ok(self.said()?.into_iter().filter_map(|(node, _, rate, _)| Some((node, rate?))).collect())
     }

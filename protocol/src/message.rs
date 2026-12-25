@@ -249,8 +249,28 @@ pub enum Shard {
     /// with every earlier entry's outcome and no later one's, at the
     /// entry's `time` and as `role`. `prev` is the position of the last
     /// entry before it that touched this shard. Nothing is written,
-    /// and the shard gives no vote.
+    /// and the shard gives no vote. A part of no query begins a reading
+    /// transaction at that place, which the connection then holds.
     Read { position: u64, prev: u64, time: i64, role: String, part: Vec<u8> },
+    /// To a shard, from a server of its cluster, in a reading
+    /// transaction: `As` for a query that reads, beside the shard's own
+    /// tables, the ones given with it: what earlier steps of a query
+    /// over every shard came to (`docs/SCALING.md`, section 6). An
+    /// answer whose rows would take more than `most` bytes of memory
+    /// is refused where it is made.
+    With { role: String, most: u64, given: Vec<Given>, request: Box<Request> },
+}
+
+/// A table given with a query (`Shard::With`): its name, which begins
+/// with a zero byte as no table's of a database does, how many of its
+/// first columns are its key, and its rows, each of the key's values
+/// and one value more or none.
+#[cfg(feature = "cluster")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Given {
+    pub name: String,
+    pub keys: u32,
+    pub rows: Vec<Vec<Value>>,
 }
 
 /// What a server that keeps a copy of a database's log is asked.
@@ -687,6 +707,20 @@ fn put_request(w: &mut Writer, request: &Request) {
                     w.str(role);
                     w.bytes(part);
                 }
+                Shard::With { role, most, given, request } => {
+                    w.u8(14);
+                    w.str(role);
+                    w.varint(*most);
+                    w.varint(given.len() as u64);
+                    for given in given {
+                        w.str(&given.name);
+                        w.varint(u64::from(given.keys));
+                        w.varint(given.rows.first().map_or(0, Vec::len) as u64);
+                        w.varint(given.rows.len() as u64);
+                        given.rows.iter().flatten().for_each(|value| put_value(w, value));
+                    }
+                    put_request(w, request);
+                }
                 Shard::BeginWith { at, statement } => {
                     w.u8(13);
                     match at {
@@ -807,6 +841,30 @@ fn get_request(r: &mut Reader, depth: u32) -> DbResult<Request> {
             13 => Shard::BeginWith {
                 at: if r.bool()? { Some(r.zigzag()?) } else { None },
                 statement: if r.bool()? { Some(Box::new(get_request(r, depth + 1)?)) } else { None },
+            },
+            14 => Shard::With {
+                role: r.str()?,
+                most: r.varint()?,
+                given: {
+                    let n = r.count()?;
+                    let mut given = Vec::with_capacity(n.min(RESERVE));
+                    for _ in 0..n {
+                        let name = r.str()?;
+                        let keys = u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a key of more columns than a u32 counts"))?;
+                        let (width, count) = (r.count()?, r.count()?);
+                        // A row takes a byte at least, as `count` has it.
+                        if width == 0 && count > 0 {
+                            return Err(DbError::invalid("malformed message: rows of no columns"));
+                        }
+                        let mut rows = Vec::with_capacity(count.min(RESERVE));
+                        for _ in 0..count {
+                            rows.push((0..width).map(|_| get_value(r)).collect::<DbResult<Vec<Value>>>()?);
+                        }
+                        given.push(Given { name, keys, rows });
+                    }
+                    given
+                },
+                request: Box::new(get_request(r, depth + 1)?),
             },
             other => return Err(DbError::invalid(format!("no request of a sharded database is numbered {other}"))),
         }),
@@ -1399,6 +1457,7 @@ mod tests {
                 Request::Shard(Shard::Decide { position: 7, commit: true }),
                 Request::Shard(Shard::As { role: "reader".into(), request: Box::new(Request::Query(sample_query())) }),
                 Request::Shard(Shard::As { role: String::new(), request: Box::new(Request::Batch(vec![BatchItem { statement: Request::Insert(Insert::into("t").set("a", 1)), expect: Some(1) }])) }),
+                Request::Shard(Shard::With { role: "reader".into(), most: 1 << 26, given: vec![Given { name: "\0given 0".into(), keys: 2, rows: vec![vec![Value::Int(1), Value::Text("a".into()), Value::Float(0.5)], vec![Value::Int(2), Value::Null, Value::Null]] }, Given { name: "\0given 1".into(), keys: 1, rows: Vec::new() }], request: Box::new(Request::Query(sample_query())) }),
                 Request::Shard(Shard::Begin { at: None }),
                 Request::Shard(Shard::Begin { at: Some(-5) }),
                 Request::Shard(Shard::BeginWith { at: None, statement: Some(Box::new(Request::Insert(Insert::into("t").set("a", 1)))) }),

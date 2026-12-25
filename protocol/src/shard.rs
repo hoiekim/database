@@ -350,6 +350,29 @@ impl Map {
         apart
     }
 
+    /// Whether the shard a row of `q` is on can answer `inner`, a query
+    /// in an expression of `q`, for that row: as `apart` asks of every
+    /// query inside a statement, of this one and those inside it.
+    pub fn in_place(&self, q: &Query, inner: &Query, params: &[Value]) -> bool {
+        let one = self.of_query(q, params).one();
+        let mut others = Vec::new();
+        inside(q, &mut |q| others.push(q.table.clone()));
+        let here = |inner: &Query| match self.of_query(inner, params) {
+            Route::Any => true,
+            route => (one.is_some() && route.one() == one) || self.follows(inner, q, &others),
+        };
+        let mut all = here(inner);
+        inside(inner, &mut |inner| all &= here(inner));
+        all
+    }
+
+    /// Whether a query and those inside it read what every shard has.
+    pub fn anywhere(&self, q: &Query, params: &[Value]) -> bool {
+        let mut any = self.of_query(q, params) == Route::Any;
+        inside(q, &mut |q| any &= self.of_query(q, params) == Route::Any);
+        any
+    }
+
     /// Whether the rows `inner` reads are in the shard of the row of
     /// `own` it is read for: both tables are split by keys of the same
     /// types, and `inner` names its shard key by the columns of `own`'s
@@ -496,7 +519,7 @@ pub fn inner_queries(statement: &Request, f: &mut dyn FnMut(&Query)) {
 }
 
 /// The queries inside a query: see `inner_queries`.
-fn inside(q: &Query, f: &mut dyn FnMut(&Query)) {
+pub fn inside(q: &Query, f: &mut dyn FnMut(&Query)) {
     let bounds = |ranges: &[KeyRange], f: &mut dyn FnMut(&Query)| {
         for range in ranges {
             for bound in [&range.lower, &range.upper] {

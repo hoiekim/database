@@ -64,6 +64,7 @@
 //! | `DATABASE_PAGES_MB` | `0` | with a cluster: how much of its databases' pages a server keeps on its disk, of those the archive holds too; the rest are read from the archive when asked for. `0`: all of them |
 //! | `DATABASE_COLUMNS` | `on` | with a cluster: the columns that queries over a whole table read are kept a second time, apart from its rows, on the server's disk and in the archive; `off`: no |
 //! | `DATABASE_COPIES` | `3` | with a cluster: on how many servers the log of each part of a sharded database made by this server is kept, where the cluster has three; `1`: on its own only |
+//! | `DATABASE_STEPS_MB` | `64` | with a cluster: the memory one query answered in steps may hold on the server it is asked of; one that would hold more is refused |
 //! | `DATABASE_ZONE` | (none) | with a cluster: the zone this server is in (a building, a rack, a cloud's zone): the three copies of a part's log go to three zones where the cluster has three |
 //! | `DATABASE_REPLACE_SECONDS` | `30` | with a cluster: how long a server that keeps a copy of the log of a part this server has goes without answering before another server is given the copy |
 //! | `DATABASE_BALANCE_SECONDS` | `5` | with a cluster: how often a server looks at how many requests a second it answers, says so to the cluster, and gives some of its databases to the server that answers the fewest where it answers far more than the others; `0` never |
@@ -243,6 +244,9 @@ async fn serve() -> Result<(), String> {
             if let Some(seconds) = env("DATABASE_REPLACE_SECONDS") {
                 let seconds = seconds.parse::<u64>().ok().filter(|seconds| (1..=86_400).contains(seconds)).ok_or_else(|| "DATABASE_REPLACE_SECONDS is a number of seconds from 1 to 86400".to_string())?;
                 cluster.replace_after = std::time::Duration::from_secs(seconds);
+            }
+            if let Some(megabytes) = env("DATABASE_STEPS_MB") {
+                cluster.steps = megabytes.parse::<u64>().ok().filter(|megabytes| (1..=1 << 20).contains(megabytes)).ok_or_else(|| "DATABASE_STEPS_MB is a number of megabytes, 1 or more".to_string())? << 20;
             }
             if let Some(seconds) = env("DATABASE_BALANCE_SECONDS") {
                 cluster.balance = std::time::Duration::from_secs(seconds.parse().map_err(|_| "DATABASE_BALANCE_SECONDS is not a number of seconds; 0 gives no database to another server for what it is asked".to_string())?);

@@ -20,6 +20,10 @@ use super::*;
 use crate::order::{self, Outcome, Part, RoleChange, Step};
 use crate::shards::{sharded, Sharded};
 
+/// How many times a request is sent, where shards are split, merged or
+/// moved while it is answered.
+pub(super) const TRIES: u32 = 8;
+
 /// How the answers of several shards to one statement become one.
 #[derive(Clone, PartialEq)]
 enum Merge {
@@ -60,7 +64,7 @@ fn merged(answers: Vec<Vec<Response>>, merge: &Merge) -> DbResult<Vec<Response>>
 /// `asked_of_each(q)`, in the order of the shards: their groups put
 /// together, for a query that groups or aggregates, and else their
 /// rows, in the query's order and cut as it says.
-fn read_of(q: &Query, sets: Vec<RowSet>) -> DbResult<RowSet> {
+pub(super) fn read_of(q: &Query, sets: Vec<RowSet>) -> DbResult<RowSet> {
     if q.is_aggregate() {
         // What it selects outside its aggregates each shard worked
         // out, parameters and the time among it: none is needed here.
@@ -82,7 +86,7 @@ fn read_of(q: &Query, sets: Vec<RowSet>) -> DbResult<RowSet> {
 /// A query for several shards as each of them is asked it: its first
 /// rows, as many as could be asked for of all, with what they are
 /// ordered by after their columns.
-fn asked_of_each(known: &Sharded, q: &Query) -> DbResult<Query> {
+pub(super) fn asked_of_each(known: &Sharded, q: &Query) -> DbResult<Query> {
     if q.is_aggregate() {
         return database_engine::exec::asked_of_each_shard(q).map_err(|e| e.into_db());
     }
@@ -130,7 +134,7 @@ type Placed = (Vec<(u32, Part)>, Vec<Merge>);
 
 /// The statement of a request, and its parameters, for whoever looks
 /// at what it is and not at how it was sent.
-fn bare(statement: &Request) -> (&Request, &[Value]) {
+pub(super) fn bare(statement: &Request) -> (&Request, &[Value]) {
     match statement {
         Request::Prepared { statement: Some(statement), params, .. } => (statement, params),
         other => (other, &[]),
@@ -290,7 +294,7 @@ fn by_statement(count: usize, held: Vec<Vec<u32>>, answers: Vec<Vec<Vec<Response
     Ok(responses)
 }
 
-fn reads_another_shard() -> DbError {
+pub(super) fn reads_another_shard() -> DbError {
     DbError::invalid("the statement reads rows of another shard than the one its own rows are in: read them in a statement of their own, in the same transaction")
 }
 
@@ -324,7 +328,7 @@ impl Session {
 
     /// The database as this connection may know it: its shards, and
     /// the tables its role holds a right on (`shards::sharded`).
-    async fn known(&self, fresh: bool) -> DbResult<Arc<Sharded>> {
+    pub(super) async fn known(&self, fresh: bool) -> DbResult<Arc<Sharded>> {
         sharded(&self.state, &self.name, self.role.as_deref(), fresh).await
     }
 
@@ -358,20 +362,35 @@ impl Session {
 
     /// Answers a request to a sharded database.
     pub(super) async fn across(&mut self, request: Box<Request>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
-        // A shard's map may have changed under the one this server
-        // keeps: the shard says so, and the request is sent once more
-        // by the map as it is now.
-        let again = request.clone();
-        match self.across_once(request, deadline).await {
-            Err(e) if e.code == ErrorCode::WrongShard => {
-                self.known(true).await?;
-                self.across_once(again, deadline).await
+        // The map may have changed under the one this server keeps: a
+        // shard says so, and then nothing of the request took effect on
+        // any (a write of several shards did not commit in their order;
+        // where that is not known, the error is another), so it is sent
+        // again by the map as it is now. Shards may be split several
+        // times in a row, so that map may be old in its turn: after the
+        // second try it is waited for, a little longer each time. No try
+        // begins past the request's deadline.
+        let past = |wait: Duration| deadline.is_some_and(|deadline| Instant::now() + wait >= deadline);
+        let mut tried = 0;
+        loop {
+            let error = match self.across_once(request.clone(), deadline).await {
+                Err(e) if e.code == ErrorCode::WrongShard => e,
+                other => return other,
+            };
+            tried += 1;
+            let wait = Duration::from_millis(if tried == 1 { 0 } else { 10 << tried.min(6) });
+            if tried == TRIES || past(wait) {
+                return Err(error);
             }
-            other => other,
+            tokio::time::sleep(wait).await;
+            self.known(true).await?;
+            if past(Duration::ZERO) {
+                return Err(error);
+            }
         }
     }
 
-    async fn across_once(&mut self, request: Box<Request>, _deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+    async fn across_once(&mut self, request: Box<Request>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         // A transaction of the connection's own, or one it begins or
         // ends here.
         if self.spanning.is_some() || matches!(*request, Request::Begin { .. } | Request::BeginWith { .. } | Request::Commit | Request::Rollback) {
@@ -420,7 +439,7 @@ impl Session {
                 Ok(vec![if matches!(admin, Admin::Checkpoint) { Response::Ok } else { Response::Text(report) }])
             }
             Request::Admin(_) => Err(DbError::invalid("this is asked of a server, or of a shard: a sharded database is its shards")),
-            Request::Batch(items) => self.batch_across(items).await,
+            Request::Batch(items) => self.batch_across(items, deadline).await,
             Request::Explain(statement) => {
                 let statement = self.whole(*statement)?;
                 let known = self.map_for(&[&statement]).await?;
@@ -435,7 +454,7 @@ impl Session {
             Request::Hello { .. } => Err(DbError::invalid("already greeted")),
             statement => {
                 let statement = self.whole(statement)?;
-                self.statement_across(statement).await
+                self.statement_across(statement, deadline).await
             }
         }
     }
@@ -455,7 +474,7 @@ impl Session {
         }
     }
 
-    async fn statement_across(&mut self, statement: Request) -> DbResult<Vec<Response>> {
+    async fn statement_across(&mut self, statement: Request, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let known = self.map_for(&[&statement]).await?;
         let (inner, params) = bare(&statement);
         if !matches!(inner, Request::Query(_) | Request::Insert(_) | Request::Update(_) | Request::Delete(_)) {
@@ -469,9 +488,15 @@ impl Session {
             _ => {}
         }
         // On several: each runs it on its own rows, and so can read no
-        // other shard's.
+        // other shard's. A query inside it that does is answered first
+        // (`steps.rs`).
         if route != own || !known.map.apart(&statement, &[]) {
-            return Err(reads_another_shard());
+            return match inner {
+                // Behind a pointer: what every other statement's task
+                // keeps room for is not to grow by this one's.
+                Request::Query(q) => Box::pin(self.in_steps(&known, q, params, deadline)).await,
+                _ => Err(reads_another_shard()),
+            };
         }
         if let Request::Query(q) = inner {
             return self.fan_out(&known, &route, q, params).await;
@@ -482,6 +507,13 @@ impl Session {
             Outcome::Committed(answers) => merged(answers.into_iter().flatten().collect(), &merges[0]),
             Outcome::Refused(e) => Err(e),
         }
+    }
+
+    /// Whether a statement reads, in a query inside it, rows that the
+    /// shard of its own rows has not.
+    fn needs_steps(known: &Sharded, statement: &Request) -> bool {
+        let route = known.map.route(statement, &[]);
+        route != Route::Any && route.one().is_none() && (route != known.map.own(statement, &[]) || !known.map.apart(statement, &[]))
     }
 
     /// The parts of a transaction across shards: each statement on the
@@ -564,7 +596,7 @@ impl Session {
         }
     }
 
-    async fn batch_across(&mut self, items: Vec<BatchItem>) -> DbResult<Vec<Response>> {
+    async fn batch_across(&mut self, items: Vec<BatchItem>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         if items.is_empty() {
             return Err(DbError::invalid("a batch of no statements"));
         }
@@ -590,6 +622,11 @@ impl Session {
         }
         let count = statements.len();
         let reads = statements.iter().all(|(statement, _)| matches!(bare(statement).0, Request::Query(_)));
+        // Queries that a shard cannot answer for what is inside them:
+        // all of the batch in steps, at one place in the order.
+        if reads && statements.iter().any(|(statement, _)| Self::needs_steps(&known, statement)) {
+            return Box::pin(self.batch_in_steps(&known, statements, deadline)).await;
+        }
         let (parts, merges) = Self::parts(&known, statements)?;
         let held = Self::held(&parts);
         // Queries alone are read at one place in the order with no turn
