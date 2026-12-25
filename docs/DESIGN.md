@@ -717,28 +717,14 @@ and not synced: lost in a power cut, it costs the archive a base it
 may already have had. Once a page may be missing it is how the page is
 found again, and is synced before any page goes.
 
-**A power cut loses that block's last write and does not tear it.** The
-block is 4,096 bytes and is written over itself in place. A cut may
-leave some of its sectors as they were, and the server would then start
-with a file that says neither the one thing nor the other. So all it
-says, with a checksum of that, is in its first 512 bytes, a sector,
-which is written whole or not at all: the data file's header relies on
-the same. The block's last four bytes are still a checksum of all of
-it, as earlier builds wrote and read it. So an earlier build reads the
-file as its own, except after a cut that left that last checksum
-untrue: it then refuses to start, as it does with a block of its own
-that a cut tore. A block that an earlier build wrote is read by its last
-checksum, and its first sector is given its own, and synced, before the
-block is first written over.
-
-A block that says nothing, as an earlier build and a cut may have left
-it, is not taken to say that pages are missing. The data file is read
-through: if every page its checkpoint names is there, as it was
-written, the file is whole, whatever was said of it (`Named::all_in`).
-Else its header, if it is here, has the uuid its history is named by,
-and the file is filled again from the archive as below. Only where the
-header was let go of as well does the server not start; it then says
-which files to move away, and how the database is had from the archive.
+**A power cut loses the last write of that and does not tear it.** It is
+written over itself in place, so it is 512 bytes with a checksum, a
+sector, which is written whole or not at all: the data file's header
+relies on the same. Where it does not check all the same, it is not
+taken to say that pages are missing. The data file is read through: if
+every page its checkpoint names is there, as it was written, the file is
+whole (`Named::all_in`). Else the server does not start, and says which
+files to move away and how the database is had from the archive.
 
 **A data file that lacks pages is never on disk under its name without
 what says so.** The two are renamed one after the other, as a database is
@@ -747,7 +733,8 @@ and a power cut may keep either rename and not the other. So the
 directory is synced between the two: `<name>.pages` has its name before
 the data file has its own, and loses it after. What is left beside a
 data file it is not of names another history than the file's header,
-and is not read (`Told::is_of`).
+and is not read (`Told::is_of`): that data file is one just restored,
+and is found to be whole as above.
 
 **The data file is then a cache.** A page that has not changed since
 its layer may be absent from this server's disk: a hole in the file,
@@ -767,7 +754,7 @@ is zeros there, and says that none of its pages is here. A block of
 bits is written over itself in place too, and has no second copy: one
 that a cut tears does not check, and costs what the bits save, since
 the whole file is then filled again. The first bits a file is given are
-synced before the first block says to go by them, and a file that is to
+synced before the file says to go by them, and a file that is to
 be filled again says so, synced, before its bits and then its pages go:
 at no moment does the disk hold a file that lacks pages and is not
 known to, or one that seems to be as of the archive's newest pages

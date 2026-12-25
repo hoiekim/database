@@ -1737,8 +1737,7 @@ costs availability and not commits.
 <data>/<name>.wal-spare   a log file a checkpoint let go of, as zeros, to begin the next with
 <archive>/<name>.<id>/    with DATABASE_ARCHIVE: one history's bases and log files
 <data>/<name>.pages       in a cluster: which pages of the data file are on this server, and
-                          what the archive holds of it; an earlier build reads one this build
-                          wrote, but after a power cut may refuse to start with it
+                          what the archive holds of it
 <data>/followed/<name>/   in a cluster: this server's copy of the log of a database another
                           server has, and `state`: whose log it is and what it has promised
 ```

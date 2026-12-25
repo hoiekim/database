@@ -620,7 +620,7 @@ impl Database {
         }
         let cached = Cached::open(vfs, dir, name, file, budget.clone())?;
         if cached.is_sparse() {
-            let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and neither {name}.pages, which says where the others are, nor its own header can be read. Move {name}.db, {name}.pages and every {name}.wal-* out of {} and keep them: the server then starts without the database, and `database attach {name} --force` has it as the archive does, without what was committed since the archive was last given its log", dir.display())))?;
+            let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and {name}.pages, which says where the others are, does not read as one. Move {name}.db, {name}.pages and every {name}.wal-* out of {} and keep them: the server then starts without the database, and `database attach {name} --force` has it as the archive does, without what was committed since the archive was last given its log", dir.display())))?;
             let (from, of) = (archive.clone(), history.clone());
             let upto = cached.layered().filter(|_| options.archive_read_only);
             let source: crate::cached::Source = Box::new(move || crate::layer::Pages::open(&from, &of, upto));

@@ -1,8 +1,8 @@
 //! Power cuts to a server of a cluster that keeps its databases' pages
 //! in an archive: wherever the power goes, the server starts again, and
 //! every committed row is there (R-X10, R-O23). What says which pages of
-//! a data file are here lies beside it, in `<name>.pages`, whose first
-//! block is written over itself in place (`cached.rs`).
+//! a data file are here lies beside it, in `<name>.pages`, whose
+//! beginning is written over itself in place (`cached.rs`).
 #![cfg(feature = "cluster")]
 
 mod common;
@@ -12,18 +12,15 @@ use std::sync::Arc;
 
 use common::*;
 use database_protocol::query::{Query, Update};
-use hoie_database_engine::archive::{Archive, Moment};
+use hoie_database_engine::archive::Moment;
 use hoie_database_engine::cached::Budget;
 use hoie_database_engine::db::Database;
 use hoie_database_engine::engine::Engine;
 use hoie_database_engine::error::Result;
-use hoie_database_engine::layer::Pages;
 use hoie_database_engine::page::PAGE_SIZE;
-use hoie_database_engine::vfs::{read_exact_at, Fate, Fault, MemVfs, Op, OpKind, Rng, Unsynced, Vfs};
+use hoie_database_engine::vfs::{Fate, Fault, MemVfs, Op, OpKind, Rng, Unsynced, Vfs};
 
 const SIDE: &str = "/a/test.pages";
-/// The bytes of the block that says what the archive holds of the file.
-const BLOCK: usize = 4096;
 
 /// A server that keeps no more than `pages` pages on its disk (0: all).
 fn try_server(vfs: &MemVfs, dir: &str, pages: u64) -> Result<Engine> {
@@ -420,120 +417,43 @@ fn a_power_cut_while_a_data_file_is_filled_again_loses_nothing() {
     }
 }
 
-/// The first block of the file beside the data file.
-fn block(vfs: &MemVfs) -> Vec<u8> {
-    let mut block = vec![0u8; BLOCK];
-    read_exact_at(&*vfs.open(Path::new(SIDE), false).unwrap(), &mut block, 0).unwrap();
-    block
-}
-
-fn put_block(vfs: &MemVfs, block: &[u8]) {
-    let file = vfs.open(Path::new(SIDE), false).unwrap();
-    file.write_at(block, 0).unwrap();
-    file.sync().unwrap();
-}
-
-/// The block as builds before this one wrote it: with one checksum, of
-/// all of it, at its end.
-fn before(mut block: Vec<u8>) -> Vec<u8> {
-    block[508..512].fill(0);
-    let crc = crc32fast::hash(&block[..BLOCK - 4]);
-    block[BLOCK - 4..].copy_from_slice(&crc.to_le_bytes());
-    block
-}
-
-// R-O23: what an earlier build wrote beside a data file is read, and
-// what this one writes is what that one reads. The first time it is
-// written over, a cut leaves one of the two.
+// R-X10: what is kept beside a data file and does not read as what was
+// written is not gone by: a file that has every page is opened with
+// them, and one that lacks some is refused, with what to do.
 #[test]
-fn what_an_earlier_build_wrote_beside_a_data_file_is_read() {
-    for pages in [0, 40] {
-        let vfs = MemVfs::new();
-        let engine = server(&vfs, "/a", pages);
-        let db = create(&engine);
-        let (mut rng, mut model) = (Rng::new(5), Model::new());
-        for _ in 0..3 {
-            add(&db, &mut model, &mut rng, 60).unwrap();
-            db.checkpoint().unwrap();
-            read_model(&db);
-        }
-        drop((db, engine));
-        let now = block(&vfs);
-        assert_eq!(now[16], u8::from(pages > 0), "with a limit, pages are missing");
-        assert_eq!(crc32fast::hash(&now[..BLOCK - 4]).to_le_bytes(), now[BLOCK - 4..], "its end is what an earlier build checks");
-        let old = before(now.clone());
-        assert_ne!(old, now);
-        put_block(&vfs, &old);
-        for at in 0..12 {
-            for seed in 0..8 {
-                let cut = copy_of(&vfs);
-                cut.crash_after(at, at * 10 + seed);
-                let _ = try_server(&cut, "/a", pages);
-                let image = cut.take_crash_image().expect("a start is more operations than that");
-                verify(&server(&image, "/a", pages).database("test").unwrap(), &model);
+fn what_does_not_read_beside_a_data_file_is_not_gone_by() {
+    for pages in [0, 4] {
+        for (at, byte) in [(7, b'1'), (8, 0xFF), (16, 0xFF), (40, 0xFF)] {
+            let vfs = MemVfs::new();
+            let engine = server(&vfs, "/a", pages);
+            let db = create(&engine);
+            let (mut rng, mut model) = (Rng::new(5), Model::new());
+            for _ in 0..3 {
+                add(&db, &mut model, &mut rng, 60).unwrap();
+                db.checkpoint().unwrap();
+                read_model(&db);
             }
-        }
-        let again = server(&vfs, "/a", pages);
-        verify(&again.database("test").unwrap(), &model);
-        assert_eq!(block(&vfs)[..512], now[..512], "it says what it said, with the checksum it lacked");
-    }
-}
-
-// R-X10: a server that an earlier build's torn block keeps from starting
-// starts: as it is where every page is here, and else with the pages the
-// archive has, which the data file's own header says where to find.
-// Where that is gone too, what is refused says what to do.
-#[test]
-fn a_block_an_earlier_build_left_torn_keeps_no_server_from_starting() {
-    for (pages, header) in [(0, true), (4, true), (4, false)] {
-        let vfs = MemVfs::new();
-        let engine = server(&vfs, "/a", pages);
-        let db = create(&engine);
-        let (mut rng, mut model) = (Rng::new(5), Model::new());
-        for _ in 0..3 {
-            add(&db, &mut model, &mut rng, 60).unwrap();
-            db.checkpoint().unwrap();
-            read_model(&db);
-        }
-        // Committed since, and in the log alone.
-        add(&db, &mut model, &mut rng, 5).unwrap();
-        let history = engine.history_of("test").unwrap();
-        drop((db, engine));
-        // The fields of one write and the checksum of another.
-        let mut torn = before(block(&vfs));
-        torn[8] ^= 1;
-        put_block(&vfs, &torn);
-        let file = vfs.open(Path::new("/a/test.db"), false).unwrap();
-        let mut first = vec![0u8; 2 * PAGE_SIZE];
-        read_exact_at(&*file, &mut first, 0).unwrap();
-        if first.iter().all(|byte| *byte == 0) {
-            // Let go of with the others: as it is while it was not.
-            let pages = Pages::open(&Archive::new(Arc::new(vfs.clone()), Path::new("/archive")), &history, None).unwrap().unwrap();
-            for n in 0..2 {
-                assert!(pages.read(n, &mut first[n as usize * PAGE_SIZE..][..PAGE_SIZE]).unwrap());
-            }
-        }
-        if !header {
-            first.fill(0);
-        }
-        file.write_at(&first, 0).unwrap();
-        match try_server(&vfs, "/a", pages) {
-            Ok(engine) => {
-                assert!(header);
-                let db = engine.database("test").unwrap();
-                verify(&db, &model);
-                assert_eq!(engine.history_of("test").unwrap(), history);
-                // And the archive goes on from what it has.
-                add(&db, &mut model, &mut rng, 5).unwrap();
-                let handed = engine.detach_database(&db, false).unwrap();
-                let other = server(&vfs, "/b", 0);
-                assert!(other.take_up(&handed, "test").unwrap());
-                verify(&other.database("test").unwrap(), &model);
-            }
-            Err(e) => {
-                assert!(!header, "{pages} pages: {e}");
-                let said = e.to_string();
-                assert!(said.contains("test.pages") && said.contains("database attach test --force"), "{said}");
+            drop((db, engine));
+            let side = vfs.open(Path::new(SIDE), false).unwrap();
+            side.write_at(&[byte], at).unwrap();
+            side.sync().unwrap();
+            match try_server(&vfs, "/a", pages) {
+                Ok(engine) => {
+                    assert_eq!(pages, 0, "a file that lacks pages was opened, byte {at} changed");
+                    let db = engine.database("test").unwrap();
+                    verify(&db, &model);
+                    // And the archive goes on from what it has.
+                    add(&db, &mut model, &mut rng, 5).unwrap();
+                    let handed = engine.detach_database(&db, false).unwrap();
+                    let other = server(&vfs, "/b", 0);
+                    assert!(other.take_up(&handed, "test").unwrap());
+                    verify(&other.database("test").unwrap(), &model);
+                }
+                Err(e) => {
+                    assert_eq!(pages, 4, "{e}");
+                    let said = e.to_string();
+                    assert!(said.contains("test.pages") && said.contains("database attach test --force"), "{said}");
+                }
             }
         }
     }

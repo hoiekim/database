@@ -14,27 +14,27 @@
 //! here is kept beside it, in `<name>.pages`:
 //!
 //! ```text
-//! 4096 bytes   what the archive holds of this file: the newest
+//! 512 bytes    what the archive holds of this file: the newest
 //!              checkpoint whose pages are all there, whether any page
-//!              is missing here, and the history that holds them; all
-//!              in the first 512 bytes, with their checksum
-//! 4096 bytes   a bit for each of the first 32,736 pages: it is here
+//!              is missing here, and the history that holds them; with
+//!              a checksum
+//! 4096 bytes   from byte 4096 on: a bit for each of the first 32,736
+//!              pages: it is here
 //! ...          and so on, each with a checksum of its own
 //! ```
 //!
-//! **The first block is written over itself in place, and no power cut
-//! tears what it says.** A disk writes a sector of 512 bytes whole or
-//! not at all, as the data file's header relies on too (`store.rs`), so
-//! what is there after a cut is what was said before or what was said
-//! last. It is synced where it must be the last (`note`). The block also
-//! ends with a checksum of all of it: what builds before this one wrote
-//! and look at, and which a cut may leave untrue.
+//! **What comes first is written over itself in place, and no power cut
+//! tears it.** A disk writes a sector of 512 bytes whole or not at all,
+//! as the data file's header relies on too (`store.rs`), so what is
+//! there after a cut is what was said before or what was said last. It is
+//! synced where it must be the last (`note`).
 //!
-//! A block that says nothing (one that such a build wrote and a cut
-//! tore) is not taken to say that pages are missing: the data file is
-//! read through, and if every page its checkpoint names is in it, it is
-//! whole (`Named::all_in`). Else the history is the one its header's
-//! uuid names, and the file is filled again from there.
+//! One that does not check, or that names another history than the data
+//! file's own header, is not taken to say that pages are missing: the
+//! data file is read through, and if every page its checkpoint names is
+//! in it, it is whole (`Named::all_in`). A server stopped as it put a
+//! database restored in the place of another leaves it so. If pages are
+//! missing, the database is refused.
 //!
 //! **The blocks of bits are written in place as well**, and a cut may
 //! tear one. It then does not check, no page is taken for here, and the
@@ -65,12 +65,12 @@ use crate::page::{PageId, PAGE_SIZE};
 use crate::store::{Named, Store};
 use crate::vfs::{read_exact_at, File, Vfs};
 
-const MAGIC: &[u8; 8] = b"dbpages1";
+const MAGIC: &[u8; 8] = b"dbpages2";
 /// The bytes of one block of the file kept beside the data file.
 const BLOCK: usize = 4096;
-/// The bytes at its beginning that hold all the first block says, with
-/// their checksum in the last four: a sector, which is written whole or
-/// not at all.
+/// The bytes at its beginning that say what the archive holds, their
+/// checksum in the last four: a sector, which is written whole or not at
+/// all.
 const TOLD: usize = 512;
 /// The pages one block of bits answers for.
 const PER_BLOCK: usize = (BLOCK - 4) * 8;
@@ -217,33 +217,29 @@ fn other(what: impl std::fmt::Display) -> io::Error {
     io::Error::other(what.to_string())
 }
 
-/// What the first block says.
+/// What the file begins with.
 struct Told {
     layered: u64,
     sparse: bool,
     history: Option<String>,
-    /// Whether its first sector has a checksum of its own: a block that
-    /// an earlier build wrote has only the one of the whole.
-    by_sector: bool,
 }
 
 impl Told {
-    /// Reads the block, whose `len` first bytes are there. `None` if it
-    /// says nothing: it is not what was written.
-    fn read(side: &dyn File, len: u64) -> io::Result<Option<Told>> {
-        let mut block = vec![0u8; BLOCK];
-        read_exact_at(side, &mut block[..len.min(BLOCK as u64) as usize], 0)?;
-        let checks = |of: usize| crc32fast::hash(&block[..of - 4]).to_le_bytes() == block[of - 4..of];
-        let by_sector = checks(TOLD);
-        if &block[..8] != MAGIC || !(by_sector || checks(BLOCK)) {
+    /// Reads it. `None` if it is not what was written.
+    fn read(side: &dyn File) -> io::Result<Option<Told>> {
+        let mut told = vec![0u8; TOLD];
+        match read_exact_at(side, &mut told, 0) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            read => read?,
+        }
+        if &told[..8] != MAGIC || crc32fast::hash(&told[..TOLD - 4]).to_le_bytes() != told[TOLD - 4..] {
             return Ok(None);
         }
-        let named = usize::from(u16::from_le_bytes(block[17..19].try_into().unwrap()));
+        let named = usize::from(u16::from_le_bytes(told[17..19].try_into().unwrap()));
         Ok(Some(Told {
-            layered: u64::from_le_bytes(block[8..16].try_into().unwrap()),
-            sparse: block[16] != 0,
-            history: block.get(19..19 + named).and_then(|name| String::from_utf8(name.to_vec()).ok()).filter(|name| !name.is_empty()),
-            by_sector,
+            layered: u64::from_le_bytes(told[8..16].try_into().unwrap()),
+            sparse: told[16] != 0,
+            history: told.get(19..19 + named).and_then(|name| String::from_utf8(name.to_vec()).ok()).filter(|name| !name.is_empty()),
         }))
     }
 
@@ -265,18 +261,15 @@ impl Cached {
         let pages = local.len()?.div_ceil(PAGE_SIZE as u64);
         let mut here = Here::default();
         let (mut sparse, mut layered, mut history) = (false, NONE, None);
-        let (mut whole, mut by_sector) = (true, true);
+        let mut whole = true;
         let len = side.len()?;
         if len > 0 {
-            match Told::read(&*side, len)?.filter(|told| told.is_of(&*local)) {
-                Some(told) => (layered, sparse, history, by_sector) = (told.layered, told.sparse, told.history, told.by_sector),
+            match Told::read(&*side)?.filter(|told| told.is_of(&*local)) {
+                Some(told) => (layered, sparse, history) = (told.layered, told.sparse, told.history),
                 None if Named::all_in(&*local).map_err(other)? => {}
                 // Nothing is known of the pages here, and none is taken
                 // for one.
-                None => {
-                    (whole, sparse) = (false, true);
-                    history = Store::peek(&*local).ok().map(|meta| crate::archive::history_name(name, &meta.uuid));
-                }
+                None => (whole, sparse) = (false, true),
             }
             let mut block = vec![0u8; BLOCK];
             if sparse {
@@ -328,7 +321,7 @@ impl Cached {
         }
         let mine = if sparse { here.have.count() } else { pages };
         budget.used.fetch_add(mine, Ordering::Relaxed);
-        let cached = Arc::new(Cached {
+        Ok(Arc::new(Cached {
             local,
             side,
             here: RwLock::new(here),
@@ -349,16 +342,7 @@ impl Cached {
             let_go: AtomicU64::new(0),
             #[cfg(test)]
             meanwhile: Mutex::new(None),
-        });
-        if !by_sector {
-            // Written by an earlier build. Its first sector alone is
-            // given its checksum, before the block is written over whole:
-            // whatever a cut leaves of either, one of the two is true.
-            cached.side.write_at(&cached.head()[..TOLD], 0)?;
-            cached.side.sync()?;
-            cached.note()?;
-        }
-        Ok(cached)
+        }))
     }
 
     #[cfg(test)]
@@ -415,19 +399,18 @@ impl Cached {
         (self.mine.load(Ordering::Relaxed), self.brought.load(Ordering::Relaxed), self.let_go.load(Ordering::Relaxed))
     }
 
-    fn head(&self) -> Vec<u8> {
-        let mut block = vec![0u8; BLOCK];
-        block[..8].copy_from_slice(MAGIC);
-        block[8..16].copy_from_slice(&self.layered.load(Ordering::Relaxed).to_le_bytes());
-        block[16] = u8::from(self.sparse.load(Ordering::Relaxed));
+    /// What the file begins with, as it is now.
+    fn told(&self) -> Vec<u8> {
+        let mut told = vec![0u8; TOLD];
+        told[..8].copy_from_slice(MAGIC);
+        told[8..16].copy_from_slice(&self.layered.load(Ordering::Relaxed).to_le_bytes());
+        told[16] = u8::from(self.sparse.load(Ordering::Relaxed));
         let history = self.history.lock().unwrap().clone().unwrap_or_default();
-        block[17..19].copy_from_slice(&(history.len() as u16).to_le_bytes());
-        block[19..19 + history.len()].copy_from_slice(history.as_bytes());
-        for end in [TOLD, BLOCK] {
-            let crc = crc32fast::hash(&block[..end - 4]);
-            block[end - 4..end].copy_from_slice(&crc.to_le_bytes());
-        }
-        block
+        told[17..19].copy_from_slice(&(history.len() as u16).to_le_bytes());
+        told[19..19 + history.len()].copy_from_slice(history.as_bytes());
+        let crc = crc32fast::hash(&told[..TOLD - 4]);
+        told[TOLD - 4..].copy_from_slice(&crc.to_le_bytes());
+        told
     }
 
     /// Writes the blocks of bits that have changed, as they are now.
@@ -458,14 +441,14 @@ impl Cached {
         self.note()
     }
 
-    /// Writes what the file's first block says: synced where pages of
+    /// Writes what the file begins with: synced where pages of
     /// the file may be missing, since what is said is then how they
     /// are found again. With every page here it is written and no
     /// more: lost in a power cut, it is said again when the file is
     /// next opened, and the archive is given a base it may have had.
-    /// Lost, and not torn: all it says is in its first sector.
+    /// Lost, and not torn: it is one sector.
     fn note(&self) -> io::Result<()> {
-        self.side.write_at(&self.head(), 0)?;
+        self.side.write_at(&self.told(), 0)?;
         if self.sparse.load(Ordering::Relaxed) {
             self.side.sync()?;
         }
@@ -534,7 +517,7 @@ impl Cached {
         self.layered.store(NONE, Ordering::Relaxed);
         // On disk before the bits go, and those before the pages: a file
         // that is not known to miss pages must have them all.
-        self.side.write_at(&self.head(), 0)?;
+        self.side.write_at(&self.told(), 0)?;
         self.side.sync()?;
         if self.side.len()? > BLOCK as u64 {
             self.side.set_len(BLOCK as u64)?;
@@ -673,13 +656,13 @@ impl Cached {
         self.sparse.store(true, Ordering::Relaxed);
         self.write_bits()?;
         if first {
-            // The first bits there are, on disk before the first block
+            // The first bits there are, on disk before the file
             // says to go by them: without them every page would be taken
             // for one to be had from the archive, which may not have the
             // last checkpoint's yet.
             self.side.sync()?;
         }
-        self.side.write_at(&self.head(), 0)?;
+        self.side.write_at(&self.told(), 0)?;
         self.side.sync()?;
         going.sort_unstable();
         let mut run = (going[0], 1u64);
