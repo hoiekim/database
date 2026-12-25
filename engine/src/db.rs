@@ -679,7 +679,7 @@ impl Database {
     /// any, for whoever is about to write them there itself.
     #[cfg(feature = "cluster")]
     pub(crate) fn changed_pages(&self) -> Vec<crate::page::PageId> {
-        self.cached.get().map(|cached| cached.changed()).unwrap_or_default()
+        self.cached.get().map(|cached| cached.changed(crate::page::PageId::MAX)).unwrap_or_default()
     }
 
     /// What the data file's last checkpoint left in its header.
@@ -1517,10 +1517,10 @@ impl Database {
             }
             let len = u64::from(meta.next_page) * crate::page::PAGE_SIZE as u64;
             // A page written from here on is not one the base is known
-            // to hold as it is.
+            // to hold as it is, nor is one past its end.
             #[cfg(feature = "cluster")]
             if let Some(cached) = self.cached.get() {
-                cached.changed();
+                cached.changed(meta.next_page);
             }
             let put = self.store.named().and_then(|named| archive.put_base(history, generation, self.moment.load(Ordering::Relaxed), len, &|buf, at| self.store.read_file(buf, at), &named));
             #[cfg(feature = "cluster")]
@@ -1632,7 +1632,7 @@ impl Database {
         // written since it last took any, unless a base just held them.
         #[cfg(feature = "cluster")]
         if let Some(cached) = self.cached.get().filter(|cached| refused.is_none() && cached.layered() != Some(meta.wal_gen)) {
-            let pages = cached.changed();
+            let pages = cached.changed(meta.next_page);
             let put = archive.put_layer(history, meta.wal_gen, self.moment.load(Ordering::Relaxed), meta.next_page, &pages, &|buf, at| self.store.read_file(buf, at));
             cached.archived(put.is_ok());
             refused = put.map_err(Error::from).and_then(|()| Ok(cached.set_layered(meta.wal_gen)?)).err().map(said);
