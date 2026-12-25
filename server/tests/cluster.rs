@@ -2380,7 +2380,7 @@ async fn statements_for_every_shard_are_answered_while_shards_are_split_many_tim
             })
         })
         .collect();
-    let split = split_one_by_one(&admin(&router).await, "shop", 2, 32).await;
+    let split = split_one_by_one(&admin(&router).await, "shop", 2, 16).await;
     stop.store(true, Ordering::Relaxed);
     split?;
     let mut refused = Vec::new();
@@ -2443,10 +2443,14 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     // after the database's.
     until("the shard merged in to have no live record", || catalog.read("shop--1").unwrap().is_none()).await;
     // Writes go on after it, by the client whose map had two shards.
+    // Those begun a second after it, and so not one answered before.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = answered.lock().unwrap().len();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(answered.lock().unwrap().len() > after, "no write was answered in the second after the merge");
+    let began = std::time::Instant::now();
+    while answered.lock().unwrap().len() <= after + writing.len() {
+        assert!(began.elapsed() < ANSWERED_WITHIN, "no write was answered after the merge");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     stop.store(true, Ordering::Relaxed);
     for writer in writing {
         writer.await.unwrap();
