@@ -1193,7 +1193,11 @@ async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<(
                 if db.insert(Insert::into("events").set("id", id)).await.is_ok() {
                     answered.lock().unwrap().push((name, id));
                 }
-                next += Duration::from_millis(12);
+                // What a stall kept from being written is not made up
+                // for afterwards: two databases written to faster than
+                // their pace are asked enough for one of them to be
+                // given away too, and rightly.
+                next = next.max(tokio::time::Instant::now()) + Duration::from_millis(12);
                 tokio::time::sleep_until(next).await;
             }
         }));
@@ -2281,6 +2285,14 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
             break by_server;
         }
     };
+    // The sooner the servers have got here, the fewer rows were written
+    // on the way: the rest, for the check of them all below, are waited
+    // for.
+    let began = std::time::Instant::now();
+    while answered.lock().unwrap().len() <= 1_000 {
+        assert!(began.elapsed() < Duration::from_secs(60), "nine writers were answered {} rows, a minute after the shards were spread", answered.lock().unwrap().len());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     stop.store(true, Ordering::Relaxed);
     for writer in writing {
         writer.await.unwrap();
