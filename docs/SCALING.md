@@ -1155,7 +1155,11 @@ something reads it.
 that is a tenth more than the servers do on average, gives the one
 that answers the fewest its busiest databases: each one that leaves
 what it has given nearer to what takes it down to the average, and the
-other no further up than that. Only the busiest gives, so two servers
+other no further up than that; or, where each is asked too much for
+that, the one that leaves the busier of the two the least busy. It
+gives only what leaves the other asked a sixth less at least than it
+was, or loads that vary a little would have databases go back and
+forth. Only the busiest gives, so two servers
 do not give to one at once and take it past the average between them;
 and it gives nothing more until the server it gave to has said what it
 answers since, nor does that server give it away for a minute, so

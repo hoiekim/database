@@ -500,8 +500,14 @@ one is moved off a busy server by hand.
 (`DATABASE_BALANCE_SECONDS`, 5) a server counts the requests it
 answers and says so in the catalog; the one that answers the most,
 where that is a tenth more than the servers do on average, gives some
-of its busiest databases to the one that answers the fewest. A server
-added to a cluster at work is so given its share. A database that is
+of its busiest databases to the one that answers the fewest: as many
+as bring the two nearest that average, or, where each is asked too much
+for that, the one that leaves the busier of the two the least busy. So a
+few busy databases are spread too, however many servers there are. It
+gives only what leaves the other asked at least a sixth less than it
+was itself, so that databases whose load goes up and down a little are
+not given back and forth, and two servers may stay that far apart. A
+server added to a cluster at work is so given its share. A database that is
 given refuses writes for tens of milliseconds as it changes servers,
 and its clients connect again by themselves, as when one is detached
 (`PERFORMANCE.md`, "A server added under load"). A server asked fewer
