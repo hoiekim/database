@@ -599,20 +599,15 @@ impl Cached {
         let pages = self.local.len()?.div_ceil(PAGE_SIZE as u64);
         let first = !self.sparse.load(Ordering::Relaxed);
         if first {
-            // From here on the bits say which pages are here: all.
+            // Every page is here, and the bits come to say so. The file
+            // is gone by them once a page goes, and not before: until
+            // then nothing says here or on disk that any is missing.
             let mut here = self.here.write().unwrap();
             here.have.room_for(pages);
             here.lately.room_for(pages);
             for page in 0..pages {
                 here.have.set(page as PageId);
             }
-            self.stale.lock().unwrap().extend(0..pages.div_ceil(PER_BLOCK as u64) as usize);
-            // Counted by its bits from here on, and no longer by how
-            // far the file was written.
-            let before = self.mine.swap(pages, Ordering::Relaxed);
-            self.budget.used.fetch_add(pages, Ordering::Relaxed);
-            self.budget.used.fetch_sub(before, Ordering::Relaxed);
-            self.sparse.store(true, Ordering::Relaxed);
         }
         let mut going = Vec::new();
         {
@@ -646,21 +641,31 @@ impl Cached {
             return Ok(0);
         }
         let gone = going.len() as u64;
-        self.mine.fetch_sub(gone, Ordering::Relaxed);
-        self.budget.used.fetch_sub(gone, Ordering::Relaxed);
+        if !first {
+            self.mine.fetch_sub(gone, Ordering::Relaxed);
+            self.budget.used.fetch_sub(gone, Ordering::Relaxed);
+        }
         self.let_go.fetch_add(gone, Ordering::Relaxed);
         // The pages marked as here are on disk before the bits say so;
         // the bits of those that go are on disk, cleared, before their
         // holes are made.
         self.local.sync()?;
-        self.sparse.store(true, Ordering::Relaxed);
-        self.write_bits()?;
         if first {
-            // The first bits there are, on disk before the file
-            // says to go by them: without them every page would be taken
-            // for one to be had from the archive, which may not have the
-            // last checkpoint's yet.
+            // The first bits there are, on disk before anything says to
+            // go by them, whoever writes that (`note`): without them
+            // every page would be taken for one to be had from the
+            // archive, which may not have the last checkpoint's yet.
+            self.stale.lock().unwrap().extend(0..pages.div_ceil(PER_BLOCK as u64) as usize);
+            self.write_bits()?;
             self.side.sync()?;
+            // Counted by its bits from here on, and no longer by how
+            // far the file was written.
+            let before = self.mine.swap(pages - gone, Ordering::Relaxed);
+            self.budget.used.fetch_add(pages - gone, Ordering::Relaxed);
+            self.budget.used.fetch_sub(before, Ordering::Relaxed);
+            self.sparse.store(true, Ordering::Relaxed);
+        } else {
+            self.write_bits()?;
         }
         self.side.write_at(&self.told(), 0)?;
         self.side.sync()?;
@@ -930,6 +935,58 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         thread.is_finished()
+    }
+
+    // R-X10: with more here than may be, and nothing that may go, the
+    // file is still one with every page here, whatever is noted of it
+    // then. And when the first pages go, wherever the power does, what
+    // is on disk says of the page that stays that it is here.
+    #[test]
+    fn a_file_is_gone_by_its_bits_once_a_page_goes_and_its_bits_are_on_disk() {
+        let mut lacking = 0;
+        for at in 0..12 {
+            for seed in 0..60 {
+                let vfs = MemVfs::new();
+                let dir = Path::new("/data");
+                let (file, base) = (vfs.open(&dir.join("t.db"), true).unwrap(), vfs.open(&dir.join("base"), true).unwrap());
+                let open = |vfs: &MemVfs| Cached::open(vfs, dir, "t", vfs.open(&dir.join("t.db"), false).unwrap(), Arc::new(Budget::new(PAGE_SIZE as u64))).unwrap();
+                for page in 0..4 {
+                    base.write_at(&archived(page), page * PAGE_SIZE as u64).unwrap();
+                }
+                file.sync().unwrap();
+                let cached = open(&vfs);
+                cached.read_from(Box::new(move || Ok(Some(Pages::of_base(base.clone(), 4)))));
+                vfs.sync_dir(dir).unwrap();
+                // Every page waits for the archive.
+                for page in 0..4 {
+                    cached.write_at(&archived(page), page * PAGE_SIZE as u64).unwrap();
+                }
+                assert_eq!(cached.let_some_go().unwrap(), 0);
+                cached.sync().unwrap();
+                cached.set_layered(5).unwrap();
+                // On disk: this file is no database's, to be read through
+                // where nothing is said of it.
+                cached.side.sync().unwrap();
+                assert!(!cached.is_sparse() && !open(&vfs).is_sparse());
+                assert_eq!(cached.counts().0, 4);
+                // It has all of them, and one is written again.
+                cached.changed.lock().unwrap().0 = BTreeSet::from([3]);
+                vfs.crash_after(at, at * 100 + seed);
+                let gone = cached.let_some_go();
+                let Some(image) = vfs.take_crash_image() else {
+                    assert_eq!((gone.unwrap(), cached.counts().0), (3, 1));
+                    assert!(lacking > 0, "no cut left the file with pages missing");
+                    return;
+                };
+                let again = open(&image);
+                if again.is_sparse() {
+                    lacking += 1;
+                    assert_eq!(again.layered(), Some(5), "cut at operation {at}, seed {seed}");
+                    assert!(again.here.read().unwrap().have.get(3), "cut at operation {at}, seed {seed}: the page that stays is said to be missing");
+                }
+            }
+        }
+        panic!("letting pages go is fewer operations than that");
     }
 
     #[test]
