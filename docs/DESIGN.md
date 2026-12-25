@@ -2166,6 +2166,23 @@ could land between the checkpoint and the removal, acknowledged and
 gone. The same hold is what `database move` rests on, between two
 servers that share nothing.
 
+**What opens a database is in its record as it was changed last.** The
+record holds the database's password and its roles', so that a
+connection is refused before anything is woken for it. Whoever lets a
+database go reads the roles once everything committed is durable, and
+writes them with the record that says it went; a change of the roles
+then finds the database gone, and has nothing left to note. One that is
+noted while the database stays reads the record before the roles: a
+change made in between has written the record after that one, and the
+stale write is refused. It does not wait for the database's turn
+(`Cluster::turn`), as a merge of shards has the turn while it waits for
+the order to be rid of that same change. The database's own password is
+not in its files, so it is changed in the turn, and a restore or a
+recovery puts a database and its password in place in one. That of a
+sharded database goes to its record first and then to its shards: a
+split or a merge gives what it makes the password of the record it
+replaces, and fails if that is no longer the newest.
+
 **A server keeps the file of what it lets go** (`detach_database`
 with `keep`, `resume_database`). Reading a database back from the
 archive costs in proportion to its size, and the commonest waking is

@@ -371,6 +371,8 @@ fn make_here(state: &Arc<State>, name: &str, tables: &[(String, Vec<String>)]) -
         let held = (|| {
             catch_up(state, name, &history, &mut position, std::slice::from_ref(&made))?;
             db.settle(version).map_err(|e| e.into_db())?;
+            // As it has them now: its record may not hold the last change.
+            let roles = cluster::roles_of(&db);
             let made_history = engine.detach_database(&made, false).map_err(|e| e.into_db())?;
             cluster.depose(name);
             // The shard's record first, which nothing reads before the
@@ -379,9 +381,9 @@ fn make_here(state: &Arc<State>, name: &str, tables: &[(String, Vec<String>)]) -
             // the name, also one that says it was dropped.
             let now = cluster.catalog.newest(&shard).map_err(cluster::io_error)?;
             let copies = now.as_ref().filter(|now| !now.dropped).map_or(0, |now| now.copies).max(if cluster::copies_for(cluster)? { 3 } else { 0 });
-            let fresh = Record { epoch: now.as_ref().map_or(0, |now| now.epoch + 1), history: made_history, note: record.note.clone(), roles: record.roles.clone(), copies, ..Record::default() };
+            let fresh = Record { epoch: now.as_ref().map_or(0, |now| now.epoch + 1), history: made_history, note: record.note.clone(), roles: roles.clone(), copies, ..Record::default() };
             let _ = cluster.catalog.swap(&shard, now.map_or(0, |now| now.epoch), &fresh).map_err(cluster::io_error)?;
-            let sharded = Record { epoch: record.epoch + 1, note: record.note.clone(), roles: record.roles.clone(), shards: vec![0], map: 1, ..Record::default() };
+            let sharded = Record { epoch: record.epoch + 1, note: record.note.clone(), roles, shards: vec![0], map: 1, ..Record::default() };
             if !cluster.catalog.swap(name, record.epoch, &sharded).map_err(cluster::io_error)? {
                 return Err(DbError::new(ErrorCode::Unavailable, format!("{name:?} changed while it was being sharded: try again")));
             }

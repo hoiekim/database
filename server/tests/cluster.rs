@@ -416,6 +416,128 @@ async fn a_database_is_resumed_from_the_file_its_server_kept_only_while_that_is_
     Ok(())
 }
 
+/// Whether `password` is answered for `database`, or for its role
+/// `role`, by a server of the cluster that has the database or takes it
+/// up.
+async fn admitted(router: &Router, database: &str, role: &str, password: &str) -> bool {
+    let role = if role.is_empty() { String::new() } else { format!("?role={role}") };
+    match again(true, || async { Client::connect_url(&format!("database://{database}:{password}@{}{role}", router.addr())).await?.ping().await }).await {
+        Ok(()) => true,
+        Err(e) => {
+            assert_eq!(e.code, ErrorCode::AccessDenied, "{e:?}");
+            false
+        }
+    }
+}
+
+// R-O18, R-A4. A password changed as the database is let go, its own, a
+// role's, or the one it is restored with: once the change is answered,
+// the one from before opens it nowhere, and the new one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_changed_as_its_database_is_let_go_is_the_one_that_opens_it() -> DbResult<()> {
+    let shared = Shared::new();
+    let node = shared.node(Duration::ZERO).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let direct = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&node))).await?;
+    direct.admin().create_database("shop", PASSWORD).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.roles().create("reporting", "role-0").await?;
+    drop(shop);
+    let mut dumped = Vec::new();
+    direct.admin().dump(&["shop"], &mut dumped).await?;
+    let (mut owner, mut role) = (PASSWORD.to_string(), "role-0".to_string());
+    for round in 1..=60 {
+        direct.admin().attach("shop", false).await?;
+        let (owner_next, role_next) = (format!("owner-{round}"), format!("role-{round}"));
+        // Let go of a little later in each round, and so at another
+        // point of the change.
+        let leaving = tokio::spawn({
+            let direct = direct.clone();
+            async move {
+                tokio::time::sleep(Duration::from_micros(150 * (round % 20))).await;
+                direct.admin().detach("shop").await
+            }
+        });
+        let before = match round % 3 {
+            0 => {
+                direct.admin().set_password("shop", &owner_next).await?;
+                (String::new(), std::mem::replace(&mut owner, owner_next))
+            }
+            1 => {
+                // Refused with nothing changed, if the database went first.
+                match async { Client::connect_url(&format!("database://shop:{owner}@{}", at(&node))).await?.roles().set_password("reporting", &role_next).await }.await {
+                    Ok(()) => ("reporting".to_string(), std::mem::replace(&mut role, role_next)),
+                    Err(e) => {
+                        assert!(matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection), "{e:?}");
+                        leaving.await.unwrap()?;
+                        // Whether it was made is not known.
+                        again(false, || async { Client::connect_url(&format!("database://shop:{owner}@{}", router.addr())).await?.roles().set_password("reporting", &role_next).await }).await?;
+                        role = role_next;
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                // Refused, if the database went first: the cluster has one.
+                let restored = direct.admin().restore(&mut dumped.as_slice(), true).await;
+                let left = leaving.await.unwrap();
+                match restored {
+                    Ok(()) => (owner, role) = (PASSWORD.to_string(), "role-0".to_string()),
+                    Err(e) => assert_eq!(e.code, ErrorCode::AlreadyExists, "{e:?}"),
+                }
+                // Or gone with the restore, for as long as it took its place.
+                if let Err(e) = left {
+                    assert!(matches!(e.code, ErrorCode::NotFound | ErrorCode::Unavailable), "{e:?}");
+                }
+                assert!(admitted(&router, "shop", "", &owner).await, "round {round}: the password it was restored with");
+                assert!(admitted(&router, "shop", "reporting", &role).await, "round {round}: the role as it was restored");
+                continue;
+            }
+        };
+        leaving.await.unwrap()?;
+        assert!(catalog.read("shop").unwrap().unwrap().node.is_empty());
+        assert!(!admitted(&router, "shop", &before.0, &before.1).await, "round {round}: {before:?} opens it still");
+        assert!(admitted(&router, "shop", "", &owner).await, "round {round}: its own password");
+        assert!(admitted(&router, "shop", "reporting", &role).await, "round {round}: the role's password");
+    }
+    Ok(())
+}
+
+// R-O21, R-A4. A sharded database is given another password as its
+// shards are split: every shard there is then has that one, those the
+// splits made meanwhile among them.
+#[tokio::test(flavor = "multi_thread")]
+async fn shards_made_as_a_sharded_database_is_given_another_password_have_that_one() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let administrator = admin(&router).await;
+    for round in 0..4u64 {
+        let name = format!("shop{round}");
+        administrator.admin().create_sharded_database(&name, PASSWORD, 1).await?;
+        let splitting = tokio::spawn({
+            let (administrator, name) = (administrator.clone(), name.clone());
+            async move { administrator.admin().shard_database(&name, 8, &[]).await }
+        });
+        tokio::time::sleep(Duration::from_millis(40 * round)).await;
+        // Again where a shard went meanwhile; and so is the split, whose
+        // database's record was written while it was made.
+        again(false, || async { administrator.admin().set_password(&name, "another-password").await }).await?;
+        if let Err(e) = splitting.await.unwrap() {
+            assert_eq!(e.code, ErrorCode::Unavailable, "{e:?}");
+            again(false, || async { administrator.admin().shard_database(&name, 8, &[]).await }).await?;
+        }
+        assert_eq!(catalog.read(&name).unwrap().unwrap().shards.len(), 8);
+        for part in (0..8).map(|n| format!("{name}--{n}")).chain([format!("{name}--order"), name.clone()]) {
+            assert!(!admitted(&router, &part, "", PASSWORD).await, "{part} opens with the password from before");
+            assert!(admitted(&router, &part, "", "another-password").await, "{part}");
+        }
+    }
+    Ok(())
+}
+
 // R-O16: databases go to the server with the fewest, and each is on one.
 #[tokio::test(flavor = "multi_thread")]
 async fn databases_are_spread_over_the_servers() -> DbResult<()> {

@@ -241,6 +241,10 @@ fn cut_off() -> DbError {
 
 /// Puts a restore read whole in place, with its databases' passwords.
 fn restored(state: &Arc<State>, restore: Restore<'_>) -> DbResult<Vec<(String, Vec<u8>)>> {
+    // Each is let go of by nobody until its password is noted. In the
+    // order of their names, as another restore waits for the same.
+    #[cfg(feature = "cluster")]
+    let _turns: Vec<_> = restore.databases().iter().map(|name| crate::cluster::turn_of(state, name)).collect();
     let restored = restore.finish().map_err(|e| e.into_db())?;
     // The passwords come back with the databases.
     {
@@ -2488,22 +2492,12 @@ impl Session {
                     return Err(DbError::invalid("a database's password must not be empty"));
                 }
                 #[cfg(feature = "cluster")]
-                if state.cluster.is_some() && state.engine.database(&name).is_err() {
-                    let (work, asked) = (state.clone(), name.clone());
-                    if let Some(record) = in_place(move || crate::cluster::sharded_record(&work, &asked))? {
-                        Box::pin(crate::cluster::set_sharded_password(&state, &name, &record, &password)).await?;
-                        return Ok(vec![Response::Ok]);
-                    }
-                    in_place(move || crate::cluster::set_password_elsewhere(&state, &name, &password))?;
+                if state.cluster.is_some() {
+                    Box::pin(crate::cluster::set_password(&state, &name, &password)).await?;
                     return Ok(vec![Response::Ok]);
                 }
                 state.engine.database(&name).map_err(|e| e.into_db())?;
-                in_place(move || {
-                    state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
-                    #[cfg(feature = "cluster")]
-                    crate::cluster::note_local(&state)?;
-                    Ok::<_, DbError>(())
-                })?;
+                in_place(move || state.access.lock().unwrap().set(&name, &password)).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
                 Ok(vec![Response::Ok])
             }
             Admin::ListDatabases => {
@@ -2637,6 +2631,9 @@ impl Session {
             }
             Admin::Recover { from, to, target, replace, password } => {
                 let report = in_place(move || {
+                    // Let go of by nobody until its password is noted.
+                    #[cfg(feature = "cluster")]
+                    let _turn = crate::cluster::turn_of(&state, &target);
                     // A database that is replaced keeps its password;
                     // one that is new needs one before it has a name.
                     let known = !state.access.lock().unwrap().note(&target).is_empty();
@@ -2687,7 +2684,7 @@ impl Session {
         #[cfg(feature = "cluster")]
         if self.state.cluster.is_some() {
             let (state, name) = (self.state.clone(), db.name().to_string());
-            in_place(move || crate::cluster::note(&state, &name))?;
+            in_place(move || crate::cluster::note_change(&state, &name))?;
         }
         Ok(vec![Response::Ok])
     }

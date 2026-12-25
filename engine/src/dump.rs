@@ -331,6 +331,14 @@ impl<'e> Restore<'e> {
         r.finish().map_err(damaged)
     }
 
+    /// The databases loaded whole so far, by the order of their names.
+    #[cfg(feature = "cluster")]
+    pub fn databases(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.done.iter().map(|(name, _, _)| name.clone()).collect();
+        names.sort_unstable();
+        names
+    }
+
     /// Ends the load. If the dump was whole, its databases take their
     /// places; their names and notes are returned. Otherwise nothing is
     /// kept.
