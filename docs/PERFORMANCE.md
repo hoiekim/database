@@ -4196,7 +4196,7 @@ reason.)
 **What it costs what does not use it.** Nothing in a build without
 `cluster`: the server's and the benchmark's machine code is the same to
 the byte as before the change, and their files the same size. A server
-built with it is 255 KB larger (6,357,344 bytes against 6,102,736).
+built with it is 254 KB larger (6,358,016 bytes against 6,103,712).
 
 ### A query over shards that sleep
 
