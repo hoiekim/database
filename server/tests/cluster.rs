@@ -2549,6 +2549,186 @@ async fn statements_for_every_shard_are_answered_while_shards_are_split_many_tim
     Ok(())
 }
 
+// R-O29. Shards are split while writes for several of them run: each half
+// is given the votes and the outcomes of the transactions that were under
+// way, so no split fails for them, every write is there whole or not at
+// all, and no half goes on waiting for an outcome it was already given,
+// which would hold the rows of that transaction for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn shards_are_split_while_writes_for_several_of_them_run() -> DbResult<()> {
+    // Asked and written to without a pause: not beside a test of
+    // placement's timing.
+    let _alone = LOAD.write().await;
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&format!("{}?pool=24", url(&router, "shop"))).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    let insert = |ids: std::ops::Range<i64>| ids.fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]));
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stopping = Stopping(stop.clone());
+    // Sixteen rows a write, on several shards: the first id of each that
+    // was answered, and of each whose connection broke under it, of
+    // which it is not said whether it is there.
+    let writing: Vec<_> = (1..=4i64)
+        .map(|n| {
+            let (shop, stop) = (shop.clone(), stop.clone());
+            tokio::spawn(async move {
+                let (mut there, mut unknown) = (Vec::new(), Vec::new());
+                let mut next = 1_000_000 * n;
+                while !stop.load(Ordering::Relaxed) {
+                    match again(false, || shop.insert(insert(next..next + 16))).await {
+                        Ok(_) => there.push(next),
+                        // The map changed twice under it, or a shard was
+                        // not to be had: nothing of it took effect, and the
+                        // same rows are written again.
+                        Err(e) if matches!(e.code, ErrorCode::WrongShard | ErrorCode::Unavailable) => continue,
+                        Err(e) if e.code == ErrorCode::Connection => unknown.push(next),
+                        Err(e) => return Err(e),
+                    }
+                    next += 16;
+                }
+                Ok((there, unknown))
+            })
+        })
+        .collect();
+    let split = split_one_by_one(&admin(&router).await, "shop", 2, 16).await;
+    stop.store(true, Ordering::Relaxed);
+    let mut wrote = Vec::new();
+    for written in writing {
+        wrote.push(written.await.unwrap());
+    }
+    none_waited_for(&router, shared.catalog().read("shop").unwrap().unwrap().shards.len()).await?;
+    split?;
+    let (mut there, mut unknown) = (Vec::new(), Vec::new());
+    for wrote in wrote {
+        let (yes, maybe) = wrote?;
+        there.extend(yes);
+        unknown.extend(maybe);
+    }
+    assert!(!there.is_empty(), "no write was answered");
+    each_there_once(&shop, 0, &there, &unknown).await
+}
+
+/// Checks that no shard of `shop`, of `shards`, keeps a vote on a
+/// transaction that has ended: with no write under way, it has none.
+async fn none_waited_for(router: &Router, shards: usize) -> DbResult<()> {
+    for n in 0..shards {
+        let began = std::time::Instant::now();
+        loop {
+            // Asked anew each time: a shard just split or merged may be on
+            // its way to be taken up, and says to connect again.
+            let asked = async { waiting_on(&Client::connect_url(&url(router, &format!("shop--{n}"))).await?).await };
+            let waiting = match asked.await {
+                Ok(0) => break,
+                Err(e) if !matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection) => return Err(e),
+                waiting => waiting.map_err(|e| e.message),
+            };
+            assert!(began.elapsed() < Duration::from_secs(30), "shard {n} waits for the outcome of a transaction that ended half a minute ago: {waiting:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `notes` holds, beside `others` rows, the sixteen rows from
+/// each id of `there`, all or none of those from each of `unknown`, and
+/// none twice; and that every row of it can be written.
+async fn each_there_once(shop: &Client, others: usize, there: &[i64], unknown: &[i64]) -> DbResult<()> {
+    let ids = column::<i64>(&again(true, || shop.query(Query::table("notes").whole().select("id", col("id")))).await?, "id");
+    let found: BTreeSet<i64> = ids.iter().copied().collect();
+    assert_eq!(found.len(), ids.len(), "a row is there twice");
+    let whole = |start: &i64| (*start..*start + 16).filter(|id| found.contains(id)).count();
+    assert!(there.iter().all(|start| whole(start) == 16), "an answered write is not there whole");
+    assert!(unknown.iter().all(|start| matches!(whole(start), 0 | 16)), "a write is there in part");
+    assert_eq!(ids.len(), others + there.len() * 16 + unknown.iter().map(whole).sum::<usize>());
+    let changed = again(false, || shop.update(Update::table("notes").whole().set("body", "after"))).await?;
+    assert_eq!(changed.affected() as usize, ids.len());
+    Ok(())
+}
+
+// R-O34. Two shards are merged while transactions run on both: ones that
+// write rows of both, ones that write none, and ones that are refused.
+// The merged shard is given the votes and the outcomes of each, so the
+// merge is done, every answered write is there once, and the shard waits
+// for no transaction that has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_shards_are_merged_while_writes_for_both_of_them_run() -> DbResult<()> {
+    let _alone = LOAD.write().await;
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_millis(250);
+    // Merged under 16 MB and 2,500 commits a second each.
+    shared.split = (64 << 20, 10_000);
+    let _node = shared.node(Duration::from_secs(600)).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    let insert = |ids: std::ops::Range<i64>| ids.fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]));
+    shop.insert(insert(0..16)).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stopping = Stopping(stop.clone());
+    // In bursts, with moments between them when none is under way: a merge
+    // waits for one. And mostly ones that write nothing, whose votes and
+    // outcomes are all that a shard's log has of them.
+    let from = std::time::Instant::now();
+    let writing: Vec<_> = (1..=6i64)
+        .map(|n| {
+            let (shop, stop) = (shop.clone(), stop.clone());
+            tokio::spawn(async move {
+                let (mut there, mut unknown) = (Vec::new(), Vec::new());
+                let mut next = 1_000_000 * n;
+                while !stop.load(Ordering::Relaxed) {
+                    if from.elapsed().as_millis() % 500 > 350 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        continue;
+                    }
+                    next += 16;
+                    // The first id of sixteen rows, for a write of them.
+                    let (rows, wrote) = match next / 16 % 16 {
+                        0 => (Some(next), again(false, || shop.insert(insert(next..next + 16))).await),
+                        // On both shards, and of a row of neither.
+                        1..=13 => (None, again(false, || shop.update(Update::table("notes").whole().filter(col("body").eq("no row's")).set("body", "x"))).await),
+                        // Of rows that are there, on both.
+                        _ => match again(false, || shop.insert(insert(0..16))).await {
+                            Err(e) if e.code == ErrorCode::UniqueViolation => continue,
+                            Ok(_) => panic!("rows that were there were inserted"),
+                            refused => (None, refused),
+                        },
+                    };
+                    match wrote {
+                        Ok(_) => there.extend(rows),
+                        // The map changed under it, or a shard was not to be
+                        // had: nothing took effect, as the count at the end
+                        // is to show.
+                        Err(e) if matches!(e.code, ErrorCode::WrongShard | ErrorCode::Unavailable) => {}
+                        Err(e) if e.code == ErrorCode::Connection => unknown.extend(rows),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok((there, unknown))
+            })
+        })
+        .collect();
+    let began = std::time::Instant::now();
+    while catalog.read("shop").unwrap().unwrap().shards.len() > 1 {
+        assert!(began.elapsed() < Duration::from_secs(150), "the two shards are not merged after two and a half minutes");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (mut there, mut unknown) = (Vec::new(), Vec::new());
+    for wrote in writing {
+        let (yes, maybe) = wrote.await.unwrap()?;
+        there.extend(yes);
+        unknown.extend(maybe);
+    }
+    none_waited_for(&router, 1).await?;
+    assert!(!there.is_empty(), "no write was answered");
+    each_there_once(&shop, 16, &there, &unknown).await
+}
+
 // R-O34. Two shards that hold and commit little are merged into one by
 // themselves, the one on another server given to the server of the
 // other first, while rows are written to both: every answered row is

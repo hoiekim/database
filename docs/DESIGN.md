@@ -2722,6 +2722,10 @@ the shard (`Cluster::turn`), on a blocking thread:
    key, a change or removal where it holds the row). That is done until
    fewer than 64 commits were left, or no fewer than the time before;
    the shard and the halves checkpoint, and it is done once more.
+   A vote, or an outcome that writes no row there, changes only what the
+   half knows of the order, and is a commit of its own all the same
+   (`Tx::keep`). What a half is given and rid of is not held off by the
+   votes it has: the shard has let it through (`Tx::is_made`).
 3. Once the shard has voted on no transaction across shards that waits
    for its outcome, it is held (`Database::hold`), the halves are given
    its last commits, and they go to the archive whole

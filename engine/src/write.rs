@@ -477,17 +477,26 @@ impl Tx {
     /// What the entries of the order this shard has voted on have set
     /// aside, if this transaction is held to it: one that writes for
     /// itself, and is not a fork (which is run again at its commit, by a
-    /// transaction that is held to it) nor the log being replayed.
+    /// transaction that is held to it) nor the log being replayed, nor a
+    /// shard being made (`is_made`).
     #[cfg(feature = "cluster")]
     fn held(&self) -> Option<&crate::aside::Shard> {
-        (self.logging && !self.writer.is_fork() && !self.catalog.shard.votes.is_empty()).then_some(&*self.catalog.shard)
+        (self.logging && !self.is_made() && !self.writer.is_fork() && !self.catalog.shard.votes.is_empty()).then_some(&*self.catalog.shard)
+    }
+
+    /// Whether this is the half of a split, or the shard two are merged
+    /// into, being given what it is made of: a shard it is made from has
+    /// let that through already, beside the votes it has of it.
+    #[cfg(feature = "cluster")]
+    fn is_made(&self) -> bool {
+        self.held_only || self.merging
     }
 
     /// Told that a row's key, or an entry of an index, is about to be
     /// written: see `Ctx::writes`.
     #[cfg(feature = "cluster")]
     fn sets(&self, table: u32, tree: u32, key: &[u8]) -> Result<()> {
-        if !self.logging || self.writer.is_fork() {
+        if !self.logging || self.is_made() || self.writer.is_fork() {
             return Ok(());
         }
         self.ctx().writes(|| crate::aside::Span::key(table, tree, key))
@@ -2168,6 +2177,9 @@ impl Tx {
     /// shard committed after the checkpoint it was made from.
     #[cfg(feature = "cluster")]
     pub fn replay_held(&mut self, record: &[u8]) -> Result<()> {
+        // A vote, and an outcome that writes no row of this half, change
+        // the shard's state alone: a commit all the same.
+        self.keep = true;
         self.held_only = true;
         let replayed = self.replay(record);
         self.held_only = false;
@@ -2179,6 +2191,7 @@ impl Tx {
     /// to the tables.
     #[cfg(feature = "cluster")]
     pub fn replay_merged(&mut self, record: &[u8]) -> Result<()> {
+        self.keep = true;
         (self.held_only, self.merging) = (true, true);
         let replayed = self.replay(record);
         (self.held_only, self.merging) = (false, false);
@@ -2257,9 +2270,10 @@ impl Tx {
                     from.insert(id, seen);
                 }
             }
-            for values in &rows {
-                self.apply_insert(&name, values)?;
-            }
+            self.merging = true;
+            let inserted = rows.iter().try_for_each(|values| self.apply_insert(&name, values).map(|_| ()));
+            self.merging = false;
+            inserted?;
             taken += rows.len();
             if taken >= most {
                 break;
@@ -2334,9 +2348,10 @@ impl Tx {
                     from.insert(id, seen);
                 }
             }
-            for pk in &foreign {
-                self.apply_delete(&name, pk)?;
-            }
+            self.held_only = true;
+            let deleted = foreign.iter().try_for_each(|pk| self.apply_delete(&name, pk).map(|_| ()));
+            self.held_only = false;
+            deleted?;
             removed += foreign.len();
             if removed >= most {
                 break;
