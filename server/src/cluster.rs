@@ -720,7 +720,15 @@ impl Activity {
     }
 }
 
-/// The turn to attach or detach one database, given up when dropped.
+/// `Cluster::turn`, waited for on this thread, which may be kept: for
+/// work on a thread of its own, or in place. None for a server that is
+/// in no cluster.
+pub(crate) fn turn_of<'a>(state: &'a State, name: &str) -> Option<Turn<'a>> {
+    state.cluster.as_ref().map(|cluster| tokio::runtime::Handle::current().block_on(cluster.turn(name)))
+}
+
+/// The turn to attach or detach one database, or to change what is kept
+/// of it beside its files, given up when dropped.
 pub(crate) struct Turn<'a> {
     cluster: &'a Cluster,
     name: String,
@@ -1229,7 +1237,11 @@ async fn attach_known(state: &Arc<State>, name: &str, greeting: bool, force: boo
                 followers_for(&cluster.zone, usize::from(copies) - 1, &record.followers, &nodes)
             }
         };
-        let loaded = Record { epoch: record.epoch + 1, loaded: true, history, followers, ..record.clone() };
+        // Its roles as it has them: the record's are as they were noted
+        // last, by a server that may have gone before it noted a change,
+        // or for the shard this one is a half of.
+        let roles = state.engine.database(&name).map(|db| roles_of(&db)).map_err(|e| e.into_db())?;
+        let loaded = Record { epoch: record.epoch + 1, loaded: true, history, followers, roles, ..record.clone() };
         let given = record.node == cluster.node && !record.loaded;
         if !cluster.catalog.swap(&name, record.epoch, &loaded).map_err(io_error)? {
             // Taken away meanwhile, which only force does: the copy made
@@ -1927,12 +1939,13 @@ async fn hand_over(state: &Arc<State>, name: &str, to: &str, leading: &Arc<crate
             return Err(DbError::new(ErrorCode::Unavailable, format!("{to} did not have the last of the log of {name:?} within {HANDED_WAIT:?}")));
         }
         let (catalog, asked, me, to, history) = (cluster.catalog.clone(), name.to_string(), cluster.node.clone(), to.to_string(), leading.history().to_string());
+        let roles = roles_of(&db);
         blocking(move || {
             let Some(now) = catalog.read(&asked).map_err(io_error)?.filter(|now| now.node == me && now.loaded && now.history == history && now.followers.contains(&to)) else {
                 return Err(DbError::new(ErrorCode::Unavailable, format!("the record of {asked:?} changed while it was handed to {to}")));
             };
             let followers: Vec<String> = now.followers.iter().filter(|node| **node != to).cloned().chain([me.clone()]).collect();
-            let next = Record { epoch: now.epoch + 1, node: to.clone(), loaded: false, term: now.term + 1, followers, last: String::new(), ..now.clone() };
+            let next = Record { epoch: now.epoch + 1, node: to.clone(), loaded: false, term: now.term + 1, followers, last: String::new(), roles, ..now.clone() };
             match catalog.swap(&asked, now.epoch, &next).map_err(io_error)? {
                 true => Ok(()),
                 false => Err(DbError::new(ErrorCode::Unavailable, format!("the record of {asked:?} changed while it was handed to {to}"))),
@@ -2024,11 +2037,15 @@ fn let_go_to(state: &Arc<State>, name: &str, record: bool, warm: bool, to: Optio
     while keep && cluster.is_read(name) && !cluster.is_read_whole(name) && waited.elapsed() < Duration::from_millis(250) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    // What each role's password is known by, for the record: read now,
-    // while the database is here to be read and takes no more changes.
-    let roles = roles_of(&db);
-    let gone = db.settle(version).and_then(|()| state.engine.detach_database_with(&db, || keep && !cluster.is_read(name)));
-    let (history, keep) = match gone {
+    // What each role's password is known by, for the record: read while
+    // the database is here and takes no more changes, and once every
+    // commit is there to be read. The last may be a change of the roles.
+    let gone = db.settle(version).and_then(|()| {
+        let roles = roles_of(&db);
+        let (history, keep) = state.engine.detach_database_with(&db, || keep && !cluster.is_read(name))?;
+        Ok((history, keep, roles))
+    });
+    let (history, keep, roles) = match gone {
         Ok(gone) => gone,
         Err(e) => {
             // Written to again, a commit waits for its followers again.
@@ -2051,22 +2068,24 @@ fn let_go_to(state: &Arc<State>, name: &str, record: bool, warm: bool, to: Optio
     if !record {
         return Ok(());
     }
-    match cluster.catalog.read(name).map_err(io_error)? {
-        Some(now) if now.node == cluster.node => {
-            // Given to a server, it is that one's from here on: one that
-            // greets this server for it meanwhile is sent there, and
-            // does not have it taken up here again. As a router gives a
-            // database (`route::placed`): if that server does not take
-            // it up, a router gives it to another.
-            let last = if keep { cluster.node.clone() } else { String::new() };
-            let free = Record { epoch: now.epoch + 1, node: to.unwrap_or_default().to_string(), loaded: false, history, note, dropped: false, roles, last, shards: Vec::new(), map: 0, copies: now.copies, followers: now.followers.clone(), term: now.term, split: Vec::new(), alone: 0 };
-            // Refused only if it was taken by force meanwhile: then the
-            // record is the taker's.
-            let _ = cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)?;
+    for _ in 0..64 {
+        // Another's, if it was taken by force meanwhile: the record is
+        // then the taker's.
+        let Some(now) = cluster.catalog.read(name).map_err(io_error)?.filter(|now| now.node == cluster.node) else { return Ok(()) };
+        // Given to a server, it is that one's from here on: one that
+        // greets this server for it meanwhile is sent there, and
+        // does not have it taken up here again. As a router gives a
+        // database (`route::placed`): if that server does not take
+        // it up, a router gives it to another.
+        let last = if keep { cluster.node.clone() } else { String::new() };
+        let free = Record { epoch: now.epoch + 1, node: to.unwrap_or_default().to_string(), loaded: false, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last, shards: Vec::new(), map: 0, copies: now.copies, followers: now.followers.clone(), term: now.term, split: Vec::new(), alone: 0 };
+        if cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)? {
+            return Ok(());
         }
-        _ => {}
+        // Written meanwhile, by a change of its followers, or by one who
+        // noted what the database was (`noted`): read again.
     }
-    Ok(())
+    Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
 }
 
 /// Lets the held shard `name` go from this server once it was split: its
@@ -2150,9 +2169,7 @@ pub(crate) fn note_local(state: &Arc<State>) -> DbResult<()> {
     Ok(())
 }
 
-/// `note_local` of one database; also after its roles changed, which
-/// the record holds so that a role's password is checked before the
-/// database is woken, or said to be elsewhere, for it.
+/// `note_local` of one database.
 pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
     // Again if another noted the same database meanwhile, with what it
     // read before this one's change: the record ends as the database is.
@@ -2167,12 +2184,35 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
     Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
 }
 
+/// `note` of a database whose roles changed, which the record holds so
+/// that a role's password is checked before the database is woken, or
+/// said to be elsewhere, for it.
+///
+/// Whoever lets a database go reads its roles once it takes no more
+/// changes, so a change made before is in the record they write: a
+/// database that has gone from here, or is going, is left to them. The
+/// database's turn is not waited for: a merge has it while it waits for
+/// the order to be rid of the very change that is noted here.
+pub(crate) fn note_change(state: &Arc<State>, name: &str) -> DbResult<()> {
+    let Some(cluster) = &state.cluster else { return Ok(()) };
+    for _ in 0..64 {
+        if noted(state, name, false)? || cluster.catalog.read(name).map_err(io_error)?.is_none_or(|now| now.node != cluster.node) {
+            return Ok(());
+        }
+    }
+    Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
+}
+
 /// One try of `note`: false if the record was replaced by another
-/// between its being read and its being written. With `remove_here` false,
+/// between its being read and its being written, or the database changed
+/// before it was written. With `remove_here` false,
 /// also where the record is another server's or nobody's: the copy here
 /// is left for the caller, who reads the record again.
 fn noted(state: &Arc<State>, name: &str, remove_here: bool) -> DbResult<bool> {
     let Some(cluster) = &state.cluster else { return Ok(true) };
+    // The record first, and then what the database is: a change made
+    // since the record was read has it written after this one read it, and
+    // what is written here, as it was before that change, is refused.
     let now = cluster.catalog.newest(name).map_err(io_error)?;
     // Taken over, or being dropped: no longer this server's to enter in
     // the catalog, nor to remove here, which whoever found it so does.
@@ -2202,7 +2242,11 @@ fn noted(state: &Arc<State>, name: &str, remove_here: bool) -> DbResult<bool> {
         let _ = state.access.lock().unwrap().remove(name);
     };
     let written = match now {
-        Some(now) if !now.dropped && now.node == cluster.node => now.history == history && now.note == note && now.roles == roles && now.loaded || cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error)?,
+        Some(now) if !now.dropped && now.node == cluster.node && now.history == history && now.note == note && now.roles == roles && now.loaded => {
+            cluster.activity(state, name);
+            return Ok(true);
+        }
+        Some(now) if !now.dropped && now.node == cluster.node => cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error)?,
         Some(now) if !now.dropped => {
             if !remove_here {
                 return Ok(false);
@@ -2230,12 +2274,14 @@ fn noted(state: &Arc<State>, name: &str, remove_here: bool) -> DbResult<bool> {
     if written {
         cluster.activity(state, name);
     }
-    Ok(written)
+    // A change that put back what the record held, as the dropping of a
+    // role that was being noted here does, found nothing to write.
+    Ok(written && state.access.lock().unwrap().note(name) == note && roles_of(&db) == roles)
 }
 
 /// The roles of a database and what each one's password is known by,
 /// as a record holds them.
-fn roles_of(db: &Arc<database_engine::db::Database>) -> Vec<(String, Vec<u8>)> {
+pub(crate) fn roles_of(db: &Arc<database_engine::db::Database>) -> Vec<(String, Vec<u8>)> {
     db.begin_read().catalog().roles.values().map(|role| (role.name.clone(), role.secret.clone())).collect()
 }
 
@@ -2437,30 +2483,65 @@ async fn drop_sharded(state: &Arc<State>, name: &str, record: &Record) -> DbResu
     .await?
 }
 
-/// Gives a sharded database another password: each of its shards and
-/// its order, wherever they are, then its record, which a connection to
-/// the database itself is checked against.
-pub(crate) async fn set_sharded_password(state: &Arc<State>, name: &str, record: &Record, password: &str) -> DbResult<()> {
+/// Gives a database another password: one of this server's, a sharded
+/// one, or one that no server has.
+///
+/// In the database's turn: what a server says of a database's password
+/// goes from it with the database (`let_go`), and one set as it goes
+/// would be in neither.
+pub(crate) async fn set_password(state: &Arc<State>, name: &str, password: &str) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    let _turn = cluster.turn(name).await;
+    if cluster.deposed.lock().unwrap().contains(name) {
+        return Err(taken_over());
+    }
+    let (work, asked, given) = (state.clone(), name.to_string(), password.to_string());
+    let sharded = blocking(move || {
+        if work.engine.database(&asked).is_ok() {
+            work.access.lock().unwrap().set(&asked, &given).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+            return note(&work, &asked).map(|()| false);
+        }
+        if sharded_record(&work, &asked)?.is_some() {
+            return Ok(true);
+        }
+        set_password_elsewhere(&work, &asked, &given).map(|()| false)
+    })
+    .await??;
+    match sharded {
+        true => set_sharded_password(state, name, password).await,
+        false => Ok(()),
+    }
+}
+
+/// Gives a sharded database another password: its record, which a
+/// connection to the database itself is checked against, and then each
+/// of its shards and its order, wherever they are.
+///
+/// The record first: a shard that is split or merged has its password
+/// from there, and one made of a record from before finds that record
+/// replaced. So the shards of the record written here are all there are
+/// with another password.
+async fn set_sharded_password(state: &Arc<State>, name: &str, password: &str) -> DbResult<()> {
     use database_engine::engine::{order_name, shard_name};
     use database_protocol::message::{Admin, Request};
     let cluster = state.cluster.as_ref().unwrap();
     let Some(note) = crate::access::secret(password) else { return Err(DbError::invalid("a database's password must not be empty")) };
-    let parts: Vec<String> = (0..record.shards.len() as u32).map(|n| shard_name(name, n)).chain([order_name(name)]).collect();
-    for part in parts {
+    let (catalog, asked) = (cluster.catalog.clone(), name.to_string());
+    let shards = blocking(move || {
+        for _ in 0..64 {
+            let Some(now) = catalog.read(&asked).map_err(io_error)?.filter(Record::sharded) else { return Err(DbError::not_found(format!("no database {asked:?}"))) };
+            if catalog.swap(&asked, now.epoch, &Record { epoch: 0, note: note.clone(), ..now.clone() }).map_err(io_error)? {
+                return Ok(now.shards.len() as u32);
+            }
+        }
+        Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {asked:?} changes faster than it can be brought up to date")))
+    })
+    .await??;
+    for part in (0..shards).map(|n| shard_name(name, n)).chain([order_name(name)]) {
         // Whichever server has it sets it, and one is given it if none has.
         cluster.peers.ask(state, &part, &Request::Admin(Admin::SetPassword { name: part.clone(), password: password.to_string() }), 1).await?;
     }
-    let (catalog, name) = (cluster.catalog.clone(), name.to_string());
-    blocking(move || {
-        for _ in 0..64 {
-            let Some(now) = catalog.read(&name).map_err(io_error)?.filter(Record::sharded) else { return Ok(()) };
-            if catalog.swap(&name, now.epoch, &Record { epoch: 0, note: note.clone(), ..now.clone() }).map_err(io_error)? {
-                return Ok(());
-            }
-        }
-        Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
-    })
-    .await?
+    Ok(())
 }
 
 /// The record of a name whose database was dropped.
@@ -2483,11 +2564,7 @@ pub(crate) async fn create_database(state: &Arc<State>, name: &str, password: &s
         }
         let made = work.engine.create_database(&name).map_err(|e| e.into_db()).and_then(|_| work.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string())));
         if let Err(e) = made {
-            // Not one that came to be here meanwhile by a restore, which
-            // enters it in the catalog itself.
-            if e.code != ErrorCode::AlreadyExists {
-                let _ = drop_held(&work, &name);
-            }
+            let _ = drop_held(&work, &name);
             return Err(e);
         }
         note(&work, &name)?;
@@ -2614,7 +2691,7 @@ pub(crate) fn forget_left(state: &Arc<State>, name: &str) -> DbResult<()> {
 }
 
 /// Gives a database that no server has another password.
-pub(crate) fn set_password_elsewhere(state: &Arc<State>, name: &str, password: &str) -> DbResult<()> {
+fn set_password_elsewhere(state: &Arc<State>, name: &str, password: &str) -> DbResult<()> {
     let cluster = state.cluster.as_ref().unwrap();
     let Some(now) = cluster.catalog.read(name).map_err(io_error)? else { return Err(DbError::not_found(format!("no database {name:?}"))) };
     if !now.node.is_empty() {
@@ -2991,6 +3068,136 @@ mod tests {
         let own: Vec<String> = archive.histories().unwrap().into_iter().filter(|history| *history != asleep.history).collect();
         assert_eq!(own.len(), 1, "{own:?}");
         assert!(archive.ended(&own[0]).unwrap().is_some(), "the history of a copy nobody has was left as one that goes on");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O18, R-A4. What the record holds of a database's roles is what
+    // the database has: a change on its way to the disk as the database
+    // is let go is in it, and a record that lacks one has it once the
+    // database is taken up again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_role_changed_as_its_database_is_let_go_is_in_the_record_as_it_was_changed() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let cluster = state.cluster.as_ref().unwrap();
+        assert!(claim(&state, "shop").unwrap());
+        let db = state.engine.create_database("shop").unwrap();
+        state.access.lock().unwrap().set("shop", "a-password").unwrap();
+        let mut txn = db.begin_write(state.config.lock_wait, false).unwrap();
+        txn.change_roles(|tx| tx.create_role("left", &[1; 48], false).and_then(|()| tx.create_role("stays", &[2; 48], false))).unwrap();
+        txn.commit().unwrap();
+        note_local(&state).unwrap();
+        assert_eq!(cluster.catalog.read("shop").unwrap().unwrap().roles.len(), 2);
+
+        // Committed, and not yet on the disk: nobody reads it yet.
+        let mut txn = db.begin_write(state.config.lock_wait, false).unwrap();
+        txn.change_roles(|tx| tx.drop_role("left", false).and_then(|()| tx.set_role_secret("stays", &[3; 48]))).unwrap();
+        let version = txn.commit_start().unwrap().unwrap().version();
+        assert!(!db.is_settled(version) && roles_of(&db).len() == 2);
+        detach(&state, "shop").await.unwrap();
+        let asleep = cluster.catalog.read("shop").unwrap().unwrap();
+        assert_eq!((asleep.node.as_str(), &asleep.roles), ("", &vec![("stays".to_string(), vec![3; 48])]));
+
+        let before = Record { roles: vec![("left".into(), vec![1; 48])], ..asleep.clone() };
+        assert!(cluster.catalog.swap("shop", asleep.epoch, &before).unwrap());
+        attach(&state, "shop", false, false).await.unwrap();
+        assert_eq!(cluster.catalog.read("shop").unwrap().unwrap().roles, asleep.roles);
+        drop((db, state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O18, R-A4. Many note what a database is at once, some of them
+    // with what they read of it before another's change; and one lets
+    // it go. The record has each change once whoever made it has noted
+    // it, and says that no server has the database once it was let go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_noted_of_a_database_is_not_what_it_was_before_a_change_noted_already() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        assert!(claim(&state, "shop").unwrap());
+        state.engine.create_database("shop").unwrap();
+        state.access.lock().unwrap().set("shop", "a-password").unwrap();
+        note_local(&state).unwrap();
+        for round in 0..20 {
+            std::thread::scope(|scope| {
+                for n in 0..8u8 {
+                    let state = &state;
+                    scope.spawn(move || {
+                        let cluster = state.cluster.as_ref().unwrap();
+                        let db = state.engine.database("shop").unwrap();
+                        let role = format!("role_{n}");
+                        for secret in 1..6u8 {
+                            let mut txn = db.begin_write(state.config.lock_wait, false).unwrap();
+                            txn.change_roles(|tx| if secret == 1 { tx.create_role(&role, &[1; 48], false) } else { tx.set_role_secret(&role, &[secret; 48]) }).unwrap();
+                            txn.commit().unwrap();
+                            note_change(state, "shop").unwrap();
+                            let noted = cluster.catalog.read("shop").unwrap().unwrap().roles;
+                            assert_eq!(noted.iter().find(|(name, _)| *name == role).map(|(_, secret)| secret[0]), Some(secret), "{role} in round {round}");
+                        }
+                        let mut txn = db.begin_write(state.config.lock_wait, false).unwrap();
+                        txn.change_roles(|tx| tx.drop_role(&role, false)).unwrap();
+                        txn.commit().unwrap();
+                        note_change(state, "shop").unwrap();
+                    });
+                }
+            });
+            assert!(state.cluster.as_ref().unwrap().catalog.read("shop").unwrap().unwrap().roles.is_empty());
+            // Its record written by others, as for a change of the
+            // servers that keep its log, for as long as it is being let go.
+            let stop = Arc::new(AtomicBool::new(false));
+            let writing = tokio::task::spawn_blocking({
+                let (state, stop) = (state.clone(), stop.clone());
+                move || {
+                    let catalog = &state.cluster.as_ref().unwrap().catalog;
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Some(now) = catalog.read("shop").unwrap().filter(|now| now.node == "a:1") {
+                            let _ = catalog.swap("shop", now.epoch, &Record { term: now.term + 1, ..now }).unwrap();
+                        }
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                }
+            });
+            detach(&state, "shop").await.unwrap();
+            stop.store(true, Ordering::Relaxed);
+            writing.await.unwrap();
+            let asleep = state.cluster.as_ref().unwrap().catalog.read("shop").unwrap().unwrap();
+            assert!(asleep.node.is_empty() && !asleep.loaded && crate::access::matches(Some(&asleep.note), "a-password"), "round {round}: {asleep:?}");
+            attach(&state, "shop", false, false).await.unwrap();
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O18. A database that is being let go is given no password until
+    // it has gone: it is then given one where it is, in the record, and
+    // nothing of it is left on the server it went from.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_given_while_a_database_is_let_go_is_the_one_in_its_record() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let cluster = state.cluster.as_ref().unwrap();
+        assert!(claim(&state, "shop").unwrap());
+        state.engine.create_database("shop").unwrap();
+        state.access.lock().unwrap().set("shop", "a-password").unwrap();
+        note_local(&state).unwrap();
+
+        let turn = cluster.turn("shop").await;
+        let giving = tokio::spawn({
+            let state = state.clone();
+            async move { set_password(&state, "shop", "another").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!giving.is_finished() && state.access.lock().unwrap().check("shop", "a-password"), "a password was set on a database that another has the turn of");
+        let_go(&state, "shop", true, false).unwrap();
+        drop(turn);
+        giving.await.unwrap().unwrap();
+        let asleep = cluster.catalog.read("shop").unwrap().unwrap();
+        assert!(asleep.node.is_empty() && crate::access::matches(Some(&asleep.note), "another"), "{asleep:?}");
+        assert!(state.access.lock().unwrap().note("shop").is_empty(), "a password is kept for a database that is not here");
+        assert_eq!(admit(&state, "shop", "a-password").await.unwrap_err().code, ErrorCode::AccessDenied);
+        admit(&state, "shop", "another").await.unwrap();
+        assert!(state.access.lock().unwrap().check("shop", "another"));
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

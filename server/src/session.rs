@@ -241,6 +241,10 @@ fn cut_off() -> DbError {
 
 /// Puts a restore read whole in place, with its databases' passwords.
 fn restored(state: &Arc<State>, restore: Restore<'_>) -> DbResult<Vec<(String, Vec<u8>)>> {
+    // Each is let go of by nobody until its password is noted. In the
+    // order of their names, as another restore waits for the same.
+    #[cfg(feature = "cluster")]
+    let _turns: Vec<_> = restore.databases().iter().map(|name| crate::cluster::turn_of(state, name)).collect();
     let restored = restore.finish().map_err(|e| e.into_db())?;
     // The passwords come back with the databases.
     {
@@ -448,12 +452,10 @@ impl Drop for Answering<'_> {
 /// what counts them as being read until it is dropped: none of them is
 /// let go of for being idle, and the file of one that is let go of is not
 /// written again under its reader. Of all, only those still here once
-/// they are counted.
+/// they are counted: whoever reads them reads these, and does not list
+/// them again, since one that came meanwhile is not counted.
 #[cfg(feature = "cluster")]
 fn read_whole(state: &Arc<State>, names: Vec<String>) -> (Vec<String>, Option<crate::cluster::Reading>) {
-    if state.cluster.is_none() {
-        return (names, None);
-    }
     let all = names.is_empty();
     let mut names = if all { state.engine.names() } else { names };
     let reading = crate::cluster::Cluster::reading(state, &names);
@@ -2484,22 +2486,12 @@ impl Session {
                     return Err(DbError::invalid("a database's password must not be empty"));
                 }
                 #[cfg(feature = "cluster")]
-                if state.cluster.is_some() && state.engine.database(&name).is_err() {
-                    let (work, asked) = (state.clone(), name.clone());
-                    if let Some(record) = in_place(move || crate::cluster::sharded_record(&work, &asked))? {
-                        Box::pin(crate::cluster::set_sharded_password(&state, &name, &record, &password)).await?;
-                        return Ok(vec![Response::Ok]);
-                    }
-                    in_place(move || crate::cluster::set_password_elsewhere(&state, &name, &password))?;
+                if state.cluster.is_some() {
+                    Box::pin(crate::cluster::set_password(&state, &name, &password)).await?;
                     return Ok(vec![Response::Ok]);
                 }
                 state.engine.database(&name).map_err(|e| e.into_db())?;
-                in_place(move || {
-                    state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
-                    #[cfg(feature = "cluster")]
-                    crate::cluster::note_local(&state)?;
-                    Ok::<_, DbError>(())
-                })?;
+                in_place(move || state.access.lock().unwrap().set(&name, &password)).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
                 Ok(vec![Response::Ok])
             }
             Admin::ListDatabases => {
@@ -2520,7 +2512,14 @@ impl Session {
             }
             Admin::Check => {
                 #[cfg(feature = "cluster")]
-                let _reading = self.database.is_none().then(|| read_whole(&state, Vec::new()));
+                let (targets, _reading) = match &self.database {
+                    Some(_) => (self.targets()?, None),
+                    None => {
+                        let (names, reading) = read_whole(&state, Vec::new());
+                        (names.iter().map(|name| state.engine.database(name).map_err(|e| e.into_db())).collect::<DbResult<Vec<_>>>()?, reading)
+                    }
+                };
+                #[cfg(not(feature = "cluster"))]
                 let targets = self.targets()?;
                 let report = in_place(move || targets.iter().map(|db| db.check()).collect::<Result<String, _>>()).map_err(|e| e.into_db())?;
                 Ok(vec![Response::Text(report)])
@@ -2635,6 +2634,9 @@ impl Session {
             }
             Admin::Recover { from, to, target, replace, password } => {
                 let report = in_place(move || {
+                    // Let go of by nobody until its password is noted.
+                    #[cfg(feature = "cluster")]
+                    let _turn = crate::cluster::turn_of(&state, &target);
                     // A database that is replaced keeps its password;
                     // one that is new needs one before it has a name.
                     let known = !state.access.lock().unwrap().note(&target).is_empty();
@@ -2685,7 +2687,7 @@ impl Session {
         #[cfg(feature = "cluster")]
         if self.state.cluster.is_some() {
             let (state, name) = (self.state.clone(), db.name().to_string());
-            in_place(move || crate::cluster::note(&state, &name))?;
+            in_place(move || crate::cluster::note_change(&state, &name))?;
         }
         Ok(vec![Response::Ok])
     }
@@ -2721,6 +2723,9 @@ impl Session {
             let _reading = reading;
             let mut sink = ChunkWriter { out, buffer: Vec::new() };
             let note = |name: &str| state.access.lock().unwrap().note(name);
+            #[cfg(feature = "cluster")]
+            dump::dump_named(&state.engine, &names, &note, &mut sink).map_err(|e| e.into_db())?;
+            #[cfg(not(feature = "cluster"))]
             dump::dump(&state.engine, &names, &note, &mut sink).map_err(|e| e.into_db())?;
             sink.flush().map_err(|e| DbError::new(ErrorCode::Connection, e.to_string()))
         });

@@ -710,7 +710,7 @@ impl Session {
         // The cluster's record of the shard holds its roles too.
         if changed_all {
             let (state, name) = (self.state.clone(), self.name.clone());
-            in_place(move || crate::cluster::note(&state, &name))?;
+            in_place(move || crate::cluster::note_change(&state, &name))?;
         }
         Ok(vec![Response::Ok])
     }
