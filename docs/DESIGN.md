@@ -2212,6 +2212,15 @@ exists. That is a compare-and-swap with a full record as its value,
 and it is the whole protocol (`Catalog::swap`). Whoever loses reads
 what the winner wrote and does as it says.
 
+A drop is decided so too (`drop_held`). The server that has the database
+swaps the record for one that says it was dropped, and only then
+removes the files and ends the history: a server that finds the record
+gives the database to another touches neither the record nor what the
+archive holds of it, since the other may have taken it by force and be
+reading there. It hands its own copy over instead, as whatever finds
+itself taken over does. If the archive then does not take the last of
+the log, the record is put back and the database stays.
+
 The link decides only while the record it follows is still there, and
 records cannot be kept for ever: a database that sleeps and wakes all
 day makes hundreds. So the last 64 are kept (`KEPT`), where one would

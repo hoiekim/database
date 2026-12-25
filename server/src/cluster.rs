@@ -2125,11 +2125,16 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
 /// is left for the caller, who reads the record again.
 fn noted(state: &Arc<State>, name: &str, remove_here: bool) -> DbResult<bool> {
     let Some(cluster) = &state.cluster else { return Ok(true) };
+    let now = cluster.catalog.newest(name).map_err(io_error)?;
+    // Taken over, or being dropped: no longer this server's to enter in
+    // the catalog, nor to remove here, which whoever found it so does.
+    if cluster.deposed.lock().unwrap().contains(name) {
+        return Ok(true);
+    }
     let Ok(db) = state.engine.database(name) else { return Ok(true) };
     let history = state.engine.history_of(name).unwrap_or_default();
     let note = state.access.lock().unwrap().note(name);
     let roles = roles_of(&db);
-    let now = cluster.catalog.newest(name).map_err(io_error)?;
     // What the record says of where its log is kept stays as it is.
     let (copies, followers, term) = now.as_ref().filter(|now| !now.dropped).map_or((0, Vec::new(), 0), |now| (now.copies, now.followers.clone(), now.term));
     let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new(), shards: Vec::new(), map: 0, copies, followers, term, split: Vec::new(), alone: 0 };
@@ -2305,7 +2310,7 @@ fn make_sharded(state: &Arc<State>, name: &str, password: &str, epoch: u64, reco
         return Ok(false);
     }
     let (shards, order) = (record.shards.len() as u32, database_engine::engine::order_name(name));
-    let mut made = Vec::new();
+    let mut made: Vec<String> = Vec::new();
     let outcome = (|| {
         for part in parts {
             if !claim(state, part)? {
@@ -2334,12 +2339,16 @@ fn make_sharded(state: &Arc<State>, name: &str, password: &str, epoch: u64, reco
         Ok(())
     })();
     if let Err(e) = outcome {
+        // The database's record goes last, and only if every part went:
+        // one that was let go of may be another server's by now, and a
+        // drop of the database then finds it.
+        let mut left = false;
         for part in made.iter().rev() {
-            let _ = state.engine.drop_database(part);
-            let _ = state.access.lock().unwrap().remove(part);
-            let _ = forget(state, part);
+            left |= !matches!(drop_held(state, part), Ok(Dropped::Gone | Dropped::Unknown));
         }
-        let _ = forget(state, name);
+        if !left {
+            let _ = cluster.catalog.swap(name, epoch + 1, &gone_record());
+        }
         return Err(e);
     }
     Ok(true)
@@ -2355,35 +2364,25 @@ pub(crate) fn sharded_record(state: &Arc<State>, name: &str) -> DbResult<Option<
 /// they are, on this server, on another or in the archive, then its
 /// record. What was dropped of the parts stays dropped if one cannot
 /// be, so that asking again finishes it.
-pub(crate) async fn drop_sharded(state: &Arc<State>, name: &str, record: &Record) -> DbResult<()> {
+async fn drop_sharded(state: &Arc<State>, name: &str, record: &Record) -> DbResult<()> {
     use database_engine::engine::{order_name, shard_name};
     use database_protocol::message::{Admin, Request};
     let cluster = state.cluster.as_ref().unwrap();
     let parts: Vec<String> = (0..record.shards.len() as u32).map(|n| shard_name(name, n)).chain([order_name(name)]).collect();
     for part in parts {
-        let (work, asked) = (state.clone(), part.clone());
-        let at = blocking(move || {
-            let cluster = work.cluster.as_ref().unwrap();
-            if work.engine.database(&asked).is_ok() {
-                work.engine.drop_database(&asked).map_err(|e| e.into_db())?;
-                work.access.lock().unwrap().remove(&asked).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
-                forget(&work, &asked)?;
-                return Ok(None);
-            }
-            match cluster.catalog.read(&asked).map_err(io_error)? {
-                Some(now) if !now.node.is_empty() && now.node != cluster.node => Ok(Some(now.node)),
-                _ => drop_elsewhere(&work, &asked).map(|_| None),
-            }
-        })
-        .await??;
+        let at = {
+            let _turn = cluster.turn(&part).await;
+            let (work, asked) = (state.clone(), part.clone());
+            blocking(move || drop_held(&work, &asked)).await??
+        };
         // Another server has it: that server drops it.
-        if at.is_some() {
+        if let Dropped::At(_) = at {
             cluster.peers.ask(state, &part, &Request::Admin(Admin::DropDatabase { name: part.clone(), if_exists: true }), 1).await?;
         }
     }
     cluster.maps.lock().unwrap().remove(name);
     let (catalog, name, epoch) = (cluster.catalog.clone(), name.to_string(), record.epoch);
-    blocking(move || match catalog.swap(&name, epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(io_error)? {
+    blocking(move || match catalog.swap(&name, epoch, &gone_record()).map_err(io_error)? {
         true => Ok(()),
         false => Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing: try again"))),
     })
@@ -2416,34 +2415,154 @@ pub(crate) async fn set_sharded_password(state: &Arc<State>, name: &str, record:
     .await?
 }
 
-/// Says that a database is no more.
-pub(crate) fn forget(state: &Arc<State>, name: &str) -> DbResult<()> {
-    let cluster = state.cluster.as_ref().unwrap();
-    cluster.gone(name);
-    forget_kept(state, name);
-    if let Some(now) = cluster.catalog.read(name).map_err(io_error)? {
-        cluster.catalog.swap(name, now.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(io_error)?;
-    }
-    Ok(())
+/// The record of a name whose database was dropped.
+fn gone_record() -> Record {
+    Record { epoch: 0, dropped: true, ..Record::default() }
 }
 
-/// Drops a database that is not on this server. One that no server has
-/// goes from the archive's keeping as any dropped database does; one
-/// that another server has is that server's to drop.
-pub(crate) fn drop_elsewhere(state: &Arc<State>, name: &str) -> DbResult<bool> {
+/// Makes the database `name` on this server. `Ok(false)`: the cluster
+/// has a database of that name.
+pub(crate) async fn create_database(state: &Arc<State>, name: &str, password: &str) -> DbResult<bool> {
+    database_engine::engine::check_database_name(name).map_err(|e| e.into_db())?;
+    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    let _turn = cluster.turn(name).await;
+    let (work, name, password) = (state.clone(), name.to_string(), password.to_string());
+    blocking(move || {
+        // The name is taken for all the cluster's servers before
+        // anything is made under it here.
+        if work.engine.database(&name).is_ok() || !claim(&work, &name)? {
+            return Ok(false);
+        }
+        let made = work.engine.create_database(&name).map_err(|e| e.into_db()).and_then(|_| work.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string())));
+        if let Err(e) = made {
+            // Not one that came to be here meanwhile by a restore, which
+            // enters it in the catalog itself.
+            if e.code != ErrorCode::AlreadyExists {
+                let _ = drop_held(&work, &name);
+            }
+            return Err(e);
+        }
+        note(&work, &name)?;
+        Ok(true)
+    })
+    .await?
+}
+
+/// What came of dropping a database on the server asked (`drop_held`).
+enum Dropped {
+    /// It is dropped.
+    Gone,
+    /// The cluster has no database of that name.
+    Unknown,
+    /// It is this other server's, and that server's to drop; or none's
+    /// (empty), and this server had a copy that is not what it is.
+    At(String),
+    /// It is a sharded database, whose record this is: its parts are
+    /// dropped one by one.
+    Sharded(Box<Record>),
+}
+
+/// Drops the database `name`: one that is on this server, one that no
+/// server has, or a sharded one, wherever its parts are. False if the
+/// cluster has none of that name.
+pub(crate) async fn drop_database(state: &Arc<State>, name: &str) -> DbResult<bool> {
+    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    let _turn = cluster.turn(name).await;
+    let (work, asked) = (state.clone(), name.to_string());
+    match blocking(move || drop_held(&work, &asked)).await?? {
+        Dropped::Gone => Ok(true),
+        Dropped::Unknown => Ok(false),
+        Dropped::At(node) if node.is_empty() => Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is in the cluster's archive, and the copy this server had is not what it is: try again"))),
+        Dropped::At(node) => Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is at another server of the cluster ({node}): drop it there"))),
+        Dropped::Sharded(record) => drop_sharded(state, name, &record).await.map(|()| true),
+    }
+}
+
+/// `drop_database` of what is not sharded, by whoever has the database's
+/// turn.
+///
+/// The record first, and by one swap of it: while it gives the database
+/// to this server, the database is this server's to drop, and nothing
+/// of it here or in the archive goes before the record says that it was
+/// dropped. What another server has taken over is that server's, and it
+/// may be reading what this one left in the archive.
+fn drop_held(state: &Arc<State>, name: &str) -> DbResult<Dropped> {
     let cluster = state.cluster.as_ref().unwrap();
-    let Some(now) = cluster.catalog.read(name).map_err(io_error)? else { return Ok(false) };
-    if !now.node.is_empty() && now.node != cluster.node {
-        return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is at another server of the cluster ({}): drop it there", now.node)));
+    let here = state.engine.database(name).is_ok();
+    // Nobody new is answered from it from here on, and nobody enters it
+    // in the catalog again (`noted`), until it is gone or stays.
+    if here && !cluster.deposed.lock().unwrap().insert(name.to_string()) {
+        return Err(taken_over());
     }
-    if !cluster.catalog.swap(name, now.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(io_error)? {
-        return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing hands: try again")));
+    let dropped = (|| {
+        for _ in 0..64 {
+            let Some(now) = cluster.catalog.read(name).map_err(io_error)? else { return Ok((Dropped::Unknown, None)) };
+            if now.sharded() {
+                return Ok((Dropped::Sharded(Box::new(now)), None));
+            }
+            if now.node != cluster.node && (here || !now.node.is_empty()) {
+                return Ok((Dropped::At(now.node), None));
+            }
+            if cluster.catalog.swap(name, now.epoch, &gone_record()).map_err(io_error)? {
+                return Ok((Dropped::Gone, Some(now)));
+            }
+        }
+        Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing hands: try again")))
+    })();
+    let (dropped, was) = match dropped {
+        Ok(dropped) => dropped,
+        Err(e) => {
+            if here {
+                cluster.undepose(name);
+            }
+            return Err(e);
+        }
+    };
+    if !here {
+        if let Some(was) = &was {
+            if !was.history.is_empty() {
+                let _ = state.engine.end_history_named(&was.history);
+            }
+            forget_kept(state, name);
+        }
+        return Ok(dropped);
     }
-    if !now.history.is_empty() {
-        let _ = state.engine.end_history_named(&now.history);
+    // The copy here is not the cluster's: it goes to the archive.
+    if let Dropped::At(_) | Dropped::Sharded(_) = dropped {
+        deposed(state, name);
+        return Ok(dropped);
     }
+    let gone = state.engine.drop_database(name).map_err(|e| e.into_db());
+    if gone.is_err() && state.engine.database(name).is_ok() {
+        // The archive did not take the last of its log: it stays, as it
+        // was, unless its name was given to another meanwhile.
+        match &was {
+            Some(was) if !cluster.catalog.swap(name, was.epoch + 1, was).unwrap_or(false) => deposed(state, name),
+            _ => cluster.undepose(name),
+        }
+        return gone.map(|()| dropped);
+    }
+    let unlisted = state.access.lock().unwrap().remove(name).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()));
+    cluster.gone(name);
+    cluster.following.stop(name);
     forget_kept(state, name);
-    Ok(true)
+    cluster.undepose(name);
+    gone.and(unlisted).map(|()| Dropped::Gone)
+}
+
+/// Says that the order `name` is no more, whichever server the record
+/// gives it to: one left by a making of a sharded database that was
+/// given up (`split::make`), by whoever has that database and makes it
+/// again.
+pub(crate) fn forget_left(state: &Arc<State>, name: &str) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().unwrap();
+    let Some(left) = cluster.catalog.read(name).map_err(io_error)? else { return Ok(()) };
+    if !cluster.catalog.swap(name, left.epoch, &gone_record()).map_err(io_error)? {
+        return Err(DbError::new(ErrorCode::Unavailable, format!("{name:?} is changing hands: try again")));
+    }
+    cluster.gone(name);
+    forget_kept(state, name);
+    Ok(())
 }
 
 /// Gives a database that no server has another password.
@@ -2852,6 +2971,171 @@ mod tests {
         let now = cluster.catalog.read("shop").unwrap().unwrap();
         assert!(now.history == given.history && now.node == "a:1" && !now.loaded, "{now:?}");
         drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes the record of `name` again and again for as long as
+    /// `node` has it, as a change of its followers does, until dropped.
+    struct Writing(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+
+    impl Writing {
+        fn of(catalog: &Catalog, name: &'static str, node: &'static str) -> Writing {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (written, stopped) = (catalog.clone(), stop.clone());
+            let writing = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    if let Some(now) = written.read(name).unwrap().filter(|now| now.node == node) {
+                        let _ = written.swap(name, now.epoch, &Record { term: now.term + 1, ..now }).unwrap();
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            });
+            // At it already when this returns.
+            let began = catalog.newest(name).unwrap().map_or(0, |now| now.epoch);
+            while catalog.newest(name).unwrap().is_some_and(|now| now.node == node) && catalog.newest(name).unwrap().map_or(0, |now| now.epoch) < began + 2 {
+                std::thread::yield_now();
+            }
+            Writing(stop, Some(writing))
+        }
+    }
+
+    impl Drop for Writing {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            let _ = self.1.take().unwrap().join();
+        }
+    }
+
+    // R-O16, R-O18. A database whose record is written as it is dropped
+    // is dropped in the catalog too, and its name is free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_database_whose_record_is_written_as_it_is_dropped_is_dropped_in_the_catalog() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let catalog = state.cluster.as_ref().unwrap().catalog.clone();
+        for round in 0..20 {
+            assert!(create_database(&state, "shop", "a-password").await.unwrap(), "round {round}: its name is not free");
+            let writing = Writing::of(&catalog, "shop", "a:1");
+            assert!(drop_database(&state, "shop").await.unwrap());
+            drop(writing);
+            assert_eq!(catalog.read("shop").unwrap(), None, "round {round}");
+            assert!(state.engine.database("shop").is_err() && state.access.lock().unwrap().note("shop").is_empty());
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O18, R-O24. A copy of a database that is another server's now,
+    // or that is being dropped, is entered in the catalog by nobody, nor
+    // removed for what the catalog says: its last commits are still to go
+    // to the archive, whose files of it the other server may be reading.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_database_taken_over_is_neither_noted_nor_removed_by_whoever_notes_what_is_here() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let cluster = state.cluster.as_ref().unwrap();
+        assert!(claim(&state, "shop").unwrap());
+        state.engine.create_database("shop").unwrap();
+        state.access.lock().unwrap().set("shop", "a-password").unwrap();
+        note_local(&state).unwrap();
+        let mine = cluster.catalog.read("shop").unwrap().unwrap();
+        cluster.depose("shop");
+        for record in [Record { node: "b:1".into(), history: "another".into(), ..mine.clone() }, Record { dropped: true, ..Record::default() }] {
+            let newest = cluster.catalog.newest("shop").unwrap().unwrap();
+            assert!(cluster.catalog.swap("shop", newest.epoch, &record).unwrap());
+            note_local(&state).unwrap();
+            assert!(state.engine.database("shop").is_ok(), "the copy here was removed");
+            assert_eq!(cluster.catalog.newest("shop").unwrap().unwrap().epoch, newest.epoch + 1, "it was entered in the catalog again");
+        }
+        let archive = database_engine::archive::Archive::new(Arc::new(database_engine::vfs::DiskVfs), &dir.join("archive"));
+        assert_eq!(archive.ended(&mine.history).unwrap(), None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O18. A server asked to drop a database that was taken from it,
+    // and let go of since, has a copy that is not the database: the copy
+    // goes to the archive, its history not ended, and then the database
+    // is dropped where it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_database_let_go_of_by_the_server_that_took_it_is_dropped_once_the_old_copy_is_gone() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let cluster = state.cluster.as_ref().unwrap();
+        assert!(create_database(&state, "shop", "a-password").await.unwrap());
+        let mine = cluster.catalog.read("shop").unwrap().unwrap();
+        assert!(cluster.catalog.swap("shop", mine.epoch, &Record { node: String::new(), loaded: false, history: "shop.another".into(), ..mine.clone() }).unwrap());
+        assert_eq!(drop_database(&state, "shop").await.unwrap_err().code, ErrorCode::Unavailable);
+        assert!(cluster.catalog.read("shop").unwrap().is_some());
+        until("the old copy to go", || state.engine.database("shop").is_err() && !cluster.deposed.lock().unwrap().contains("shop")).await;
+        let archive = database_engine::archive::Archive::new(Arc::new(database_engine::vfs::DiskVfs), &dir.join("archive"));
+        assert_eq!(archive.ended(&mine.history).unwrap(), None);
+        assert!(drop_database(&state, "shop").await.unwrap());
+        assert!(!drop_database(&state, "shop").await.unwrap());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O18. A database that cannot be made or cannot be dropped leaves
+    // the catalog as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_could_not_be_made_or_dropped_leaves_the_catalog_as_it_was() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let catalog = state.cluster.as_ref().unwrap().catalog.clone();
+        // The passwords cannot be written.
+        let blocked = state.config.data_dir.join("ACCESS.new");
+        std::fs::create_dir(&blocked).unwrap();
+        for round in 0..20 {
+            let writing = Writing::of(&catalog, "shop", "a:1");
+            assert_eq!(create_database(&state, "shop", "a-password").await.unwrap_err().code, ErrorCode::Io);
+            drop(writing);
+            assert_eq!(catalog.read("shop").unwrap(), None, "round {round}");
+            assert!(state.engine.database("shop").is_err());
+        }
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(create_database(&state, "shop", "a-password").await.unwrap());
+
+        // The archive takes nothing: the database stays, and is served.
+        let (archive, away) = (dir.join("archive"), dir.join("archive-away"));
+        std::fs::rename(&archive, &away).unwrap();
+        std::fs::write(&archive, "").unwrap();
+        let before = catalog.read("shop").unwrap().unwrap();
+        assert!(drop_database(&state, "shop").await.is_err());
+        let after = catalog.read("shop").unwrap().unwrap();
+        assert_eq!(Record { epoch: before.epoch, ..after }, before);
+        assert_eq!(admit(&state, "shop", "a-password").await.unwrap(), Admitted::Here);
+        assert!(state.engine.database("shop").is_ok());
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::rename(&away, &archive).unwrap();
+        assert!(drop_database(&state, "shop").await.unwrap());
+        assert_eq!(catalog.read("shop").unwrap(), None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O29. The record of a shard that was split is written, by the
+    // server that has it, as the split is finished: each half's record
+    // names the half's history all the same.
+    #[test]
+    fn a_split_is_finished_however_often_the_record_of_a_half_is_written_meanwhile() {
+        let dir = place();
+        let cluster = Cluster::open_in(config(&dir, "a:1").cluster.as_ref().unwrap(), None, &dir).unwrap();
+        for round in 0..20 {
+            let database = &*format!("shop{round}").leak();
+            let shard = &*format!("{database}--0").leak();
+            assert!(cluster.catalog.swap(shard, 0, &Record { node: "a:1".into(), loaded: true, history: "whole".into(), ..Record::default() }).unwrap());
+            let split = vec![(0, "low".to_string()), (1, "high".to_string())];
+            assert!(cluster.catalog.swap(database, 0, &Record { shards: vec![1, 1], map: 2, split, ..Record::default() }).unwrap());
+            let writing = Writing::of(&cluster.catalog, shard, "a:1");
+            assert!(crate::split::finish_split(&cluster, database).unwrap().unwrap().split.is_empty());
+            drop(writing);
+            for (n, history) in ["low", "high"].into_iter().enumerate() {
+                let half = cluster.catalog.read(&format!("{database}--{n}")).unwrap().unwrap();
+                assert_eq!((half.history.as_str(), half.node.as_str()), (history, ""), "round {round}");
+            }
+        }
+        drop(cluster);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

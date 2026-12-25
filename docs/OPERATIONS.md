@@ -485,6 +485,10 @@ database drop shop              # on the server that has it, or from the archive
 database password shop
 ```
 
+A server drops only what is its own. Asked to drop a database that was
+taken from it by force, it answers which server has it, and stops
+serving the copy it had.
+
 `dump`, `check`, `stats`, `checkpoint`, `base` and the commands about
 roles are about the databases the server asked has at that moment.
 A `restore`, and a `recover --as`, enter what they make in the catalog,
