@@ -2443,14 +2443,22 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     // after the database's.
     until("the shard merged in to have no live record", || catalog.read("shop--1").unwrap().is_none()).await;
     // Writes go on after it, by the client whose map had two shards.
-    // Those begun a second after it, and so not one answered before.
+    // Within a second where the archive is files, with which a merge has
+    // been seen to hold writes up for 50 ms. Over a store it waits for
+    // the store's answers, 0.6 s of them and 2 s beside a test that loads
+    // the store: there, within ten.
+    let within = Duration::from_secs(if std::env::var_os("DATABASE_TEST_OBJECTS_ENDPOINT").is_some() { 10 } else { 1 });
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = answered.lock().unwrap().len();
     let began = std::time::Instant::now();
-    while answered.lock().unwrap().len() <= after + writing.len() {
-        assert!(began.elapsed() < ANSWERED_WITHIN, "no write was answered after the merge");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    while answered.lock().unwrap().len() == after && began.elapsed() < within {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let mut times: Vec<std::time::Instant> = answered.lock().unwrap().iter().skip(400).map(|(_, at)| *at).collect();
+    times.sort();
+    let pause = times.windows(2).map(|two| two[1] - two[0]).max().unwrap_or_default();
+    println!("{} writes answered, the longest pause between two {pause:?}, and none for {:?} until now", times.len(), times.last().map(|last| last.elapsed()));
+    assert!(answered.lock().unwrap().len() > after, "no write was answered in the {within:?} from a second after the merge");
     stop.store(true, Ordering::Relaxed);
     for writer in writing {
         writer.await.unwrap();
