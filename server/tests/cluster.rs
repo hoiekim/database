@@ -2314,6 +2314,9 @@ fn database_protocol_shard_of(bits: &[u8], id: i64) -> u32 {
 // which would hold the rows of that transaction for ever.
 #[tokio::test(flavor = "multi_thread")]
 async fn shards_are_split_while_writes_for_several_of_them_run() -> DbResult<()> {
+    // Asked and written to without a pause: not beside a test of
+    // placement's timing.
+    let _alone = LOAD.write().await;
     let shared = Shared::new();
     let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
     let router = shared.router().await;
