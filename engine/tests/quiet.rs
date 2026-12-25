@@ -72,7 +72,7 @@ fn add(db: &Arc<Database>, model: &mut Model, rng: &mut Rng, rows: i64) {
 
 /// How many rows the history holds, read where it lies.
 fn asleep(vfs: &MemVfs, history: &str) -> usize {
-    let asleep = Asleep::open(&archive_of(vfs), history).unwrap().expect("it is read where it lies");
+    let asleep = Asleep::open(&Arc::new(archive_of(vfs)), history).unwrap().expect("it is read where it lies");
     asleep.query(None, &Query::table("items").whole(), &[], false, None).0.unwrap().rows.len()
 }
 
