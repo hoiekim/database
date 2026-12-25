@@ -155,10 +155,14 @@ fn a_file_is_read_as_far_ahead_as_how_it_is_read_asks() {
     assert_eq!(all.len(), 240);
     let pages = asked() - before;
     let before = asked();
-    let (names, _) = objects.list_before(&at("names/"), Some("wal-")).unwrap();
+    let (names, _) = objects.list_between(&at("names/"), None, Some("wal-")).unwrap();
     assert_eq!(names, (0..120).map(|n| format!("a-{n:03}")).collect::<Vec<_>>());
     assert!(asked() - before < pages, "{} pages of names, against {pages} for all", asked() - before);
     assert_eq!(vfs.list_before(Path::new(&at("names")), "wal-").unwrap().len(), 120);
+    // Nor those up to one.
+    let before = asked();
+    assert_eq!(vfs.list_after(Path::new(&at("names")), "wal-117").unwrap(), ["wal-118", "wal-119"]);
+    assert_eq!(asked() - before, 1);
 }
 
 // R-O20: a file the archive writes is an object once it is renamed, and

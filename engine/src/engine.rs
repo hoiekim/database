@@ -101,6 +101,82 @@ impl Stir {
     }
 }
 
+/// Who makes columns of the rows that scans have found due for it
+/// (`columns.rs`): one thread for all the engine's databases, begun when
+/// one asks and gone when none has more. So an engine nobody scans has
+/// no such thread, and one that has many databases makes the columns of
+/// one at a time.
+#[cfg(feature = "cluster")]
+#[derive(Default)]
+struct Makers {
+    asked: Mutex<std::collections::VecDeque<std::sync::Weak<Database>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Whether the thread is there and will look at `asked` again:
+    /// changed only with `asked` held.
+    running: AtomicBool,
+    stopping: AtomicBool,
+    /// Whether the last that was made could not be.
+    failing: AtomicBool,
+}
+
+#[cfg(feature = "cluster")]
+impl Makers {
+    fn ask(self: &Arc<Self>, db: std::sync::Weak<Database>) {
+        let mut asked = self.asked.lock().unwrap();
+        if self.stopping.load(Ordering::Relaxed) || asked.iter().any(|other| other.ptr_eq(&db)) {
+            return;
+        }
+        asked.push_back(db);
+        if self.running.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let makers = self.clone();
+        let begun = std::thread::Builder::new().name("columns".into()).spawn(move || makers.run());
+        // The thread before this one has ended, or is about to: it has
+        // said that it looks at nothing more.
+        *self.thread.lock().unwrap() = begun.ok();
+        if self.thread.lock().unwrap().is_none() {
+            self.running.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn run(&self) {
+        // Behind the threads that answer requests.
+        crate::fast::lower();
+        loop {
+            let db = {
+                let mut asked = self.asked.lock().unwrap();
+                match asked.pop_front().filter(|_| !self.stopping.load(Ordering::Relaxed)) {
+                    Some(db) => db,
+                    None => {
+                        self.running.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            };
+            let Some(db) = db.upgrade() else { continue };
+            match db.make_columns(&|| self.stopping.load(Ordering::Relaxed)) {
+                Ok(_) => self.failing.store(false, Ordering::Relaxed),
+                Err(_) if db.has_failed() => {}
+                // Said once: each scan asks again.
+                Err(_) if self.failing.swap(true, Ordering::Relaxed) => {}
+                Err(e) => eprintln!("database: {:?}: columns of its tables could not be kept, and its rows are read instead: {e}. This is tried again as scans ask for it, and not said again until it has worked", db.name()),
+            }
+        }
+    }
+
+    fn stop(&self) {
+        {
+            let _asked = self.asked.lock().unwrap();
+            self.stopping.store(true, Ordering::Relaxed);
+        }
+        let thread = self.thread.lock().unwrap().take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// How often the checkpointing thread looks at the databases while one
 /// of them has a checkpoint to wait for: what makes one due is then the
 /// passing of time.
@@ -207,6 +283,8 @@ struct Inner {
     stopping: Mutex<bool>,
     stir: Arc<Stir>,
     due: Arc<Due>,
+    #[cfg(feature = "cluster")]
+    makers: Arc<Makers>,
     /// Held while a database is restored from the archive: one at a
     /// time.
     recovering: Mutex<()>,
@@ -268,6 +346,11 @@ impl Inner {
         self.due.say();
         let stir = self.stir.clone();
         db.stir_with(Box::new(move || stir.say()));
+        #[cfg(feature = "cluster")]
+        {
+            let (makers, asks) = (self.makers.clone(), Arc::downgrade(&db));
+            db.make_columns_with(Box::new(move || makers.ask(asks.clone())));
+        }
         self.stir.say();
         db
     }
@@ -444,6 +527,8 @@ impl Engine {
             stopping: Mutex::new(false),
             stir: Arc::default(),
             due: Arc::new(Due { paused: AtomicBool::new(paused), ..Due::default() }),
+            #[cfg(feature = "cluster")]
+            makers: Arc::default(),
             recovering: Mutex::new(()),
             _lock: lock,
         });
@@ -847,8 +932,17 @@ impl Engine {
             let (from, of, upto) = (archive.clone(), history.to_string(), pages.generation);
             cached.read_from_opened(Box::new(move || Pages::open(&from, &of, Some(upto))), pages.clone());
             cached.forget_all(u64::from(pages.pages))?;
-            // The header is the first of it here.
+            // The header is the first of it here. Its checkpoint may have
+            // an earlier number than the pages: a server that is in no
+            // cluster numbers a base by the log file being written, and
+            // leaves the data file's own number as it was, where nothing
+            // was committed in between. The archive may hold no log file
+            // from before the base any more. The log goes on from the
+            // base, and so does this.
             let mut meta = Store::peek(&*cached)?;
+            if meta.wal_gen < pages.generation {
+                meta = Store::renumber(&*cached, pages.generation)?;
+            }
             // The log from there on, file by file: the archive's, where
             // it has the file whole, and else the copy's. With a copy,
             // the archive is listed again now: the server that had the
@@ -866,26 +960,37 @@ impl Engine {
             // a listing of a history with many log files is several
             // requests one after another; this is one, or two where the
             // database was let go and its last file holds nothing.
+            //
+            // And the names of those from there on are listed, at the
+            // same time as the first two are read: one that is there
+            // after one that is not says commits are missing, and the
+            // database is not taken up without them.
+            let mut listed: Vec<u64> = listing.logs.clone();
             if with_log && copy.is_none() {
-                let (archive, old) = (&archive, &old);
+                let (archive, old, first) = (&archive, &old, generation);
                 'files: loop {
-                    let jobs: Vec<crate::layer::Job<Result<u64>>> = [generation, generation + 1]
-                        .into_iter()
-                        .map(|at| -> crate::layer::Job<Result<u64>> {
-                            Box::new(move || {
-                                let mut found = 0;
-                                archive.read_log(history, old, at, &mut |_| {
-                                    found += 1;
-                                    Ok(())
-                                })?;
-                                Ok(found)
-                            })
-                        })
-                        .collect();
-                    for read in crate::layer::at_once(archive.slow(), jobs) {
+                    let mut jobs: Vec<crate::layer::Job<Result<(u64, Vec<u64>)>>> = Vec::new();
+                    for at in [generation, generation + 1] {
+                        jobs.push(Box::new(move || {
+                            let mut found = 0;
+                            archive.read_log(history, old, at, &mut |_| {
+                                found += 1;
+                                Ok(())
+                            })?;
+                            Ok((found, Vec::new()))
+                        }));
+                    }
+                    if generation == first {
+                        jobs.push(Box::new(move || Ok((0, archive.logs_from(history, first)?))));
+                    }
+                    let mut read = crate::layer::at_once(archive.slow(), jobs);
+                    if generation == first {
+                        listed = read.pop().expect("the listing")?.1;
+                    }
+                    for read in read {
                         match read {
                             // Restored whole, as before.
-                            Ok(found) if found > 0 => return Ok(None),
+                            Ok((found, _)) if found > 0 => return Ok(None),
                             Ok(_) => generation += 1,
                             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => break 'files,
                             Err(e) => return Err(e),
@@ -929,6 +1034,10 @@ impl Engine {
             // A copy that goes on after a file neither has leaves
             // commits in between that nobody here holds.
             let later = copy.and_then(|copy| vfs.list(copy).ok()).unwrap_or_default().iter().filter_map(|file| file.strip_prefix("wal-")?.parse::<u64>().ok()).filter(|kept| *kept > generation).min();
+            // Nor does the archive's log go on after a file it lacks.
+            if let Some(later) = listed.iter().filter(|_| with_log).find(|later| **later > generation) {
+                return Err(Error::db(ErrorCode::Unavailable, format!("the archive holds log file {later} of {history} and not log file {generation}, which the pages it holds are followed by: the commits in it would be left out")));
+            }
             if let Some(later) = later {
                 return Err(Error::db(ErrorCode::Unavailable, format!("the log of {history} is here from file {later} on and up to file {generation}: the commits between are with the server that had the database, or in an archive that has not been given them")));
             }
@@ -977,7 +1086,7 @@ impl Engine {
             // The new history: where it begins, and the one layer that
             // makes these pages its own: the header under its uuid, and
             // what the log changed.
-            changed.extend(cached.changed());
+            changed.extend(cached.changed(crate::page::PageId::MAX));
             changed.sort_unstable();
             changed.dedup();
             // No commit in it was made after now, where the log gave
@@ -1052,7 +1161,13 @@ impl Engine {
             } else if archive.list(history)?.logs.binary_search(&at).is_ok() {
                 archive.read_log_from(history, &uuid, at, from, &mut on)?
             } else {
-                return Ok(());
+                // The log ends here, unless it goes on after a file that
+                // is nowhere: what that held is not passed over.
+                let later = wal::list_logs(vfs, dir, name)?.into_iter().chain(archive.logs_from(history, at)?).filter(|later| *later > at).min();
+                return match later {
+                    None => Ok(()),
+                    Some(later) => Err(Error::db(ErrorCode::Unavailable, format!("log file {at} of {history} is neither here nor in the archive, and log file {later} is: the commits in it would be left out"))),
+                };
             };
             // A file that is not sealed is the one written now, or the
             // last: nothing follows it yet. Once the next is begun,
@@ -1513,6 +1628,8 @@ impl Engine {
     /// Stops the engine's two threads. A merge under way gives up.
     fn stop_checkpointer(&mut self) {
         *self.inner.stopping.lock().unwrap() = true;
+        #[cfg(feature = "cluster")]
+        self.inner.makers.stop();
         // Each told with what it waits on held, so that it is either
         // before its look at `stopping` or already waiting.
         drop(self.inner.stir.said.lock().unwrap());

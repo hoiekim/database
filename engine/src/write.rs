@@ -476,18 +476,25 @@ impl Tx {
     /// aside, if this transaction is held to it: one that writes for
     /// itself, and is not a fork (which is run again at its commit, by a
     /// transaction that is held to it) nor the log being replayed, nor a
-    /// half of a split being made: what it is given was let through by
-    /// the shard it is made from, whose votes it has too.
+    /// shard being made (`is_made`).
     #[cfg(feature = "cluster")]
     fn held(&self) -> Option<&crate::aside::Shard> {
-        (self.logging && !self.held_only && !self.writer.is_fork() && !self.catalog.shard.votes.is_empty()).then_some(&*self.catalog.shard)
+        (self.logging && !self.is_made() && !self.writer.is_fork() && !self.catalog.shard.votes.is_empty()).then_some(&*self.catalog.shard)
+    }
+
+    /// Whether this is the half of a split, or the shard two are merged
+    /// into, being given what it is made of: a shard it is made from has
+    /// let that through already, beside the votes it has of it.
+    #[cfg(feature = "cluster")]
+    fn is_made(&self) -> bool {
+        self.held_only || self.merging
     }
 
     /// Told that a row's key, or an entry of an index, is about to be
     /// written: see `Ctx::writes`.
     #[cfg(feature = "cluster")]
     fn sets(&self, table: u32, tree: u32, key: &[u8]) -> Result<()> {
-        if !self.logging || self.held_only || self.writer.is_fork() {
+        if !self.logging || self.is_made() || self.writer.is_fork() {
             return Ok(());
         }
         self.ctx().writes(|| crate::aside::Span::key(table, tree, key))
@@ -2261,9 +2268,10 @@ impl Tx {
                     from.insert(id, seen);
                 }
             }
-            for values in &rows {
-                self.apply_insert(&name, values)?;
-            }
+            self.merging = true;
+            let inserted = rows.iter().try_for_each(|values| self.apply_insert(&name, values).map(|_| ()));
+            self.merging = false;
+            inserted?;
             taken += rows.len();
             if taken >= most {
                 break;

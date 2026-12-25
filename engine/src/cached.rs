@@ -97,6 +97,21 @@ impl Budget {
         limit > 0 && self.used.load(Ordering::Relaxed) > limit
     }
 
+    /// So many more pages' worth is kept, of something else than pages
+    /// of data files (`columns.rs`): it counts as they do.
+    pub(crate) fn take(&self, pages: u64) {
+        self.used.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    pub(crate) fn give(&self, pages: u64) {
+        self.used.fetch_sub(pages, Ordering::Relaxed);
+    }
+
+    /// A quarter of what may be kept, if that is bounded.
+    pub(crate) fn quarter(&self) -> Option<u64> {
+        Some(self.limit.load(Ordering::Relaxed) / 4).filter(|quarter| *quarter > 0)
+    }
+
     /// The pages kept, and how many may be.
     pub fn usage(&self) -> (u64, u64) {
         (self.used.load(Ordering::Relaxed), self.limit.load(Ordering::Relaxed))
@@ -392,11 +407,20 @@ impl Cached {
         Ok(())
     }
 
-    /// The pages written since the archive last took any, ascending:
-    /// what the next layer holds. They are kept here until `archived`.
-    pub fn changed(&self) -> Vec<PageId> {
+    /// The pages before `end` written since the archive last took any,
+    /// ascending: what the next layer holds. They are kept here until
+    /// `archived`.
+    ///
+    /// `end` is where the checkpoint ends that the layer, or the base, is
+    /// of: neither gives a page from there on to whoever reads it. Such
+    /// a page is one that commits since wrote out early
+    /// (`Store::flush_dirty_if_many`). It stays changed, for the next
+    /// checkpoint's layer: that checkpoint finds it written, and writes
+    /// it no more.
+    pub fn changed(&self, end: PageId) -> Vec<PageId> {
         let mut changed = self.changed.lock().unwrap();
-        let taken = std::mem::take(&mut changed.0);
+        let later = changed.0.split_off(&end);
+        let taken = std::mem::replace(&mut changed.0, later);
         changed.1.extend(taken);
         changed.1.iter().copied().collect()
     }
@@ -449,7 +473,7 @@ impl Cached {
         self.local.sync()
     }
 
-    fn archive_pages(&self) -> io::Result<Arc<Pages>> {
+    pub(crate) fn archive_pages(&self) -> io::Result<Arc<Pages>> {
         if let Some(pages) = &*self.pages.read().unwrap() {
             return Ok(pages.clone());
         }

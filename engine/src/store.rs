@@ -276,6 +276,10 @@ impl Default for Limits {
 }
 
 pub struct Store {
+    /// The columns kept apart of its tables' rows, if any may be: told
+    /// of every page number that is free again or given out.
+    #[cfg(feature = "cluster")]
+    columns: std::sync::OnceLock<Arc<crate::columns::Columns>>,
     id: u32,
     file: Arc<dyn File>,
     cache: Arc<PageCache>,
@@ -575,11 +579,6 @@ impl Store {
         Ok((Store::assemble(file, cache, id, meta.clone(), free, chain_pages, limits), meta, catalog, unchecked))
     }
 
-    /// Gives a data file that nothing has open another uuid: a new
-    /// history, which no log file of the old one is taken for (see
-    /// `archive.rs`). The checkpoint is otherwise as it was, written as
-    /// the next one is, to one copy of the header and then the other: a
-    /// crash leaves the file with one uuid or the other.
     /// What the last checkpoint of a data file that nothing has open
     /// left in its header.
     #[cfg(feature = "cluster")]
@@ -588,6 +587,35 @@ impl Store {
         Ok(newest(&copies)?.clone())
     }
 
+    /// Says of the checkpoint of a data file that nothing has open that
+    /// log file `wal_gen` is the first after it, and returns the header
+    /// it then has. The caller knows that no log file from the one it
+    /// named until then up to that one holds a commit.
+    #[cfg(feature = "cluster")]
+    pub fn renumber(file: &dyn File, wal_gen: u64) -> Result<Meta> {
+        let meta = Self::peek(file)?;
+        let meta = Meta { counter: meta.counter + 1, wal_gen, ..meta };
+        write_headers(file, &meta)?;
+        Ok(meta)
+    }
+
+    /// `renumber`, of the file this store has open. The caller holds the
+    /// next checkpoint off.
+    #[cfg(feature = "cluster")]
+    pub fn renumber_checkpoint(&self, wal_gen: u64) -> Result<()> {
+        self.check_failed()?;
+        let meta = self.meta();
+        let meta = Meta { counter: meta.counter + 1, wal_gen, ..meta };
+        write_headers(&*self.file, &meta).inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+        self.alloc.lock().unwrap().meta = meta;
+        Ok(())
+    }
+
+    /// Gives a data file that nothing has open another uuid: a new
+    /// history, which no log file of the old one is taken for (see
+    /// `archive.rs`). The checkpoint is otherwise as it was, written as
+    /// the next one is, to one copy of the header and then the other: a
+    /// crash leaves the file with one uuid or the other.
     pub fn rebrand(file: &dyn File, uuid: [u8; 16]) -> Result<()> {
         let copies = read_headers(&|buf, at| read_exact_at(file, buf, at))?;
         let meta = newest(&copies)?;
@@ -598,6 +626,8 @@ impl Store {
 
     fn assemble(file: Arc<dyn File>, cache: Arc<PageCache>, id: u32, meta: Meta, free: Vec<PageId>, chain_pages: Vec<PageId>, limits: Limits) -> Store {
         Store {
+            #[cfg(feature = "cluster")]
+            columns: std::sync::OnceLock::new(),
             id,
             file,
             cache,
@@ -737,6 +767,25 @@ impl Store {
         Ok(page)
     }
 
+    /// Keeps columns of this store's leaves from here on: said before
+    /// any page of it is written.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn keep_columns(&self, columns: Arc<crate::columns::Columns>) {
+        let _ = self.columns.set(columns);
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn kept_columns(&self) -> Option<&Arc<crate::columns::Columns>> {
+        self.columns.get()
+    }
+
+    #[cfg(feature = "cluster")]
+    fn forget_columns(&self, id: PageId) {
+        if let Some(columns) = self.columns.get() {
+            columns.forget(id);
+        }
+    }
+
     fn take_page(&self, lent: bool) -> PageId {
         let mut alloc = self.alloc.lock().unwrap();
         let id = match alloc.free.pop() {
@@ -751,6 +800,8 @@ impl Store {
                 id
             }
         };
+        #[cfg(feature = "cluster")]
+        self.forget_columns(id);
         alloc.young.insert(id);
         if lent {
             alloc.lent.insert(id);
@@ -907,6 +958,8 @@ impl Store {
         }
         self.count_mem(&mem, false);
         for id in &released {
+            #[cfg(feature = "cluster")]
+            self.forget_columns(*id);
             self.cache.remove(self.id, *id);
         }
         // A page still being written out waits until it has been: given
@@ -1218,6 +1271,11 @@ impl Drop for Store {
 impl Pages for Store {
     fn page(&self, id: PageId) -> Result<Page> {
         self.read(id)
+    }
+
+    #[cfg(feature = "cluster")]
+    fn columns(&self) -> Option<&crate::columns::Columns> {
+        self.columns.get().map(|columns| &**columns)
     }
 }
 

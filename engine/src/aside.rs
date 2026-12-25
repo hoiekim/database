@@ -607,6 +607,84 @@ mod tests {
         assert_eq!(balances(&db), [(1, 70), (2, 100), (3, 101)]);
     }
 
+    /// What the log holds of a transaction that does `what`, which is
+    /// committed.
+    fn logged(db: &Arc<Database>, what: impl FnOnce(&mut crate::db::WriteTxn)) -> Vec<u8> {
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        what(&mut txn);
+        let record = txn.raw().unwrap().log.buf.clone();
+        txn.commit().unwrap();
+        record
+    }
+
+    // A half of a split, and the shard two are merged into, are given the
+    // log of the shard they are made from, any part of it in a commit of
+    // its own: also a vote alone, and an outcome that writes no row.
+    #[test]
+    fn a_shard_made_of_another_has_each_vote_and_outcome_it_is_given() {
+        type Replay = fn(&mut crate::write::Tx, &[u8]) -> crate::error::Result<()>;
+        for replay in [crate::write::Tx::replay_held as Replay, crate::write::Tx::replay_merged] {
+            let (from, made) = (open(&Arc::new(MemVfs::new()), true), open(&Arc::new(MemVfs::new()), true));
+            let give = |record: &[u8]| {
+                let mut txn = made.begin_write(WAIT, false).unwrap();
+                replay(txn.raw().unwrap(), record).unwrap();
+                txn.commit().unwrap();
+            };
+            // One that writes and does not commit, and one that commits
+            // and wrote nothing.
+            for (position, writes, commit) in [(3, true, false), (4, false, true)] {
+                let mut txn = from.begin_write(WAIT, false).unwrap();
+                txn.watch().unwrap();
+                if writes {
+                    txn.update(&pay(1, -30), None).unwrap();
+                }
+                let vote = crate::aside::Vote { word: answer(position), ..txn.watched().unwrap() };
+                drop(txn);
+                give(&logged(&from, |txn| txn.vote(position, 0, vote).unwrap()));
+                assert_eq!(made.shard().votes.keys().copied().collect::<Vec<_>>(), [position]);
+                assert_eq!(made.shard().ran, position);
+                give(&logged(&from, |txn| _ = txn.outcome(position, commit).unwrap()));
+                assert!(made.shard().votes.is_empty(), "it waits for an outcome it was given");
+                assert_eq!(made.shard(), from.shard());
+            }
+            assert_eq!(balances(&made), [(1, 100), (2, 100), (3, 100)]);
+        }
+    }
+
+    // What such a shard is given, and rid of, was let through by the
+    // shard it is made from: a vote it has too holds none of it off.
+    #[test]
+    fn a_shard_being_made_is_not_held_off_by_the_votes_it_has() {
+        let made = open(&Arc::new(MemVfs::new()), true);
+        let mut txn = made.begin_write(WAIT, false).unwrap();
+        txn.raw().unwrap().set_shard_key("accounts", 1).unwrap();
+        txn.commit().unwrap();
+        // Another of the same tables, with rows of its own.
+        let other = open(&Arc::new(MemVfs::new()), true);
+        let mut txn = other.begin_write(WAIT, false).unwrap();
+        txn.raw().unwrap().set_shard_key("accounts", 1).unwrap();
+        txn.delete(&Delete::from("accounts").whole(), None).unwrap();
+        txn.insert(&Insert::into("accounts").set("id", 9).set("balance", 5).set("owner", "ida"), None).unwrap();
+        txn.commit().unwrap();
+        // Every row of the table is set aside.
+        run(&made, 3, |txn| txn.query(&Query::table("accounts").planned(), None).map(|_| ())).unwrap();
+        assert_eq!(held(&made, |txn| txn.update(&pay(1, 1), None).map(|_| ())), Some(3));
+        let mut txn = made.begin_write(WAIT, false).unwrap();
+        assert_eq!(txn.raw().unwrap().take_rows(&other.begin_read(), 10, &mut Default::default()).unwrap(), 1);
+        txn.commit().unwrap();
+        assert_eq!(balances(&made).len(), 4);
+        let mut txn = made.begin_write(WAIT, false).unwrap();
+        let tx = txn.raw().unwrap();
+        tx.set_shard(1, 1);
+        let mine = [1i64, 2, 3, 9].into_iter().filter(|id| database_protocol::shard::hash(&[Value::Int(*id)]) & 1 == 1).count();
+        assert_eq!(tx.remove_foreign(10, &mut Default::default()).unwrap(), 4 - mine);
+        txn.commit().unwrap();
+        assert_eq!(balances(&made).len(), mine);
+        assert!(mine < 4, "no row to be rid of");
+        // Its own transactions are held off as before.
+        assert_eq!(held(&made, |txn| txn.delete(&Delete::from("accounts").whole(), None).map(|_| ())), Some(3));
+    }
+
     #[test]
     fn a_shard_takes_the_rows_whose_key_is_its_own_and_refuses_the_others() {
         let vfs = Arc::new(MemVfs::new());
