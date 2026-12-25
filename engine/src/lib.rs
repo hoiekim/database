@@ -22,6 +22,8 @@ pub mod error;
 pub mod eval;
 pub mod exec;
 #[cfg(feature = "cluster")]
+pub mod columns;
+#[cfg(feature = "cluster")]
 pub mod fast;
 pub mod fts;
 pub mod keys;

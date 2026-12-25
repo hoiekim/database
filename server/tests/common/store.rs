@@ -227,7 +227,7 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
         let sent = match (method.as_str(), key.is_empty()) {
             ("GET", true) => {
                 let prefix = query.get("prefix").cloned().unwrap_or_default();
-                let after = query.get("continuation-token").cloned().unwrap_or_default();
+                let after = query.get("continuation-token").or(query.get("start-after")).cloned().unwrap_or_default();
                 let delimited = query.get("delimiter").is_some_and(|delimiter| delimiter == "/");
                 // Each key under the prefix is itself, or the group it is
                 // deeper in: in order, each once.

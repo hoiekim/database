@@ -78,6 +78,12 @@ pub trait Vfs: Send + Sync {
     fn list_before(&self, dir: &Path, before: &str) -> io::Result<Vec<String>> {
         Ok(self.list(dir)?.into_iter().filter(|name| name.as_str() < before).collect())
     }
+    /// `list`, of the names that sort after `after` alone: a store that
+    /// lists names in order begins there.
+    #[cfg(feature = "cluster")]
+    fn list_after(&self, dir: &Path, after: &str) -> io::Result<Vec<String>> {
+        Ok(self.list(dir)?.into_iter().filter(|name| name.as_str() > after).collect())
+    }
     /// Opens a file to read whose last `tail` bytes are read next, as a
     /// layer's index is (`layer.rs`), and which is `most` bytes long at
     /// the most. As `open`, where nothing is gained: a store across a

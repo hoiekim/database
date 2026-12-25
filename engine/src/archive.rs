@@ -167,6 +167,9 @@ pub struct Listing {
     /// it no more: two, of a shard that was split (`layer.rs`).
     #[cfg(feature = "cluster")]
     pub carried: Vec<String>,
+    /// Its files of columns (`columns.rs`), by name.
+    #[cfg(feature = "cluster")]
+    pub columns: Vec<String>,
 }
 
 impl Listing {
@@ -319,6 +322,15 @@ impl Archive {
         self.list_with(history, |vfs, dir| vfs.list_before(dir, "wal-"))
     }
 
+    /// The log files the archive holds of a history from `generation` on,
+    /// ascending: one request of an object store, but where there are
+    /// more than a thousand.
+    #[cfg(feature = "cluster")]
+    pub fn logs_from(&self, history: &str, generation: u64) -> Result<Vec<u64>> {
+        let Some(before) = generation.checked_sub(1) else { return Ok(self.list(history)?.logs) };
+        Ok(self.list_with(history, |vfs, dir| vfs.list_after(dir, &log_file(before)))?.logs)
+    }
+
     #[inline(always)]
     fn list_with(&self, history: &str, list: impl Fn(&dyn Vfs, &Path) -> std::io::Result<Vec<String>>) -> Result<Listing> {
         let mut listing = Listing::default();
@@ -346,6 +358,8 @@ impl Archive {
                     listing.from = Some(from);
                 } else if let Some(child) = file.strip_prefix(crate::layer::CARRIED).filter(|child| parse_history(child).is_some()) {
                     listing.carried.push(child.to_string());
+                } else if file.starts_with(crate::columns::FILES) && !file.ends_with(WRITING) {
+                    listing.columns.push(file);
                 }
             }
         }
