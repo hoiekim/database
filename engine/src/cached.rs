@@ -392,11 +392,20 @@ impl Cached {
         Ok(())
     }
 
-    /// The pages written since the archive last took any, ascending:
-    /// what the next layer holds. They are kept here until `archived`.
-    pub fn changed(&self) -> Vec<PageId> {
+    /// The pages before `end` written since the archive last took any,
+    /// ascending: what the next layer holds. They are kept here until
+    /// `archived`.
+    ///
+    /// `end` is where the checkpoint ends that the layer, or the base, is
+    /// of: neither gives a page from there on to whoever reads it. Such
+    /// a page is one that commits since wrote out early
+    /// (`Store::flush_dirty_if_many`). It stays changed, for the next
+    /// checkpoint's layer: that checkpoint finds it written, and writes
+    /// it no more.
+    pub fn changed(&self, end: PageId) -> Vec<PageId> {
         let mut changed = self.changed.lock().unwrap();
-        let taken = std::mem::take(&mut changed.0);
+        let later = changed.0.split_off(&end);
+        let taken = std::mem::replace(&mut changed.0, later);
         changed.1.extend(taken);
         changed.1.iter().copied().collect()
     }

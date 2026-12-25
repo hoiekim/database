@@ -977,7 +977,7 @@ impl Engine {
             // The new history: where it begins, and the one layer that
             // makes these pages its own: the header under its uuid, and
             // what the log changed.
-            changed.extend(cached.changed());
+            changed.extend(cached.changed(crate::page::PageId::MAX));
             changed.sort_unstable();
             changed.dedup();
             // No commit in it was made after now, where the log gave
