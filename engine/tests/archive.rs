@@ -1611,6 +1611,30 @@ mod let_go {
         verify(&still, &model);
         assert!(engine.kept().unwrap().is_empty());
     }
+    // R-O18: whether a file is kept is asked once nobody can come to
+    // read it any more: whoever looks the database up from then on finds
+    // it gone, and whoever did before has been counted.
+    #[test]
+    fn a_file_is_kept_or_not_by_who_reads_it_once_the_database_is_found_no_more() {
+        for keep in [false, true] {
+            let vfs = MemVfs::new();
+            let engine = start(&vfs);
+            let db = create(&engine);
+            let version = db.hold(Duration::from_secs(1)).unwrap();
+            db.settle(version).unwrap();
+            let mut asked = false;
+            let (_, kept) = engine
+                .detach_database_with(&db, || {
+                    asked = true;
+                    assert!(engine.database("test").is_err() && db.is_retired());
+                    keep
+                })
+                .unwrap();
+            assert!(asked && kept == keep);
+            assert_eq!(engine.kept().unwrap().len(), usize::from(keep));
+        }
+    }
+
     // R-O18: a copy resumed from the kept file and then found to be
     // another server's goes without a word to the archive. Its history
     // is the database's still: ended, it would be deleted with its days.
