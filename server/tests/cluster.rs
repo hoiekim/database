@@ -2145,6 +2145,16 @@ impl Drop for Stopping {
     }
 }
 
+/// Has sharded database `name`, of `from` shards, split until it has
+/// `to`, one split to a request: however long all of them take, each is
+/// answered in the time a client waits for one.
+async fn split_one_by_one(administrator: &Client, name: &str, from: u32, to: u32) -> DbResult<()> {
+    for shards in from + 1..=to {
+        administrator.admin().shard_database(name, shards, &[]).await?;
+    }
+    Ok(())
+}
+
 fn notes() -> TableDef {
     TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"])
 }
@@ -2337,7 +2347,7 @@ async fn shards_are_split_while_writes_for_several_of_them_run() -> DbResult<()>
             })
         })
         .collect();
-    let split = admin(&router).await.admin().shard_database("shop", 16, &[]).await;
+    let split = split_one_by_one(&admin(&router).await, "shop", 2, 16).await;
     stop.store(true, Ordering::Relaxed);
     let mut wrote = Vec::new();
     for written in writing {
