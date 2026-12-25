@@ -20,6 +20,10 @@ use super::*;
 use crate::order::{self, Outcome, Part, RoleChange, Step};
 use crate::shards::{sharded, Sharded};
 
+/// How many times a request is sent, where shards are split, merged or
+/// moved while it is answered.
+pub(super) const TRIES: u32 = 8;
+
 /// How the answers of several shards to one statement become one.
 #[derive(Clone, PartialEq)]
 enum Merge {
@@ -358,16 +362,24 @@ impl Session {
 
     /// Answers a request to a sharded database.
     pub(super) async fn across(&mut self, request: Box<Request>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
-        // A shard's map may have changed under the one this server
-        // keeps: the shard says so, and the request is sent once more
-        // by the map as it is now.
-        let again = request.clone();
-        match self.across_once(request, deadline).await {
-            Err(e) if e.code == ErrorCode::WrongShard => {
-                self.known(true).await?;
-                self.across_once(again, deadline).await
+        // The map may have changed under the one this server keeps: a
+        // shard says so, having run nothing, and the request is sent
+        // again by the map as it is now. Shards may be split several
+        // times in a row, so that map may be old in its turn: after the
+        // second try it is waited for, a little longer each time.
+        let mut tried = 0;
+        loop {
+            let error = match self.across_once(request.clone(), deadline).await {
+                Err(e) if e.code == ErrorCode::WrongShard => e,
+                other => return other,
+            };
+            tried += 1;
+            let wait = Duration::from_millis(if tried == 1 { 0 } else { 10 << tried.min(6) });
+            if tried == TRIES || deadline.is_some_and(|deadline| Instant::now() + wait >= deadline) {
+                return Err(error);
             }
-            other => other,
+            tokio::time::sleep(wait).await;
+            self.known(true).await?;
         }
     }
 

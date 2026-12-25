@@ -2570,7 +2570,9 @@ query. A shard read where it lies, with no server to ask, is checked
 against the bits the database's record gives it, read after its pages:
 a shard is split or merged only where a server has it, which the
 record says first. Any way the server reads the map again and sends
-the statement once more by it.
+the statement again by it (`across`): eight times at most, as shards may
+be split several times in a row, the second at once and each after that
+a little later than the last.
 
 A log file is read while it is written: a read ends where the file
 ended when the read began, and once the next file is begun, nothing

@@ -2323,6 +2323,53 @@ fn database_protocol_shard_of(bits: &[u8], id: i64) -> u32 {
     (0..bits.len() as u32).find(|n| hash & ((1u32 << bits[*n as usize]) - 1) == *n & ((1u32 << bits[*n as usize]) - 1)).unwrap()
 }
 
+// R-O34. Shards split many times in a row: a statement for all of them,
+// alone or in a batch, is sent again by the map as it then is as often as
+// it changes under it, and answered of every row. Many ask at once, as a
+// second split has to fall within one try for one try more to be too few.
+// (`Unavailable`, while a shard is taken up, is asked again by the client.)
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_for_every_shard_are_answered_while_shards_are_split_many_times_in_a_row() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&format!("{}?pool=24", url(&router, "shop"))).await?;
+    shop.create_sharded_table(notes(), ["id"]).await?;
+    shop.insert((1..=400i64).fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]))).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stopping = Stopping(stop.clone());
+    let every = || Query::table("notes").whole().select("id", col("id"));
+    let asking: Vec<_> = (0..12)
+        .map(|n| {
+            let (shop, stop) = (shop.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut refused = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let answered = match n % 4 {
+                        0 => again(true, || shop.batch(Batch::new().add(every()).add(every()))).await.map(|answers| answers.iter().map(|rows| rows.len()).collect::<Vec<_>>()),
+                        _ => again(true, || shop.query(every())).await.map(|rows| vec![rows.len()]),
+                    };
+                    match answered {
+                        Ok(rows) => assert!(rows.iter().all(|rows| *rows == 400), "{rows:?} rows of 400"),
+                        Err(e) => refused.push(format!("{:?}: {}", e.code, e.message)),
+                    }
+                }
+                refused
+            })
+        })
+        .collect();
+    let split = admin(&router).await.admin().shard_database("shop", 32, &[]).await;
+    stop.store(true, Ordering::Relaxed);
+    split?;
+    let mut refused = Vec::new();
+    for asked in asking {
+        refused.extend(asked.await.unwrap());
+    }
+    assert!(refused.is_empty(), "{} were refused: {:?}", refused.len(), &refused[..refused.len().min(5)]);
+    Ok(())
+}
+
 // R-O34. Two shards that hold and commit little are merged into one by
 // themselves, the one on another server given to the server of the
 // other first, while rows are written to both: every answered row is

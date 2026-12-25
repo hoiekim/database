@@ -32,17 +32,13 @@ use database_protocol::schema::IndexKind;
 use database_protocol::shard::{inside, Map, Route, Split};
 use database_protocol::value::Type;
 
-use super::across::{asked_of_each, bare, read_of, reads_another_shard};
+use super::across::{asked_of_each, bare, read_of, reads_another_shard, TRIES};
 use super::*;
 use database_engine::engine::shard_name;
 use crate::shards::Sharded;
 
 /// How deep queries inside queries may each need steps of their own.
 const DEEPEST: u32 = 8;
-
-/// How many times a query is begun, where a shard moves, is split or is
-/// merged between two steps of it, or its server goes away.
-const TRIES: u32 = 8;
 
 // ------------------------------------------------- what names stand for
 
@@ -581,9 +577,10 @@ impl Session {
     }
 
     /// Answers what is asked, which only reads, by the database's map:
-    /// from its first step again where a shard went away or the map
-    /// changed before its last. No step's answer is kept from one try
-    /// to the next, so none is by another map than the rest.
+    /// from its first step again where a shard went away before its
+    /// last, and, as any request is, where the map changed (`across`).
+    /// No step's answer is kept from one try to the next, so none is by
+    /// another map than the rest.
     async fn until_the_map_holds(&self, known: &Arc<Sharded>, asked: Asked<'_>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let (mut known, mut tried) = (known.clone(), 0);
         loop {
@@ -593,10 +590,10 @@ impl Session {
             };
             tried += 1;
             match answer {
-                Err(e) if tried < TRIES && (went_away(&e) || e.code == ErrorCode::WrongShard) => {
+                Err(e) if tried < TRIES && went_away(&e) => {
                     tokio::time::sleep(Duration::from_millis(20 << tried.min(5))).await;
-                    // Shards may be split several times in a row: the
-                    // map is read anew for each try.
+                    // A shard split closes its connections: the map is
+                    // read anew for each try.
                     match self.known(true).await {
                         Ok(now) => known = now,
                         Err(e) if went_away(&e) => {}
