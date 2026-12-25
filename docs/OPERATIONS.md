@@ -1515,58 +1515,6 @@ Postgres does the same when its data checksums are on (the default from
 version 18): `pg_basebackup` stops with `checksum verification failed`.
 `DURABILITY.md` has both, run side by side.
 
-### When the archive lacks pages of a database
-
-In a cluster, a build up to 0.2.0 could leave pages of a database out of
-the archive: where so much was written while a checkpoint was giving the
-archive its log that some pages went to the data file early. The server
-that has the database reads it as ever for as long as it has the pages
-on its disk, which with no `DATABASE_PAGES_MB` it does. Whoever reads
-one from the archive gets `page 205 fails its checksum`. This build
-leaves none out.
-
-**To find out, and to put it right, ask for a base** of every database a
-server has, once it runs this build:
-
-```sh
-database base
-```
-
-Where every page is on the server, that gives the archive all of them,
-and nothing is missing from then on. Where the archive lacks a page that
-is not on the server either, as with `DATABASE_PAGES_MB` or after the
-database was taken up from the archive, the base is refused and the
-answer names the page. `database check` finds the same without writing,
-and either reads every page, from the archive where it is not here.
-
-**A database whose pages are nowhere is had back from its log**, which
-the archive has whole:
-
-```sh
-database checkpoint                               # the log up to now to the archive
-database recover shop --replace                   # the database, from an earlier base and the log
-```
-
-If the server does not start, since a commit in its log changes such a
-page, move the database's files out of the data directory and keep
-them: the server starts without it, and the second command restores it.
-What was committed after the archive was last given a log file is then
-in the `shop.wal-*` files set aside, and not in the database.
-
-If the database was taken up from the archive after the pages were left
-out of it, its own history begins without them. The one before has every
-row as of then; what was committed since is in the database as it is,
-where it can be read:
-
-```sh
-ls /archive/shop.<id>/ | grep from-               # from-0000000009-shop.<old id>: the history before
-database recover shop.<old id> --as shop_found    # every row, as of when it was taken up
-```
-
-That history stays in the archive until the newer one has a base, and
-`DATABASE_ARCHIVE_DAYS` after that. A base is refused for as long as the
-database uses a page that is missing.
-
 ### What to keep, and what it costs
 
 **The archive keeps a week, and no more**, unless told otherwise
