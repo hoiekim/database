@@ -625,6 +625,11 @@ pub struct Pages {
     /// what it was opened with listed them: all of them by `open`, none
     /// by a take-up, which looks for the ones it needs by name.
     pub logs: Vec<u64>,
+    /// The newest map of the columns kept of these pages (`columns.rs`):
+    /// the history it is in, the checkpoint it is of and its number; and
+    /// how many of `layers` are of later checkpoints than that.
+    columns: Option<(String, u64, u64)>,
+    since_columns: usize,
 }
 
 impl Pages {
@@ -711,16 +716,24 @@ impl Pages {
             Base(Result<(crate::archive::Base, Arc<dyn File>)>),
         }
         let mut jobs: Vec<Job<Opened>> = Vec::new();
+        let (mut columns, mut since_columns) = (None, 0);
         for (history, upto, listing, base) in &chain {
             let after = base.unwrap_or(0);
+            // A map from before the base says nothing of what the base
+            // holds in place of what the map was of.
+            let nearer = columns.is_some();
+            if !nearer {
+                columns = listing.columns.iter().filter_map(|file| crate::columns::parse_map(file)).filter(|(generation, _)| generation <= upto && *generation >= after).max().map(|(generation, n)| (history.clone(), generation, n));
+            }
             for named in widest(listing.layers.iter().copied().filter(|(_, to, _)| to <= upto && *to > after).collect()).into_iter().rev() {
+                since_columns += usize::from(!nearer && columns.as_ref().is_none_or(|(_, map, _)| named.1 > *map));
                 jobs.push(Box::new(move || Opened::Layer(archive.layer(history, named))));
             }
             if let Some(generation) = *base {
                 jobs.push(Box::new(move || Opened::Base(archive.base_opened(history, generation))));
             }
         }
-        let mut pages = Pages { layers: Vec::new(), base: None, generation: 0, time: 0, pages: 0, histories: Vec::new(), uptos: Vec::new(), logs };
+        let mut pages = Pages { layers: Vec::new(), base: None, generation: 0, time: 0, pages: 0, histories: Vec::new(), uptos: Vec::new(), logs, columns, since_columns };
         for opened in at_once(slow, jobs) {
             match opened {
                 Opened::Layer(layer) => pages.layers.push(layer?),
@@ -761,7 +774,7 @@ impl Pages {
     /// The pages of a base alone, for a test of what reads them.
     #[cfg(test)]
     pub(crate) fn of_base(base: Arc<dyn File>, pages: u32) -> Pages {
-        Pages { layers: Vec::new(), base: Some((base, pages)), generation: 1, time: 0, pages, histories: Vec::new(), uptos: Vec::new(), logs: Vec::new() }
+        Pages { layers: Vec::new(), base: Some((base, pages)), generation: 1, time: 0, pages, histories: Vec::new(), uptos: Vec::new(), logs: Vec::new(), columns: None, since_columns: 0 }
     }
 
     /// Reads a page. False, with `buf` left as it was, for a page that
@@ -790,8 +803,20 @@ impl Pages {
         self.layers.iter().map(|layer| layer.index.len()).sum()
     }
 
+    /// The newest map of the columns kept of these pages.
+    pub(crate) fn columns(&self) -> Option<(&str, u64, u64)> {
+        self.columns.as_ref().map(|(history, generation, n)| (history.as_str(), *generation, *n))
+    }
+
+    /// Whether a page may have been written after the checkpoint that
+    /// map is of: a layer that holds a later one has it.
+    pub(crate) fn written_since_columns(&self, page: PageId) -> bool {
+        self.layers[..self.since_columns].iter().any(|layer| layer.index.binary_search(&page).is_ok())
+    }
+
     /// Puts a layer this history has just written on top of the rest.
     pub fn add(&mut self, layer: Layer) {
+        self.since_columns += 1;
         (self.generation, self.time, self.pages) = (layer.to, layer.time, layer.pages);
         self.layers.insert(0, layer);
     }

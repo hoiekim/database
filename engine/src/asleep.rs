@@ -27,6 +27,7 @@ use database_protocol::value::Value;
 use crate::archive::{self, Archive};
 use crate::cache::PageCache;
 use crate::catalog::Catalog;
+use crate::columns::Columns;
 use crate::error::Result;
 use crate::eval::{Cost, Ctx, Read};
 use crate::eval::Scope;
@@ -41,7 +42,7 @@ use crate::vfs::File;
 /// here, in memory, and read back from here: the archive is not
 /// written.
 struct InPlace {
-    pages: Pages,
+    pages: Arc<Pages>,
     written: Mutex<HashMap<PageId, Vec<u8>>>,
 }
 
@@ -118,7 +119,7 @@ impl Asleep {
     /// Opens `history` in `archive` as of its newest checkpoint whose
     /// pages are there. `None` where it cannot be read so: the archive
     /// holds no pages of it, or its log holds commits after them.
-    pub fn open(archive: &Archive, history: &str) -> Result<Option<Asleep>> {
+    pub fn open(archive: &Arc<Archive>, history: &str) -> Result<Option<Asleep>> {
         let Some((_, uuid)) = archive::parse_history(history) else { return Ok(None) };
         let Some(pages) = Pages::open(archive, history, None)? else { return Ok(None) };
         // The log after those pages: any commit in it is in no page.
@@ -134,8 +135,11 @@ impl Asleep {
                 }
             }
         }
-        let file: Arc<dyn File> = Arc::new(InPlace { pages, written: Mutex::new(HashMap::new()) });
+        let pages = Arc::new(pages);
+        let file: Arc<dyn File> = Arc::new(InPlace { pages: pages.clone(), written: Mutex::new(HashMap::new()) });
         let (store, _, catalog, _) = Store::open(file, Arc::new(PageCache::new(CACHE_BYTES)), 0, Limits::default())?;
+        // The columns the archive keeps of it, if a scan asks for any.
+        store.keep_columns(Arc::new(Columns::asleep(pages, archive.clone())));
         Ok(Some(Asleep { store, catalog: Arc::new(Catalog::decode(&catalog)?) }))
     }
 

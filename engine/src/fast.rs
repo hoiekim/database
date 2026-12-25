@@ -46,7 +46,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use database_protocol::codec::{self, Reader};
@@ -55,10 +55,11 @@ use database_protocol::expr::{AggFunc, ArithOp, CmpOp, Expr};
 use database_protocol::query::{Access, Query};
 use database_protocol::value::{Type, Value};
 
-use crate::btree::{self, Cursor, Pages};
+use crate::btree::{self, Pages};
 use crate::catalog::Table;
+use crate::columns::{self, Columns, Form, Here, Segment, Serves, ROOM};
 use crate::error::{Error, Result};
-use crate::page::PageId;
+use crate::page::{put_varint, Page, PageId, HEADER};
 use crate::eval::{self, AggValues, Ctx, Scope, Way};
 use crate::exec::{self, Acc, Group};
 use crate::plan::{Choice, Tree};
@@ -215,6 +216,9 @@ struct Plan {
     /// one more than its place in `columns`.
     codes: Vec<u16>,
     columns: Vec<Column>,
+    /// The table's columns the query reads, ascending: `codes`, the
+    /// other way round.
+    reads: Vec<usize>,
     /// How rows are walked.
     ops: Vec<Op>,
     /// How many runs of a row's bytes its key is of: `Op::Key`.
@@ -283,7 +287,6 @@ impl Maker<'_> {
     /// group's key, or only for whether it is there. `None` if its type
     /// is not one this scan reads so.
     fn need(&mut self, i: usize, number: bool, key: bool) -> Option<usize> {
-        use codec::*;
         let ty = &self.table.cols[i].def.ty;
         if (number && !matches!(ty, Type::Bool | Type::Int | Type::Float | Type::Timestamp | Type::Date)) || (key && matches!(ty, Type::Float)) {
             return None;
@@ -301,17 +304,7 @@ impl Maker<'_> {
             return Some(at);
         }
         let column = &mut self.plan.columns[at];
-        column.tag = Some(match ty {
-            // Its two tags are its two values.
-            Type::Bool => TAG_TRUE,
-            Type::Int => TAG_INT,
-            Type::Float => TAG_FLOAT,
-            Type::Text => TAG_TEXT,
-            Type::Uuid => TAG_UUID,
-            Type::Timestamp => TAG_TIMESTAMP,
-            Type::Date => TAG_DATE,
-            _ => return None,
-        });
+        column.tag = Some(columns::tag_of(ty)?);
         column.key |= key;
         // A boolean has a tag for each of its values: one that is
         // grouped by is read as the number it is, to know its tag is
@@ -629,6 +622,7 @@ fn plan_of(table: &Table, alias: &str, params: &[Value], q: &Query, plain: &[&Ex
         ops.push(Op::Key(runs));
         runs += 1;
     }
+    plan.reads = (0..=last).filter(|i| plan.codes[*i] != 0).collect();
     plan.ops = ops;
     plan.runs = runs;
     plan.floats = floats;
@@ -1041,6 +1035,234 @@ impl Batch {
         *n += m;
         true
     }
+}
+
+/// A segment a run of rows is being read from: the columns the query
+/// reads of it, each with the block read last.
+struct Apart<'s> {
+    segment: &'s Segment,
+    columns: &'s [Arc<Here>],
+    held: &'s mut [Option<(usize, Page)>],
+}
+
+/// The part of a group's key that one column gives, for the rows being
+/// read.
+enum Part<'s> {
+    /// Which of these it is, as rows store them.
+    Of(Vec<u8>, &'s [Box<[u8]>]),
+    /// A whole number under this tag, or none where it is missing.
+    Number(u8, Vec<i64>, Vec<bool>),
+}
+
+impl Apart<'_> {
+    /// Shows `take` the bytes of the values of `m` rows from the
+    /// `from`th on, of the query's `n`th column: a block's at a time,
+    /// each with how many rows came before.
+    fn values(&mut self, n: usize, width: usize, first: usize, (from, m): (usize, usize), take: &mut dyn FnMut(usize, &[u8])) -> Result<()> {
+        let (per, mut done) = (ROOM / width, 0);
+        while done < m {
+            let (block, within) = (first + (from + done) / per, (from + done) % per);
+            let some = (per - within).min(m - done);
+            if self.held[n].as_ref().is_none_or(|(have, _)| *have != block) {
+                self.held[n] = Some((block, self.columns[n].block(block)?));
+            }
+            let page = &self.held[n].as_ref().expect("just read").1;
+            take(done, &page[HEADER + within * width..][..some * width]);
+            done += some;
+        }
+        Ok(())
+    }
+}
+
+impl Batch {
+    /// Takes from a segment's columns what `read` takes from rows: of
+    /// `m` rows from its `from`th on, for which there is room. An error,
+    /// with nothing taken that counts, where a column cannot be read.
+    fn read_apart(&mut self, apart: &mut Apart, from: usize, m: usize, plan: &Plan) -> Result<()> {
+        let base = self.n;
+        let rows = apart.segment.starts.last().copied().unwrap_or(0) as usize;
+        let segment = apart.segment;
+        let mut parts: Vec<Part> = Vec::new();
+        for (n, i) in plan.reads.iter().enumerate() {
+            let column = &plan.columns[usize::from(plan.codes[*i]) - 1];
+            let kept = segment.cols[*i].as_ref().expect("a column it serves");
+            let width = kept.form.width();
+            // Which are missing: a bit for each row, eight to a byte.
+            let mut missing = [false; BATCH];
+            let mut any = false;
+            if kept.nulls {
+                let first = kept.blocks(rows);
+                let mut at = 0;
+                let (byte, skip) = (from / 8, from % 8);
+                apart.values(n, 1, first, (byte, (skip + m).div_ceil(8)), &mut |_, bits| {
+                    for byte in bits {
+                        for bit in if at == 0 { skip } else { 0 }..8 {
+                            if at < m {
+                                missing[at] = byte & (1 << bit) != 0;
+                                any |= missing[at];
+                                at += 1;
+                            }
+                        }
+                    }
+                })?;
+            }
+            if any {
+                self.nulls[column.null * BATCH + base..][..m].copy_from_slice(&missing[..m]);
+                self.any[column.null] = true;
+            }
+            match column.keep {
+                Keep::Float(reg) => {
+                    let out = &mut self.regs[reg * BATCH + base..][..m];
+                    apart.values(n, width, 0, (from, m), &mut |done, raw| {
+                        let out = out[done..].iter_mut();
+                        match &kept.form {
+                            Form::F64 => out.zip(raw.chunks_exact(8)).for_each(|(out, x)| *out = f64::from_le_bytes(x.try_into().expect("eight bytes"))),
+                            Form::Cents => out.zip(raw.chunks_exact(4)).for_each(|(out, x)| *out = f64::from(i32::from_le_bytes(x.try_into().expect("four bytes"))) / 100.0),
+                            Form::DictF(distinct) => {
+                                // Every number a byte can be has a place.
+                                let mut of = [0.0; 256];
+                                of[..distinct.len()].copy_from_slice(distinct);
+                                out.zip(raw).for_each(|(out, code)| *out = of[usize::from(*code)]);
+                            }
+                            _ => unreachable!("floats it serves"),
+                        }
+                    })?;
+                }
+                Keep::Int(slot) => {
+                    let out = &mut self.ints[slot * BATCH + base..][..m];
+                    apart.values(n, width, 0, (from, m), &mut |done, raw| numbers(&kept.form, raw, &mut out[done..]))?;
+                }
+                Keep::Flag => {}
+            }
+            if column.key {
+                parts.push(match &kept.form {
+                    Form::Dict(distinct) => {
+                        let mut codes = vec![0u8; m];
+                        apart.values(n, width, 0, (from, m), &mut |done, raw| codes[done..done + raw.len()].copy_from_slice(raw))?;
+                        // One that lies in no segment made: the bytes
+                        // are not what was written.
+                        if codes.iter().any(|code| usize::from(*code) >= distinct.len()) {
+                            return Err(Error::corrupt("a column names a value it does not have"));
+                        }
+                        Part::Of(codes, distinct)
+                    }
+                    form => {
+                        let mut values = vec![0i64; m];
+                        apart.values(n, width, 0, (from, m), &mut |done, raw| numbers(form, raw, &mut values[done..]))?;
+                        Part::Number(kept.tag, values, missing[..m].to_vec())
+                    }
+                });
+            }
+        }
+        self.keys(&parts, base, m);
+        self.n += m;
+        columns::ROWS.fetch_add(m as u64, Relaxed);
+        Ok(())
+    }
+
+    /// Each row's key, of its parts: the bytes `read` finds in the row.
+    fn keys(&mut self, parts: &[Part], base: usize, m: usize) {
+        if parts.is_empty() {
+            return;
+        }
+        let longest = |part: &Part| match part {
+            Part::Of(_, distinct) => distinct.iter().map(|text| text.len()).max().unwrap_or(0),
+            Part::Number(..) => WORD + 1,
+        };
+        let (words, lens) = (&mut self.words[base..][..m], &mut self.lens[base..][..m]);
+        // Texts of a few bytes: each is a number, and the key is those
+        // one after another, as nearly every key is.
+        if parts.iter().map(longest).sum::<usize>() <= WORD {
+            for (n, part) in parts.iter().enumerate() {
+                let Part::Of(codes, distinct) = part else { unreachable!("a number is longer than that") };
+                let mut of = [(0u128, 0u32); 256];
+                for (of, text) in of.iter_mut().zip(*distinct) {
+                    let mut word = [0u8; WORD];
+                    word[..text.len()].copy_from_slice(text);
+                    *of = (u128::from_le_bytes(word), text.len() as u32);
+                }
+                let rows = words.iter_mut().zip(lens.iter_mut()).zip(codes);
+                if n == 0 {
+                    rows.for_each(|((word, len), code)| (*word, *len) = of[usize::from(*code)]);
+                } else {
+                    rows.for_each(|((word, len), code)| {
+                        let (text, more) = of[usize::from(*code)];
+                        // One of no bytes, after sixteen, moves nothing.
+                        *word |= text.checked_shl(*len * 8).unwrap_or(0);
+                        *len += more;
+                    });
+                }
+            }
+            return;
+        }
+        let mut key = Vec::new();
+        for (i, (word, len)) in words.iter_mut().zip(lens).enumerate() {
+            key.clear();
+            for part in parts {
+                match part {
+                    Part::Of(codes, distinct) => key.extend_from_slice(&distinct[usize::from(codes[i])]),
+                    Part::Number(_, _, missing) if missing[i] => key.push(codec::TAG_NULL),
+                    Part::Number(codec::TAG_TRUE, values, _) => key.push(if values[i] != 0 { codec::TAG_TRUE } else { codec::TAG_FALSE }),
+                    Part::Number(tag, values, _) => {
+                        key.push(*tag);
+                        put_varint(&mut key, ((values[i] << 1) ^ (values[i] >> 63)) as u64);
+                    }
+                }
+            }
+            if key.len() <= WORD {
+                let mut bytes = [0u8; WORD];
+                bytes[..key.len()].copy_from_slice(&key);
+                (*word, *len) = (u128::from_le_bytes(bytes), key.len() as u32);
+            } else {
+                let start = self.long.len();
+                self.long.extend_from_slice(&key);
+                (*word, *len) = (start as u128 | (self.long.len() as u128) << 64, LONG);
+            }
+        }
+    }
+}
+
+/// Whole numbers of a form, as they lie in a block, made what they are.
+fn numbers(form: &Form, raw: &[u8], out: &mut [i64]) {
+    let out = out.iter_mut();
+    match form {
+        Form::Int(1, least) => out.zip(raw).for_each(|(out, x)| *out = least + i64::from(*x)),
+        Form::Int(2, least) => out.zip(raw.chunks_exact(2)).for_each(|(out, x)| *out = least + i64::from(u16::from_le_bytes([x[0], x[1]]))),
+        Form::Int(_, least) => out.zip(raw.chunks_exact(4)).for_each(|(out, x)| *out = least + i64::from(u32::from_le_bytes([x[0], x[1], x[2], x[3]]))),
+        Form::I64 => out.zip(raw.chunks_exact(8)).for_each(|(out, x)| *out = i64::from_le_bytes(x.try_into().expect("eight bytes"))),
+        _ => unreachable!("numbers it serves"),
+    }
+}
+
+/// How a segment serves a query.
+fn serves(segment: &Segment, plan: &Plan) -> Serves {
+    let mut serves = Serves::Yes;
+    for i in &plan.reads {
+        let column = &plan.columns[usize::from(plan.codes[*i]) - 1];
+        let Some(Some(kept)) = segment.cols.get(*i) else {
+            // Another column may be one it will never serve.
+            serves = Serves::Lacks;
+            continue;
+        };
+        let read = match (column.tag, &kept.form) {
+            (_, Form::Absent) => false,
+            // Whether it is there is all the query asks.
+            (None, _) => true,
+            (Some(tag), form) => {
+                tag == kept.tag
+                    && match form {
+                        Form::F64 | Form::Cents | Form::DictF(_) => matches!(column.keep, Keep::Float(_)),
+                        Form::Int(..) | Form::I64 => !matches!(column.keep, Keep::Float(_)),
+                        Form::Dict(_) => column.keep == Keep::Flag,
+                        Form::Flags | Form::Absent => false,
+                    }
+            }
+        };
+        if !read {
+            return Serves::No;
+        }
+    }
+    serves
 }
 
 /// What a comparison comes to for each way two values can lie.
@@ -1516,37 +1738,186 @@ fn runs_of(spans: Vec<Run>, cut: &[Vec<u8>]) -> Vec<Run> {
     runs
 }
 
-/// Reads the rows of one run into `batch`, and works each full batch
-/// out into `groups`. False if it came to a row this scan does not
-/// read as the executor would.
-#[allow(clippy::too_many_arguments)]
-fn read_run<P: Pages + ?Sized>(pages: &P, root: PageId, plan: &Plan, run: &Run, batch: &mut Batch, groups: &mut Groups, rows: &mut u64, deadline: Option<Instant>) -> Result<bool> {
-    let mut leaf = Vec::new();
-    let mut cursor = Cursor::new(pages, root);
-    match &run.0 {
-        Some(start) => cursor.seek(start)?,
-        None => cursor.first()?,
+/// What a scan reads its rows with, beside its plan.
+struct Reading<'r> {
+    /// Whether it reads several runs of a table that was cut.
+    in_runs: bool,
+    plan: &'r Plan,
+    deadline: Option<Instant>,
+    /// The leaves it has read, and how many of them it found due to be
+    /// made columns of.
+    leaves: AtomicUsize,
+    due: AtomicUsize,
+}
+
+/// What one thread has come to of the rows it reads.
+struct Sums<'s> {
+    batch: &'s mut Batch,
+    groups: &'s mut Groups,
+    rows: u64,
+}
+
+impl Sums<'_> {
+    /// Counts rows put into the batch, and works a full one out.
+    fn took(&mut self, reading: &Reading, rows: usize) -> Result<()> {
+        self.rows += rows as u64;
+        if self.batch.n == BATCH {
+            take(reading.plan, self.batch, self.groups)?;
+            if reading.deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                return Err(Error::db(ErrorCode::Timeout, "the statement ran past its deadline"));
+            }
+        }
+        Ok(())
     }
-    while let Some(page) = cursor.rest_of_leaf(run.1.as_deref(), &mut leaf)? {
-        // A leaf's rows, as many at a time as there is room for.
-        let mut left = &leaf[..];
+
+    /// Reads a leaf's rows, as many at a time as there is room for.
+    /// `ahead` is the leaf read next: it is asked for as the first rows
+    /// of this are read. False for a row this scan does not read.
+    fn rows(&mut self, reading: &Reading, page: &[u8], rows: &[(u32, u32)], ahead: Option<&[u8]>) -> Result<bool> {
+        let (mut left, mut ahead) = (rows, ahead);
         while !left.is_empty() {
-            let (now, later) = left.split_at(left.len().min(BATCH - batch.n));
-            // The next leaf is asked for as the first rows of this are read.
-            let ahead = if now.as_ptr() == leaf.as_ptr() { cursor.ahead() } else { None };
-            if !batch.read(&page, now, plan, ahead) {
+            let (now, later) = left.split_at(left.len().min(BATCH - self.batch.n));
+            if !self.batch.read(page, now, reading.plan, ahead.take()) {
                 return Ok(false);
             }
-            *rows += now.len() as u64;
-            if batch.n == BATCH {
-                take(plan, batch, groups)?;
-                if deadline.is_some_and(|deadline| Instant::now() > deadline) {
-                    return Err(Error::db(ErrorCode::Timeout, "the statement ran past its deadline"));
-                }
-            }
+            self.took(reading, now.len())?;
             left = later;
         }
+        Ok(true)
     }
+}
+
+/// Rows of a segment that lie side by side, not read yet.
+struct Span {
+    segment: Arc<Segment>,
+    /// The last of its leaves that is among them.
+    leaf: usize,
+    serves: Serves,
+    from: usize,
+    to: usize,
+}
+
+/// The columns a query reads of the segment read last, and the blocks
+/// of them.
+#[derive(Default)]
+struct Held {
+    of: Option<Arc<Segment>>,
+    columns: Vec<Arc<Here>>,
+    blocks: Vec<Option<(usize, Page)>>,
+}
+
+/// Reads the rows of a span from the segment's columns; or, from where
+/// one of them cannot be read, as rows of the leaves.
+fn read_span<P: Pages + ?Sized>(pages: &P, kept: &Columns, reading: &Reading, span: &mut Span, held: &mut Held, sums: &mut Sums) -> Result<bool> {
+    let plan = reading.plan;
+    while span.from < span.to {
+        let m = (span.to - span.from).min(BATCH - sums.batch.n);
+        let read = (|| {
+            if !held.of.as_ref().is_some_and(|of| Arc::ptr_eq(of, &span.segment)) {
+                *held = Held { of: Some(span.segment.clone()), columns: kept.bring(&span.segment, &plan.reads)?, blocks: vec![None; plan.reads.len()] };
+            }
+            sums.batch.read_apart(&mut Apart { segment: &span.segment, columns: &held.columns, held: &mut held.blocks }, span.from, m, plan)
+        })();
+        if let Err(why) = read {
+            *held = Held::default();
+            kept.failed(&span.segment, &why);
+            return read_span_as_rows(pages, reading, span, sums);
+        }
+        span.from += m;
+        sums.took(reading, m)?;
+    }
+    Ok(true)
+}
+
+fn read_span_as_rows<P: Pages + ?Sized>(pages: &P, reading: &Reading, span: &mut Span, sums: &mut Sums) -> Result<bool> {
+    let mut rows = Vec::new();
+    while span.from < span.to {
+        let leaf = span.segment.starts.partition_point(|start| *start as usize <= span.from) - 1;
+        let page = pages.page_once(span.segment.leaves[leaf])?;
+        btree::entries(&page, None, None, &mut rows)?;
+        let read = span.from - span.segment.starts[leaf] as usize;
+        if !sums.rows(reading, &page, &rows[read.min(rows.len())..], None)? {
+            return Ok(false);
+        }
+        span.from = span.segment.starts[leaf + 1] as usize;
+    }
+    Ok(true)
+}
+
+/// Reads the rows of one run of the table's keys: of each leaf from the
+/// columns kept apart of it, where they are and serve the query, and
+/// else as they lie in the leaf. False if it came to a row this scan
+/// does not read as the executor would.
+fn read_run<P: Pages + ?Sized>(pages: &P, root: PageId, reading: &Reading, run: &Run, sums: &mut Sums) -> Result<bool> {
+    let (start, end) = (run.0.as_deref(), run.1.as_deref());
+    let btree::Leaves { ids, first } = btree::leaves(pages, root, start, end)?;
+    // Of a few leaves, read again and again perhaps by requests that
+    // each want a row or two of them, no columns are sought.
+    let kept = pages.columns().filter(|kept| (reading.in_runs || ids.len() >= columns::WORTH) && kept.ready());
+    let (mut span, mut held): (Option<Span>, Held) = (None, Held::default());
+    let mut rows = Vec::new();
+    // A leaf had already: the first, and then the one after the leaf
+    // being read.
+    let mut had = first.map(|page| (0, page));
+    let mut due = 0;
+    for (n, (id, others)) in ids.iter().enumerate() {
+        let mut lacks = false;
+        if let Some(kept) = kept.filter(|_| !others) {
+            let last = span.as_ref().map(|span| (&span.segment, span.leaf));
+            if let Some((segment, leaf)) = kept.find(*id, last) {
+                // Where the span before ends, or a span of its own.
+                let goes_on = span.as_mut().filter(|span| Arc::ptr_eq(&span.segment, &segment) && span.to == segment.starts[leaf] as usize && span.serves == Serves::Yes);
+                if let Some(span) = goes_on {
+                    (span.leaf, span.to) = (leaf, segment.starts[leaf + 1] as usize);
+                    continue;
+                }
+                let serves = match &span {
+                    Some(before) if Arc::ptr_eq(&before.segment, &segment) => before.serves,
+                    _ => serves(&segment, reading.plan),
+                };
+                lacks = serves == Serves::Lacks;
+                if let Some(before) = span.as_mut().filter(|span| span.serves == Serves::Yes) {
+                    if !read_span(pages, kept, reading, before, &mut held, sums)? {
+                        return Ok(false);
+                    }
+                }
+                let (from, to) = (segment.starts[leaf] as usize, segment.starts[leaf + 1] as usize);
+                span = Some(Span { segment, leaf, serves, from, to });
+                if serves == Serves::Yes {
+                    continue;
+                }
+            }
+        }
+        // The rows of the leaves before this one come before its own.
+        if let (Some(kept), Some(before)) = (kept, span.as_mut().filter(|span| span.serves == Serves::Yes)) {
+            if !read_span(pages, kept, reading, before, &mut held, sums)? {
+                return Ok(false);
+            }
+        }
+        if let Some(kept) = kept {
+            due += usize::from(lacks || kept.note(*id));
+        }
+        let page = match had.take() {
+            Some((of, page)) if of == n => page,
+            _ => pages.page_once(*id)?,
+        };
+        // The leaf after this one, unless its columns are read: a leaf
+        // is some hundred lines of memory that nothing has touched
+        // lately, asked for while this one is read. One that cannot be
+        // had is read, and fails, in its turn.
+        had = ids.get(n + 1).filter(|(next, _)| !kept.is_some_and(|kept| kept.holds(*next))).and_then(|(next, _)| Some((n + 1, pages.page_once(*next).ok()?)));
+        btree::entries(&page, start.filter(|_| *others), end.filter(|_| *others), &mut rows)?;
+        if !sums.rows(reading, &page, &rows, had.as_ref().map(|(_, page)| &page[..]))? {
+            return Ok(false);
+        }
+    }
+    if let (Some(kept), Some(last)) = (kept, span.as_mut().filter(|span| span.serves == Serves::Yes)) {
+        if !read_span(pages, kept, reading, last, &mut held, sums)? {
+            return Ok(false);
+        }
+    }
+    reading.leaves.fetch_add(ids.len(), Relaxed);
+    reading.due.fetch_add(due, Relaxed);
     Ok(true)
 }
 
@@ -1555,8 +1926,9 @@ fn read_run<P: Pages + ?Sized>(pages: &P, root: PageId, plan: &Plan, run: &Run, 
 /// groups together in the runs' order. `None` if a run came to a row
 /// this scan does not read, or the runs to a sum of integers that may
 /// have passed the greatest: the executor then says which.
-fn read_runs(pages: &(dyn Pages + Sync), root: PageId, plan: &Plan, runs: &[Run], threads: usize, deadline: Option<Instant>) -> Result<Option<(Groups, u64)>> {
+fn read_runs(pages: &(dyn Pages + Sync), root: PageId, reading: &Reading, runs: &[Run], threads: usize) -> Result<Option<(Groups, u64)>> {
     type Read = Result<Option<(Groups, u64)>>;
+    let plan = reading.plan;
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
     let done: Vec<Mutex<Option<Read>>> = runs.iter().map(|_| Mutex::new(None)).collect();
     let work = |helper: bool| {
@@ -1570,8 +1942,10 @@ fn read_runs(pages: &(dyn Pages + Sync), root: PageId, plan: &Plan, runs: &[Run]
             if n >= runs.len() || stop.load(Relaxed) {
                 return;
             }
-            let (mut groups, mut rows) = (Groups::new(plan, true), 0);
-            let read = read_run(pages, root, plan, &runs[n], &mut batch, &mut groups, &mut rows, deadline).and_then(|whole| {
+            let mut groups = Groups::new(plan, true);
+            let mut sums = Sums { batch: &mut batch, groups: &mut groups, rows: 0 };
+            let read = read_run(pages, root, reading, &runs[n], &mut sums).and_then(|whole| {
+                let rows = sums.rows;
                 take(plan, &mut batch, &mut groups)?;
                 Ok(whole.then_some((groups, rows)))
             });
@@ -1610,7 +1984,7 @@ fn read_runs(pages: &(dyn Pages + Sync), root: PageId, plan: &Plan, runs: &[Run]
 
 /// Has this thread wait behind the others where they would run: on
 /// Linux, where that is a thread's own to ask.
-fn lower() {
+pub(crate) fn lower() {
     #[cfg(target_os = "linux")]
     {
         extern "C" {
@@ -1676,29 +2050,35 @@ pub(crate) fn groups(ctx: &Ctx, q: &Query, table: &Table, alias: &str, chosen: O
         None => Vec::new(),
     };
     let runs = runs_of(spans, &cut);
+    let reading = Reading { in_runs: ctx.pages.shared().is_some() && runs.len() > 1, plan: &plan, deadline: ctx.deadline, leaves: AtomicUsize::new(0), due: AtomicUsize::new(0) };
     let (groups, rows) = match ctx.pages.shared() {
         Some(pages) if runs.len() > 1 => {
             let threads = match THREADS.load(Relaxed) {
                 0 => std::thread::available_parallelism().map_or(1, usize::from),
                 set => set,
             };
-            let Some(read) = read_runs(pages, table.root, &plan, &runs, threads.min(runs.len()), ctx.deadline)? else { return Ok(None) };
+            let Some(read) = read_runs(pages, table.root, &reading, &runs, threads.min(runs.len()))? else { return Ok(None) };
             ANSWERED_IN_RUNS.fetch_add(1, Relaxed);
             read
         }
         // As the executor reads them, a row after another: one batch
         // and one list of groups, through every run.
         _ => {
-            let (mut batch, mut groups, mut rows) = (Batch::new(&plan), Groups::new(&plan, false), 0);
+            let (mut batch, mut groups) = (Batch::new(&plan), Groups::new(&plan, false));
+            let mut sums = Sums { batch: &mut batch, groups: &mut groups, rows: 0 };
             for run in &runs {
-                if !read_run(ctx.pages, table.root, &plan, run, &mut batch, &mut groups, &mut rows, ctx.deadline)? {
+                if !read_run(ctx.pages, table.root, &reading, run, &mut sums)? {
                     return Ok(None);
                 }
             }
+            let rows = sums.rows;
             take(&plan, &mut batch, &mut groups)?;
             (groups, rows)
         }
     };
+    if let Some(kept) = ctx.pages.columns() {
+        kept.scanned(table.id, &plan.reads, reading.leaves.into_inner(), reading.due.into_inner());
+    }
     // What each group selects beside its aggregates: of its key, or
     // given with the query. The executor works the latter out as it
     // comes to a group's first row, and says what is wrong with one

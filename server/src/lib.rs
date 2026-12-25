@@ -245,6 +245,11 @@ pub struct ClusterConfig {
     /// next asked for. Zero: all of them.
     #[cfg(feature = "cluster")]
     pub pages: u64,
+    /// Whether the columns that queries over whole tables read are kept
+    /// a second time, apart from the rows, on this server's disk and in
+    /// the archive.
+    #[cfg(feature = "cluster")]
+    pub columns: bool,
     /// How long a server that keeps a copy of a database's log hears
     /// nothing from the server that has the database before it asks the
     /// other copies to let it take the database over.
@@ -315,6 +320,8 @@ impl ClusterConfig {
             settle_after: Duration::from_secs(10),
             #[cfg(feature = "cluster")]
             pages: 0,
+            #[cfg(feature = "cluster")]
+            columns: true,
             #[cfg(feature = "cluster")]
             lead_after: Duration::from_secs(3),
             #[cfg(feature = "cluster")]
@@ -419,6 +426,7 @@ impl State {
         #[cfg(feature = "cluster")]
         if let Some(cluster) = &config.cluster {
             options.db.layers = Some(Arc::new(database_engine::cached::Budget::new(cluster.pages)));
+            options.db.columns = cluster.columns;
         }
         if let Some(archive) = &config.archive {
             refuse_objects(archive, "DATABASE_ARCHIVE")?;
