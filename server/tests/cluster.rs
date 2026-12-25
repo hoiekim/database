@@ -2348,6 +2348,9 @@ fn database_protocol_shard_of(bits: &[u8], id: i64) -> u32 {
 // (`Unavailable`, while a shard is taken up, is asked again by the client.)
 #[tokio::test(flavor = "multi_thread")]
 async fn statements_for_every_shard_are_answered_while_shards_are_split_many_times_in_a_row() -> DbResult<()> {
+    // Asked and written to without a pause: not beside a test of
+    // placement's timing.
+    let _alone = LOAD.write().await;
     let shared = Shared::new();
     let _nodes = [shared.node(Duration::from_secs(600)).await, shared.node(Duration::from_secs(600)).await];
     let router = shared.router().await;
