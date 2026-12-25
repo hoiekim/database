@@ -452,12 +452,10 @@ impl Drop for Answering<'_> {
 /// what counts them as being read until it is dropped: none of them is
 /// let go of for being idle, and the file of one that is let go of is not
 /// written again under its reader. Of all, only those still here once
-/// they are counted.
+/// they are counted: whoever reads them reads these, and does not list
+/// them again, since one that came meanwhile is not counted.
 #[cfg(feature = "cluster")]
 fn read_whole(state: &Arc<State>, names: Vec<String>) -> (Vec<String>, Option<crate::cluster::Reading>) {
-    if state.cluster.is_none() {
-        return (names, None);
-    }
     let all = names.is_empty();
     let mut names = if all { state.engine.names() } else { names };
     let reading = crate::cluster::Cluster::reading(state, &names);
@@ -2514,7 +2512,14 @@ impl Session {
             }
             Admin::Check => {
                 #[cfg(feature = "cluster")]
-                let _reading = self.database.is_none().then(|| read_whole(&state, Vec::new()));
+                let (targets, _reading) = match &self.database {
+                    Some(_) => (self.targets()?, None),
+                    None => {
+                        let (names, reading) = read_whole(&state, Vec::new());
+                        (names.iter().map(|name| state.engine.database(name).map_err(|e| e.into_db())).collect::<DbResult<Vec<_>>>()?, reading)
+                    }
+                };
+                #[cfg(not(feature = "cluster"))]
                 let targets = self.targets()?;
                 let report = in_place(move || targets.iter().map(|db| db.check()).collect::<Result<String, _>>()).map_err(|e| e.into_db())?;
                 Ok(vec![Response::Text(report)])
@@ -2718,6 +2723,9 @@ impl Session {
             let _reading = reading;
             let mut sink = ChunkWriter { out, buffer: Vec::new() };
             let note = |name: &str| state.access.lock().unwrap().note(name);
+            #[cfg(feature = "cluster")]
+            dump::dump_named(&state.engine, &names, &note, &mut sink).map_err(|e| e.into_db())?;
+            #[cfg(not(feature = "cluster"))]
             dump::dump(&state.engine, &names, &note, &mut sink).map_err(|e| e.into_db())?;
             sink.flush().map_err(|e| DbError::new(ErrorCode::Connection, e.to_string()))
         });

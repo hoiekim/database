@@ -65,10 +65,17 @@ fn record(out: &mut dyn Write, kind: u8, payload: &[u8]) -> Result<()> {
 /// named, and returns how many rows went. `note` gives the bytes to keep
 /// with each database's name.
 pub fn dump(engine: &Engine, names: &[String], note: &dyn Fn(&str) -> Vec<u8>, out: &mut dyn Write) -> Result<u64> {
-    let names = if names.is_empty() { engine.names() } else { names.to_vec() };
+    match names.is_empty() {
+        true => dump_named(engine, &engine.names(), note, out),
+        false => dump_named(engine, names, note, out),
+    }
+}
+
+/// `dump`, of the databases named and no other: of none, where none is.
+pub fn dump_named(engine: &Engine, names: &[String], note: &dyn Fn(&str) -> Vec<u8>, out: &mut dyn Write) -> Result<u64> {
     out.write_all(MAGIC)?;
     let mut total = 0;
-    for name in &names {
+    for name in names {
         total += dump_database(&engine.database(name)?, &note(name), out)?;
     }
     let mut end = Encoder::new();

@@ -647,6 +647,24 @@ fn readers_keep_their_version_while_writers_go_on() {
     verify(&db, &model);
 }
 
+// R-O11. Whoever has counted the databases it is to dump, and found
+// none, dumps none: not those that came since.
+#[test]
+fn a_dump_of_no_database_named_holds_none_where_a_dump_of_all_holds_each() {
+    let engine = open(&MemVfs::new());
+    create(&engine);
+    let held = |dump: &[u8]| {
+        let other = open(&MemVfs::new());
+        let mut restore = hoie_database_engine::dump::Restore::new(&other, false);
+        restore.feed(dump).unwrap();
+        restore.finish().unwrap().len()
+    };
+    let (mut named, mut all) = (Vec::new(), Vec::new());
+    hoie_database_engine::dump::dump_named(&engine, &[], &|_| Vec::new(), &mut named).unwrap();
+    hoie_database_engine::dump::dump(&engine, &[], &|_| Vec::new(), &mut all).unwrap();
+    assert_eq!((held(&named), held(&all)), (0, 1));
+}
+
 #[test]
 fn a_dump_restores_to_the_same_rows() {
     let vfs = MemVfs::new();
