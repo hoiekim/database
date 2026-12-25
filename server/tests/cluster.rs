@@ -1879,6 +1879,29 @@ async fn a_sharded_database_is_made_of_shards_that_are_databases() -> DbResult<(
     Ok(())
 }
 
+// R-O17, R-O21. A sharded database whose making takes longer than its
+// servers leave a database that nobody asks for: each part is let go of
+// by whoever makes it, and not by the watch for idle databases as well.
+// The watch looks a millisecond after a part is the cluster's, which is
+// while the parts after it are still being noted. The servers keep the
+// files of what the watch lets go of, and a part let go of by its maker
+// is kept by none, so that the parts are spread over the servers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sharded_database_that_takes_longer_to_make_than_one_may_sit_idle_is_made() -> DbResult<()> {
+    const SHARDS: u32 = 16;
+    let shared = Shared::keeping(64 << 20);
+    let _node = shared.node(Duration::from_millis(1)).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, SHARDS).await?;
+    for part in (0..SHARDS).map(|n| format!("shop--{n}")).chain(["shop--order".to_string()]) {
+        let record = catalog.read(&part).unwrap().unwrap_or_else(|| panic!("{part} has no record"));
+        assert!(!record.loaded && !record.history.is_empty(), "{part} is in the archive");
+        assert_eq!((record.node.as_str(), record.last.as_str()), ("", ""), "{part} is no server's, and no server has its file");
+    }
+    Ok(())
+}
+
 fn orders() -> TableDef {
     TableDef::new("orders")
         .column(ColumnDef::new("customer", Type::Int))

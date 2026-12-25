@@ -2617,7 +2617,7 @@ impl Session {
                     return Err(DbError::invalid("a sharded database is made in a cluster: this server was started without DATABASE_CLUSTER"));
                 }
                 database_engine::engine::check_database_name(&name).map_err(|e| e.into_db())?;
-                let made = in_place(move || crate::cluster::create_sharded(&state, &name, &password, shards))?;
+                let made = Box::pin(crate::cluster::create_sharded(&state, &name, &password, shards)).await?;
                 if !made && !if_not_exists {
                     return Err(DbError::new(ErrorCode::AlreadyExists, "a database of that name exists"));
                 }

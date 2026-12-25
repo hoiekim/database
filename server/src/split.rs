@@ -286,6 +286,8 @@ pub(crate) async fn make(state: &Arc<State>, name: &str, tables: Vec<(String, Ve
     let cluster = state.cluster.as_ref().expect("a server of a cluster");
     {
         let _turn = cluster.turn(name).await;
+        // And the order's, which is made here too, and let go.
+        let _order = cluster.turn(&order_name(name)).await;
         let (work, name) = (state.clone(), name.to_string());
         cluster::blocking(move || make_here(&work, &name, &tables)).await??;
     }
