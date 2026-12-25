@@ -2171,6 +2171,16 @@ impl Drop for Stopping {
     }
 }
 
+/// Has sharded database `name`, of `from` shards, split until it has
+/// `to`, one split to a request: however long all of them take, each is
+/// answered in the time a client waits for one.
+async fn split_one_by_one(administrator: &Client, name: &str, from: u32, to: u32) -> DbResult<()> {
+    for shards in from + 1..=to {
+        administrator.admin().shard_database(name, shards, &[]).await?;
+    }
+    Ok(())
+}
+
 fn notes() -> TableDef {
     TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"])
 }
@@ -2367,7 +2377,7 @@ async fn statements_for_every_shard_are_answered_while_shards_are_split_many_tim
             })
         })
         .collect();
-    let split = admin(&router).await.admin().shard_database("shop", 32, &[]).await;
+    let split = split_one_by_one(&admin(&router).await, "shop", 2, 32).await;
     stop.store(true, Ordering::Relaxed);
     split?;
     let mut refused = Vec::new();
@@ -3675,7 +3685,7 @@ async fn a_query_in_steps_answers_the_same_while_its_shards_are_split() -> DbRes
     let shop = five_hundred_orders(&router, 2).await?;
     let splitting = tokio::spawn({
         let administrator = admin(&router).await;
-        async move { administrator.admin().shard_database("shop", 16, &[]).await }
+        async move { split_one_by_one(&administrator, "shop", 2, 16).await }
     });
     steps_answer_the_same_until(&shop, "split", || splitting.is_finished()).await?;
     splitting.await.expect("it ran")?;
