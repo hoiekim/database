@@ -1466,6 +1466,141 @@ async fn what_a_takeover_costs() -> DbResult<()> {
     Ok(())
 }
 
+/// Writes to a database all the while until `stop`, about `pace(n)`
+/// apart after its `n`th row, and makes up for no stall.
+fn writing_at(db: Client, table: &'static str, ids: impl Fn(i64) -> i64 + Send + 'static, pace: impl Fn(i64) -> Duration + Send + 'static, stop: &Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
+    let stop = stop.clone();
+    tokio::spawn(async move {
+        let mut n = 0;
+        while !stop.load(Ordering::Relaxed) {
+            n += 1;
+            // Refused while the database changes servers.
+            let _ = db.insert(Insert::into(table).set("id", ids(n))).await;
+            tokio::time::sleep(pace(n)).await;
+        }
+    })
+}
+
+// R-O27. Two shards that are asked the same, and are all there is to do
+// in a cluster of four servers, go to a server each: each is asked twice
+// what the servers are on average.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_busy_shards_among_four_servers_go_to_a_server_each() -> DbResult<()> {
+    // Beside other tests, for the minute it takes: it writes little, and
+    // what it checks is no matter of how fast that is.
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_millis(250);
+    shared.worth_balancing = 20;
+    shared.sync = false;
+    let first = shared.node(Duration::ZERO).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(events(), ["id"]).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stopping = Stopping(stop.clone());
+    let writing: Vec<_> = (0..2)
+        .map(|shard| {
+            let ids: Vec<i64> = (1..1_000_000i64).filter(|id| hoie_database::shard_of(&[Value::Int(*id)], 2) == shard).take(100_000).collect();
+            writing_at(shop.clone(), "events", move |n| ids[n as usize], |_| Duration::from_millis(25), &stop)
+        })
+        .collect();
+    let places = || [0, 1].map(|n| catalog.read(&format!("shop--{n}")).unwrap().filter(|record| record.loaded).map(|record| record.node));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(places(), [Some(at(&first)), Some(at(&first))]);
+    let _others = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    // The first server was given the shards as they were made, and keeps
+    // what it was given for a minute.
+    let began = std::time::Instant::now();
+    let spread = loop {
+        if let [Some(one), Some(two)] = places() {
+            if one != two {
+                break places();
+            }
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "two minutes after three servers were added, the shards are at {:?}, and the servers say they answer {:?}", places(), catalog.rates().unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // And stay there: nothing is better than one each.
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(places(), spread);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    Ok(())
+}
+
+// R-O27. Six databases among four servers, each written to faster and
+// slower by turns: they are spread, two or fewer to a server, and then
+// stay, but for what the change of one second to the next still moves.
+#[tokio::test(flavor = "multi_thread")]
+async fn databases_asked_more_and_less_by_turns_are_spread_and_stay() -> DbResult<()> {
+    let _measuring = LOAD.write().await;
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_millis(500);
+    shared.worth_balancing = 20;
+    let first = shared.node(Duration::ZERO).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let administrator = admin(&router).await;
+    let names = ["one", "two", "three", "four", "five", "six"];
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stopping = Stopping(stop.clone());
+    let mut writing = Vec::new();
+    for (turn, name) in names.into_iter().enumerate() {
+        administrator.admin().create_database(name, PASSWORD).await?;
+        let db = Client::connect_url(&url(&router, name)).await?;
+        db.create_table(events()).await?;
+        // Some 40 rows a second, and a tenth more or less by turns of a
+        // second or so, which no two databases take together.
+        let pace = move |n: i64| Duration::from_millis(if (n / 40 + turn as i64) % 3 == 0 { 22 } else { 27 });
+        writing.push(writing_at(db, "events", |n| n, pace, &stop));
+    }
+    let others = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let nodes: Vec<String> = std::iter::once(&first).chain(&others).map(at).collect();
+    let places = || names.map(|name| catalog.read(name).unwrap().filter(|record| record.loaded).map(|record| record.node));
+    let spread = || {
+        let places = places();
+        let have: Vec<usize> = nodes.iter().map(|node| places.iter().filter(|place| place.as_ref() == Some(node)).count()).collect();
+        (have.iter().sum::<usize>() == names.len() && have.iter().all(|have| (1..=2).contains(have)), have)
+    };
+    // Every server a database has been on, in order, as the catalog is
+    // seen to say it.
+    let mut been: Vec<Vec<String>> = names.iter().map(|_| vec![at(&first)]).collect();
+    let mut look = || {
+        for (been, place) in been.iter_mut().zip(places()) {
+            if let Some(place) = place.filter(|place| been.last() != Some(place)) {
+                been.push(place);
+            }
+        }
+        been.iter().map(|been| been.len() - 1).sum::<usize>()
+    };
+    let began = std::time::Instant::now();
+    while !spread().0 {
+        assert!(began.elapsed() < Duration::from_secs(60), "a minute after three servers were added, they have {:?} of the six, and say they answer {:?}", spread().1, catalog.rates().unwrap());
+        look();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let to_spread = look();
+    for _ in 0..500 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        look();
+    }
+    let since = look() - to_spread;
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    println!("{to_spread} moves to spread six databases, and {since} in the ten seconds after, by {been:?}");
+    assert!(since <= 1, "{since} databases were moved in the ten seconds after they were spread: {been:?}");
+    assert!(been.iter().all(|been| been.iter().collect::<BTreeSet<_>>().len() == been.len()), "a database was given back to a server that had had it: {been:?}");
+    Ok(())
+}
+
 // R-O27. A database is given to the server that answers the fewest
 // requests, whatever the number of databases it has: one that has more
 // of them, none asked anything, before one that has fewer and is asked.

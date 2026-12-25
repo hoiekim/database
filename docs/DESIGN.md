@@ -2311,7 +2311,20 @@ whatever the machine's speed). The server that answers the most, where that is a
 than the servers do on average, gives the one that answers the fewest
 its busiest databases (`to_give`): each that leaves what it has given
 nearer to what takes it down to the average, and the other no further
-up than that. Only the busiest gives, so two do not give to one server
+up than that. Where none does, it gives the one that leaves the busier
+of the two the least busy: a few busy databases among many servers are
+each asked far more than the average, and would else stay together
+beside servers asked nothing. Either way it gives only what leaves the
+other asked a sixth less at least than it was itself. What a server
+says of itself may be an eighth behind, and loads vary: without that,
+two servers near each other changed places again and again. In a
+simulation of clusters of 3 to 12 servers (loads that vary by a tenth
+from look to look, half an hour, a look every five seconds, 90 runs of
+databases asked the same), a database went back to a server that had
+had it 1.8 times a run, where it was 8.9 by the rule before this; with
+loads that vary by a twentieth, once in a hundred runs, where it was
+2.6 times in each. Loads that vary by a fifth still move databases.
+Only the busiest gives, so two do not give to one server
 at once and take it past the average between them: the busiest of
 those with something to give, as a server whose every database stays
 where it is (given to it a moment ago, or one of two to be merged)
