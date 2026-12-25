@@ -848,10 +848,12 @@ impl Engine {
             cached.read_from_opened(Box::new(move || Pages::open(&from, &of, Some(upto))), pages.clone());
             cached.forget_all(u64::from(pages.pages))?;
             // The header is the first of it here. Its checkpoint may have
-            // an earlier number than the pages: they are then a base that
-            // an earlier build wrote later, with no commit in between, and
-            // the archive may hold no log file from before the base any
-            // more. The log goes on from the base, and so does this.
+            // an earlier number than the pages: a server that is in no
+            // cluster numbers a base by the log file being written, and
+            // leaves the data file's own number as it was, where nothing
+            // was committed in between. The archive may hold no log file
+            // from before the base any more. The log goes on from the
+            // base, and so does this.
             let mut meta = Store::peek(&*cached)?;
             if meta.wal_gen < pages.generation {
                 meta = Store::renumber(&*cached, pages.generation)?;

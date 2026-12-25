@@ -1426,31 +1426,6 @@ exactly what was asked for:
 - a database of the target's name that exists, without `--replace`;
 - a server started without `DATABASE_ARCHIVE`.
 
-### Commits a build up to 0.2.0 left out as it moved a database
-
-In a cluster, such a build could take a database up without commits
-that the archive's log holds. It took a database that nobody had
-written to for about two weeks, then a commit, then a server that
-stopped after it gave the archive the log file and before it gave it
-the pages. A sharded database whose shards have copies of their log on
-other servers was not taken up so, but refused.
-
-The commits are in the history the database was taken up from. It stays
-in the archive until the new history has a base of its own, and
-`DATABASE_ARCHIVE_DAYS` after that. To look for them:
-
-```sh
-ls -d /archive/shop.*                             # the histories of shop
-ls /archive/shop.<new id>/ | grep from-           # from-0000000005-shop.<old id>: taken up at its log file 5
-database archive shop.<old id> --commits          # commits at 5:... and later were left out
-database recover shop.<old id> --as shop_found    # the database with them, under another name
-```
-
-They are not put back by themselves: what was committed to the database
-since may build on their absence, and a person decides which rows to
-take over. This build does not take a database up where the archive's
-log has a file missing before a later one: it says which.
-
 ### Checking the archive
 
 `database archive` reads every base and every log file of every history

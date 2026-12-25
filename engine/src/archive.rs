@@ -180,9 +180,7 @@ impl Listing {
         // first layer, which made them its own: at the log file that
         // follows it. That is the file it took the pages up at, or a
         // later one where commits of a copy of the other's log were
-        // applied to them first, and are in that layer; or an earlier
-        // one where an earlier build took up a base written with no
-        // commit since its checkpoint.
+        // applied to them first, and are in that layer.
         #[cfg(feature = "cluster")]
         let mut next = match (self.bases.last(), &self.from) {
             (Some(base), _) => *base,

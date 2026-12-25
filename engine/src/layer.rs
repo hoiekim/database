@@ -50,9 +50,7 @@
 //! that this one begins at. Its pages are then its own layers', and
 //! under them that history's as of that log file, which may itself
 //! begin with another's. Once it has a base of its own it needs the
-//! other no more. The number in that file's name counts the other's log
-//! files: the history's own begin at its first layer's, which may be a
-//! later one, or an earlier (`Pages::open_listed`).
+//! other no more.
 //!
 //! **Layers are put together as they pile up.** A layer of one
 //! checkpoint is small, and there is one for each: sixteen of a kind in
@@ -665,15 +663,8 @@ impl Pages {
         let (mut history, mut upto, mut listing) = (history.to_string(), upto.unwrap_or(u64::MAX), listing);
         loop {
             let base = listing.bases.iter().rev().find(|generation| **generation <= upto).copied();
-            // Whether the history had begun by then: its first layer
-            // says at which of its log files it did. The number in the
-            // file that names its parent is of the parent's log files,
-            // and may be a later one than its own first: an earlier
-            // build took a base's pages up under the number of the
-            // checkpoint the base was of.
-            let first = listing.layers.iter().map(|(_, to, _)| *to).min();
             let parent = match (base, &listing.from) {
-                (None, Some((generation, parent))) if first.unwrap_or(*generation) <= upto => Some((*generation, parent.clone())),
+                (None, Some((generation, parent))) if *generation <= upto => Some((*generation, parent.clone())),
                 _ => None,
             };
             let from = listing.from.clone();

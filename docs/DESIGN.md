@@ -816,18 +816,11 @@ copies, as a checkpoint writes them. The base, the layers after it, the
 log and what a shard is split from (`Database::checkpoint_layered`)
 then speak of one checkpoint by one number.
 
-An earlier build left the older number in the data file, and so in the
-base. A history taken up from such a base numbered its own checkpoints
-from the older one, and named its parent by the later. So whether a
-history had begun by one of its checkpoints is read from its first
-layer, and never by comparing that checkpoint with the parent's number
-(`Pages::open_listed`): the two count different logs. And whoever takes
-a database up from such a base gives the new data file the base's
-number (`Store::renumber`), and reads the log from there: the files
-between held nothing, and may have been removed with all else from
-before the base. A server that has a database whose newest base was
-written so gives its data file a later number at the next checkpoint,
-and the archive a layer that holds the header.
+A server that is in no cluster leaves the older number in its data file,
+and so in the base. Its archive may be taken up in a cluster: whoever
+does gives the new data file the base's number (`Store::renumber`), and
+reads the log from there, since the files between held nothing and may
+have been removed with all else from before the base.
 
 **A log with a file missing is not one that ends there.** Whoever takes
 a database up from its pages reads the archive's log files after them
