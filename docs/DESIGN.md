@@ -1224,12 +1224,11 @@ those come to no more than the greatest integer, no order of adding
 could have passed it, and the runs' sums are the answer. If they come
 to more, the scan answers nothing and the executor adds the rows.
 
-**A leaf at a time, a column at a time.** `Scan::rest_of_leaf` gives
-where each remaining row of the cursor's leaf lies in its page, and
-moves to the next leaf, finding the one after that (`Cursor::ahead`).
-A row's key is compared with the end of its run only in the leaf that
-holds the end: where a leaf's last key is before it, so is every
-other. A leaf is some hundred lines of memory nothing has touched
+**A leaf at a time, a column at a time.** The branches above a run say
+which leaves hold it (`btree::leaves`), and which of them may hold
+rows of another run as well: only in those is a row's key compared
+with the run's ends. `btree::entries` gives where each row of a leaf
+lies in its page. A leaf is some hundred lines of memory nothing has touched
 lately, so the scan asks the processor for the leaf ahead while it
 reads the one before, a part before each step of the walk below and
 not all at once: a processor follows only so many such asks, and one
@@ -1273,6 +1272,142 @@ of each row whether it is kept. The sums of floats that take every row
 are added up together, row by row: a sum goes on only when its last
 row of the same group has been added, and five sums in five loops wait
 five times.
+
+## Columns kept apart (`columns.rs`)
+
+*In a build with `cluster`, on a server of a cluster
+(`Options::columns`, `DATABASE_COLUMNS`).*
+
+Half of what the scan above spends on a wide row is the walk past the
+columns the query does not read, and much of the rest is waiting for
+the memory of all of them. So of a table that is scanned, the columns
+the scans read are kept a second time, each by itself. A **segment**
+holds them for the rows of up to 256 leaves that lie side by side, and
+the scan reads a segment where it would read those leaves.
+
+**The rows stay the truth**, and nothing here can change an answer.
+That rests on what the store promises already: a leaf is never changed
+in place, and its page number names the same bytes, in every version
+that reaches it, until the number is given out again, which happens
+once no reader and no checkpoint can reach the leaf. So what was made of
+a leaf is found by the leaf's number, and stands until the store says
+that the number is free or given out (`Columns::forget`, from
+`Store::release` and `Store::take_page`). No version, transaction or
+log record knows of columns. A row that is changed is in a leaf of a
+new number, which no segment holds: a scan reads that leaf's rows, and
+the columns of the leaves beside it, in the order the leaves lie. So it
+adds up the same values in the same order as without columns, and
+comes to the same floats to the last bit.
+
+**What is made, and when.** Nothing, for a table no scan reads, so a
+database that is only written to and looked up in pays an atomic write
+for each page number and no more. A scan notes the leaves it read as
+rows (`Columns::note`) and the columns it asked for. What two scans
+have found unchanged, and asked for, is due. Once a sixty-fourth of
+what a scan read is, it asks for `Database::make_columns`, which runs
+on a thread of the engine's that is there only while it has something
+to make, one database at a time, at the lower priority of the scan's
+own helpers. It holds a version of the database for 64 segments at a
+time. Leaves are taken in runs: those a segment holds and those after
+it up to the next, cut at 256. A run is made columns of (again) when
+an eighth of it is due, so that for each leaf written about eight are
+read again at the most; and a segment is let go of once fewer than half
+of its leaves stand. A table of fewer than 64 leaves is left alone, and
+so is a query that reads a few leaves by a range of keys.
+
+**How a column is kept** is chosen for each segment by its values
+(`Form`): floats of at most 256 values by a byte each that says which;
+floats that are hundredths, as prices are, as whole numbers of four
+bytes, and only where dividing gives back every float to the last bit;
+others in eight bytes; whole numbers, dates and timestamps as what
+they are more than the segment's least, in one byte, two or four;
+texts and uuids of at most 256 values and 64 bytes by a byte each.
+Which are missing is a bit for each row. A text of more values is kept
+only as there or not, since the scan reads a text only to group by it,
+and a column that some row was written before is not kept: its rows
+are the executor's to read. Such a query reads the leaves' rows.
+
+**On the server**, columns lie in a file of blocks of a page's size,
+each under a checksum, read through the page cache under a number of
+their own: so they share the cache's budget, and a scan of columns
+takes a fraction of the cache a scan of rows does. The file has no
+name: it is removed as soon as it is opened, so whatever becomes of the
+server, no start has one to look at. Where `DATABASE_PAGES_MB` bounds
+what the server keeps, columns count against it and take a quarter of
+it at most: past that, those the archive holds and nobody read lately
+are let go. What is held in memory beside the cache is each segment's
+leaves and where their rows begin, the values its columns' bytes name,
+and four bytes for each page of the data file.
+
+**In the archive**, beside the database's layers, where it has them:
+
+```text
+columns-<16 digits>                   the segments made at one time
+columns-map-<checkpoint>-<n>          which of them stand, as of a checkpoint
+```
+
+A file of segments holds each column packed by itself (`pack.rs`), or
+as it is where packing saves less than a sixteenth, and at its end an
+index: the leaves, their rows, and where each column lies under what
+checksum. A **map** names the files whose segments stand as of a
+checkpoint, and the leaves of them that do not. One is written with
+each checkpoint's layer or base while the database has columns, and
+when new ones are made. Files no map needs any more are removed then,
+if the database may still tidy its history (`tidy_archive_if`); and a
+file most of whose leaves are gone has what is left of it written into
+a new one, so the archive holds about twice the columns that stand at
+the most.
+
+**Why a map is true of its checkpoint whenever it is written before the
+next.** It says that a leaf's number names the rows the columns were
+made of. A number that the checkpoint's pages use is not given out
+again until a later checkpoint is whole; one that it does not use is
+reached by no reader of it, whatever the map says. So a map may name
+leaves written after the checkpoint too, and leave out leaves given
+back since.
+
+**Who reads them.** `Pages::open` finds the newest map of a history or
+of the ones it carries on. A database taken up reads nothing of its
+columns for that: the first scan of a table of some size reads the map
+and the files' indexes (`Columns::ready`), and then the columns it asks
+for, at once where the store is slow (`at_once`), and keeps them. So
+does one whose server was started again, where the archive holds its
+last checkpoint. A leaf is left out if its number was given out since
+the database was opened, or if a layer of a later checkpoint than the
+map's holds it: that one may be another leaf. (A layer that was put
+together of checkpoints before and after the map's cannot say which,
+and then more is left out than need be.) A query over a database that
+sleeps (`asleep.rs`) reads columns the same way, and keeps none. When a
+history is given a base of its own, and is about to need the ones it
+carries on no more, what it reads of their columns is written into its
+own files first.
+
+**What cannot be kept or read costs speed and nothing else.** A disk
+with no room, an archive that refuses, a file that is gone or gives
+back other bytes than were written: the leaves' rows are read, from
+where in the segment the scan had come to, the segment is let go of,
+and it is made again when scans ask for it. None of it is an error of
+the database's, holds up a write, or stops a checkpoint.
+
+`engine/tests/columns.rs` changes a database in every way there is,
+checkpoints it, cuts its power, hands it over, gives it bases, reads it
+where it lies, and damages each file, and compares each answer with the
+executor's, which reads rows.
+
+**An archive without them, and a server that knows nothing of them.**
+A history written before columns were kept has none, and is read, moved
+and failed over as before: columns come with the first scans. A server
+of a build from before passes the files over, as it does any name it
+does not know, reads the rows, and writes no map; a server that keeps
+columns, given the database after that, leaves out every leaf written
+meanwhile by the rule above. Files that no server tidies go with their
+history. Nothing is converted either way.
+
+**What is not there.** A shard that is split, or merged with another,
+has its columns made anew: a half removes the other's rows and a
+merged shard is given them, and with a hash of the key that changes
+nearly every leaf. Nor are there columns of decimals, or a
+sum of them: the scan reads neither. A dump holds none.
 
 ## Full-text indexes (`fts.rs`, `text.rs`)
 

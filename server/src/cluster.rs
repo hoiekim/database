@@ -2716,10 +2716,17 @@ mod tests {
         config
     }
 
-    /// An address on this machine that nobody listens at.
+    /// An address on this machine that nobody listens at, and that was
+    /// not given before: the system may name a port again as soon as it
+    /// is let go of, and two servers of one address are one directory.
     fn free() -> String {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        format!("127.0.0.1:{port}")
+        static GIVEN: Mutex<std::collections::BTreeSet<u16>> = Mutex::new(std::collections::BTreeSet::new());
+        loop {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            if GIVEN.lock().unwrap().insert(port) {
+                return format!("127.0.0.1:{port}");
+            }
+        }
     }
 
     /// Waits up to ten seconds for `holds`.

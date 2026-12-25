@@ -97,6 +97,21 @@ impl Budget {
         limit > 0 && self.used.load(Ordering::Relaxed) > limit
     }
 
+    /// So many more pages' worth is kept, of something else than pages
+    /// of data files (`columns.rs`): it counts as they do.
+    pub(crate) fn take(&self, pages: u64) {
+        self.used.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    pub(crate) fn give(&self, pages: u64) {
+        self.used.fetch_sub(pages, Ordering::Relaxed);
+    }
+
+    /// A quarter of what may be kept, if that is bounded.
+    pub(crate) fn quarter(&self) -> Option<u64> {
+        Some(self.limit.load(Ordering::Relaxed) / 4).filter(|quarter| *quarter > 0)
+    }
+
     /// The pages kept, and how many may be.
     pub fn usage(&self) -> (u64, u64) {
         (self.used.load(Ordering::Relaxed), self.limit.load(Ordering::Relaxed))
@@ -458,7 +473,7 @@ impl Cached {
         self.local.sync()
     }
 
-    fn archive_pages(&self) -> io::Result<Arc<Pages>> {
+    pub(crate) fn archive_pages(&self) -> io::Result<Arc<Pages>> {
         if let Some(pages) = &*self.pages.read().unwrap() {
             return Ok(pages.clone());
         }

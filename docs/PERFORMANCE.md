@@ -4103,13 +4103,122 @@ servers of their own. What is left between a core and 20M is the scan:
 half its time is the walk along each row to its eleventh column, past
 the columns the query does not read, and near a fifth is waiting for
 memory, the next leaf's and the page cache's to find it, which with
-columns stored apart would be the query's columns alone (`SCALING.md`, "Open questions", "A row format for scans").
+columns stored apart is the query's columns alone: "Columns kept
+apart", below, and there a core through the servers reads 45.7 to
+50.2M.
 
 The answers are one answer over one server, two, four and every core,
 but for the rounding of their sums: each shard's tree
 is shaped by the order its rows were written in, eight inserts at a
 time, and so is the order its runs are added in. From one run to the
 next on the same rows, they are the same to the last bit.
+
+### Columns kept apart
+
+A server of a cluster keeps the columns that scans read a second time,
+apart from the rows (`DESIGN.md`, "Columns kept apart"). Measured on a
+4-core 2.1 GHz Xeon, the kind of machine of "A query that reads a
+whole table"'s second table, on which `main`'s scan reads faster today
+than it did then: so each figure here is beside `main`'s, or beside
+the same rows without columns, from the same minutes.
+
+**Through the servers**, which is G6's measure:
+`what_an_analysis_over_servers_costs`, six million rows, `main`'s
+servers and these in turn, millions of rows a second for each core. The
+measurement waits, as data at rest has waited, until the columns are
+made, which takes two queries and some seconds:
+
+| | Q1, `main` | Q1, now | Q6, `main` | Q6, now |
+|---|---:|---:|---:|---:|
+| One server, a core (two runs) | 18.4, 20.0 | 46.1, 50.2 | 20.8, 21.5 | 73.3, 74.3 |
+| Two, a core each (two runs) | 18.4, 18.6 | 46.7, 48.3 | 20.3, 20.7 | 73.7, 74.8 |
+| Four, a core each (three runs) | 19.0, 19.1, 19.1 | 45.7, 46.0, 47.0 | 20.8, 21.2, 21.3 | 70.7, 71.3, 75.6 |
+
+So a core reads the first query at 2.4 to 2.5 times what it did, and
+over twice the 20M rows a second G6 asks; and four servers read it at
+0.91 to 1.02 of four times what one does, where G6 asks 0.8. That is on
+one machine, whose memory and bus the servers share. On servers of
+their own it is not measured, nor past four.
+
+**In the engine** (`what_columns_cost`, `engine/tests/scan.rs`): two
+databases of the same 1.5 million rows, one that keeps columns and one
+that does not, asked in turn, the best of nine, in millions of rows a
+second by rows and by columns. "By day" groups by 2,500 days, where
+finding the group is most of the work:
+
+| | Q1, one thread | four | Q6, one thread | four | by day, one thread | four |
+|---|---:|---:|---:|---:|---:|---:|
+| All in the page cache | 21.2 / 52.5 | 75.6 / 171.4 | 21.7 / 77.9 | 80.4 / 265.0 | 12.3 / 16.1 | 37.4 / 45.1 |
+| 0.1% of the rows changed, all over | 21.0 / 42.2 | 71.3 / 140.6 | 21.6 / 62.5 | 79.3 / 215.1 | 12.3 / 15.5 | 36.0 / 42.2 |
+| 0.5% | 19.4 / 39.3 | 69.7 / 163.2 | 21.0 / 77.3 | 76.6 / 259.0 | 12.2 / 16.5 | 34.1 / 43.7 |
+| 2% | 18.2 / 44.6 | 66.7 / 165.8 | 19.7 / 76.0 | 71.5 / 255.2 | 11.5 / 16.3 | 33.2 / 43.4 |
+
+A row changed takes its leaf's fifty-odd rows out of the columns until
+two scans have found the leaf as it then is: the figures with rows
+changed are the best of five queries, by the last of which columns were
+made again. With no scan between the changes and the query it is less:
+a prototype that made none again read the first query at 47M with 0.1%
+of the rows changed, 35M with 0.5%, 20M with 2%, and as fast as rows
+with 6%, where nearly every leaf has one.
+
+**From the disk.** The same with a page cache of 2 MB, so that every
+block is read from the system, and with the system's cache emptied as
+well before each query, so that it is read from the disk (a virtual
+one, whose speed was not measured by itself), at 1.5 and at 3 million
+rows:
+
+| | Q1, one thread | four | Q6, one thread | four |
+|---|---:|---:|---:|---:|
+| In the system's cache | 13.0 to 13.5 / 45.6 to 47.4 | 30.7 to 31.5 / 141.4 to 142.2 | 14.4 to 15.2 / 75.1 to 75.4 | 31.5 to 32.1 / 210.0 to 218.7 |
+| On the disk | 8.5 to 9.3 / 26.5 to 32.4 | 12.7 / 54.3 to 54.4 | 9.1 to 9.9 / 35.1 to 38.4 | 11.9 to 12.0 / 57.6 to 68.1 |
+
+So a table larger than its server's memory is read at G6's rate by one
+thread, and by four at 13.6M a core, the disk's rate and not theirs.
+
+**What it costs.** The seven columns the three queries read take 12.0
+bytes a row on the server and 9.6 in the archive, packed, where a row
+is 138. Making them, and giving them to the archive, took 0.49 to 0.57
+s for 1.5 million rows and 0.95 s for 3 million, about 3M rows a second
+of one core, behind the threads that answer requests. Writes and
+reads by key were measured in turn with a database that keeps none, the
+middle of many rounds:
+
+- rows changed by key, ten to a commit, all in memory: 3.7% fewer to
+  2.6% more a second, in six measurements; from a disk with a page
+  cache of 2 or 16 MB, 3.5% fewer to 7.4% more in fourteen of fifteen,
+  and 10.1% fewer in the other;
+- rows appended, by the prototype, whose part in a write is the same:
+  1.5% fewer to 0.3% more in three;
+- rows read by key: 0.2% fewer to 0.9% more in eight.
+
+None of them leans one way: what a write pays is less than these
+measurements tell from nothing. A **checkpoint** of a database that has
+columns pays more: beside its layer it writes the map that says which
+stand, one more file and one gone, and where segments have most of
+their leaves changed it writes those left again. From the disk, a
+hundred rows changed all over and a checkpoint of them, forty times:
+36 ms where it took 29, on the thread that makes checkpoints and with
+no writer waiting. A database without columns writes none.
+
+**In the archive**, after those checkpoints, 1.5 million rows take 178
+MB of pages, a base and its layers, and their columns 16.7 MB in five
+files: 9 parts in a hundred more, for the columns three queries read.
+
+**A move.** Taking a database up reads what it read before. The first
+scan after it reads the columns from the archive, a column of up to 256
+leaves at a time: in a test of 6,000 rows, 11 reads of the archive where
+the rows take 173. With the archive in a directory of the same disk,
+1.5 million rows, the first query's first scan on one thread read 9.4M
+rows a second by columns, where it read 1.7M by rows, each brought from
+the archive and written to the server's disk as it was read; the second
+31.8M, where it read 12.0M. Taking it up took 15 and 11 ms, once each,
+and reads the same files.
+
+**A scan of rows** is what it was: a run now finds its leaves from the
+branches at its start and not one from another, and read the first
+query, in four runs in turn with `main`, at 20.1 to 22.0M on a thread
+against 19.6 to 21.0M, and at 73.6 to 77.8M on four against 72.7 to
+73.7M.
 
 ### TPC-H's other queries
 
