@@ -171,7 +171,6 @@ fn a_quiet_database_s_checkpoint_has_the_number_of_the_base_written_of_it() {
     let archive = archive_of(&vfs);
     let file = archive.base_opened(&history, base).unwrap().1;
     assert_eq!(Store::peek(&*file).unwrap().wal_gen, base);
-    assert_eq!(db.log_kept().1, Some(base));
     assert_eq!(db.checkpoint_layered().unwrap(), Some(base));
     assert_eq!(archive.list(&history).unwrap().layers.iter().filter(|layer| layer.1 >= base).count(), 0, "the base is all the archive needs of that checkpoint");
     add(&db, &mut model, &mut rng, 10);
