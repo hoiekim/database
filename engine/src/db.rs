@@ -591,6 +591,9 @@ impl Database {
             // all of them, as a base.
             let behind = cached.as_ref().is_some_and(|cached| !cached.is_sparse() && cached.layered() != Some(meta.wal_gen));
             db.base_due.store(behind, Ordering::Relaxed);
+            if let Some(cached) = cached.as_ref().filter(|_| behind) {
+                cached.keep_all();
+            }
             db.keep_cached(cached)?;
         }
         db.moment.store(db.wal.moment(), Ordering::Relaxed);
@@ -714,7 +717,7 @@ impl Database {
         }
         let cached = Cached::open(vfs, dir, name, file, budget.clone())?;
         if cached.is_sparse() {
-            let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and what says where the others are is damaged")))?;
+            let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and {name}.pages, which says where the others are, does not read as one. Move {name}.db, {name}.pages and every {name}.wal-* out of {} and keep them: the server then starts without the database, and `database attach {name} --force` has it as the archive does, without what was committed since the archive was last given its log", dir.display())))?;
             let (from, of) = (archive.clone(), history.clone());
             let upto = cached.layered().filter(|_| options.archive_read_only);
             let source: crate::cached::Source = Box::new(move || crate::layer::Pages::open(&from, &of, upto));
@@ -733,13 +736,28 @@ impl Database {
                 let local = wal::list_logs(vfs, dir, name)?;
                 let listing = archive.list(&history)?;
                 let mut generation = pages.generation;
-                while !local.contains(&generation) && listing.logs.binary_search(&generation).is_ok() {
+                // Each has its name only once it is whole and on disk: a
+                // server that stops here does this again, and finds some
+                // of them here and others not.
+                let copy = wal::wal_path(dir, &format!("{name}{}", crate::engine::RESTORING), 0);
+                while local.contains(&generation) || listing.logs.binary_search(&generation).is_ok() {
+                    if local.contains(&generation) {
+                        generation += 1;
+                        continue;
+                    }
                     let read = archive.read_log(&history, &uuid, generation, &mut |_| Ok(()))?;
-                    let log = vfs.open(&wal::wal_path(dir, name, generation), true)?;
+                    let log = vfs.open(&copy, true)?;
                     log.set_len(0)?;
                     archive.copy_log(&history, generation, read.at.max(wal::FIRST_RECORD), &*log)?;
                     log.sync()?;
+                    drop(log);
+                    vfs.rename(&copy, &wal::wal_path(dir, name, generation))?;
                     generation += 1;
+                }
+                // A file that is nowhere, with a later one after it, held
+                // commits that would be passed over.
+                if let Some(later) = local.iter().chain(&listing.logs).filter(|later| **later > generation).min() {
+                    return Err(Error::corrupt(format!("the data file of database {name:?} is to be filled again from {history}, and log file {generation} of it is neither here nor in the archive, where log file {later} follows it")));
                 }
                 wal::remove_logs(vfs, dir, name, |g| g < pages.generation)?;
                 vfs.sync_dir(dir)?;
@@ -1250,7 +1268,7 @@ impl Database {
         let role = role.map(|name| crate::catalog::role_in(&snapshot.catalog, name));
         let cost = Cost::default();
         let recent = Recent { store: &self.store };
-        let ctx = Ctx { pages: &recent, catalog: &snapshot.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan: self.options.plan, role: role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
+        let ctx = Ctx { pages: &recent, catalog: &snapshot.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan: self.options.plan, role: role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] };
         let rows = exec::query(&ctx, q, &Scope::default());
         (rows, cost.take())
     }
@@ -1908,7 +1926,7 @@ impl Database {
         let mut rows_total = 0u64;
         for table in latest.catalog.tables.values() {
             let cost = Cost::default();
-            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
+            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] };
             // The rows, and the large values they name.
             let mut rows = 0u64;
             let mut blob_bytes: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
@@ -2145,7 +2163,7 @@ impl Pages for Recent<'_> {
 
 impl ReadTxn {
     pub fn ctx(&self, deadline: Option<Instant>) -> Ctx<'_> {
-        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None }
+        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] }
     }
 
     /// What its queries have read since this was last asked: see `Read`.
@@ -2162,7 +2180,15 @@ impl ReadTxn {
         // A version's pages never change, so what the thread has read
         // once it may read again from what it kept.
         let recent = Recent { store: &self.db.store };
-        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
+        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None, #[cfg(feature = "cluster")] given: &[] };
+        exec::query(&ctx, q, &Scope::default())
+    }
+
+    /// `query_with`, for a query that brings tables of its own.
+    #[cfg(feature = "cluster")]
+    pub fn query_given(&self, q: &Query, params: &[Value], given: &[crate::given::Given], deadline: Option<Instant>) -> Result<RowSet> {
+        let recent = Recent { store: &self.db.store };
+        let ctx = Ctx { pages: &recent, params, given, ..self.ctx(deadline) };
         exec::query(&ctx, q, &Scope::default())
     }
 

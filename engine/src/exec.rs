@@ -691,6 +691,11 @@ fn search(ctx: &Ctx, table: &Table, outer: &Scope, index: &str, prefix: &[Expr],
 fn table_of<'a>(ctx: &Ctx<'a>, name: &str) -> Result<&'a Table> {
     static NONE: OnceLock<Table> = OnceLock::new();
     if !name.is_empty() {
+        // What the statement brought with it is nobody's to be refused.
+        #[cfg(feature = "cluster")]
+        if let Some(given) = ctx.given(name) {
+            return Ok(given.table());
+        }
         // Every read of a table by a statement begins here: the table a
         // query names, each it joins, and those of the queries inside its
         // expressions. Asked before the table is looked for, so that the
@@ -732,6 +737,14 @@ fn matches_through(ctx: &Ctx, q: &Query, table: &Table, alias: &str, chosen: Opt
     if q.table.is_empty() {
         let hit = Hit { pk: &[], row: Row::from_values(&[]), depth: None, rank: None };
         let frame = [Frame { alias, table, row: Some(&hit.row) }];
+        let scope = Scope { frames: &frame, outer: Some(outer), ..Scope::default() };
+        return join_level(ctx, q, 0, &scope, &hit, stopped, f);
+    }
+    #[cfg(feature = "cluster")]
+    if let Some(given) = ctx.given(&q.table) {
+        let Some(row) = given.row(ctx, q, outer)? else { return Ok(()) };
+        let hit = Hit { pk: &[], row: Row::from_values(&[]), depth: None, rank: None };
+        let frame = [Frame { alias, table, row: Some(row) }];
         let scope = Scope { frames: &frame, outer: Some(outer), ..Scope::default() };
         return join_level(ctx, q, 0, &scope, &hit, stopped, f);
     }
@@ -801,8 +814,19 @@ fn finish_row(ctx: &Ctx, q: &Query, scope: &Scope, base: &Hit, stopped: &Cell<bo
                 Value::List(items) => items,
                 other => return Err(Error::Db(DbError::type_mismatch(format!("each expects a list, got {}", other.type_name())))),
             };
+            #[cfg(feature = "cluster")]
+            let (items, once) = each_once(items);
             let mut seen: Vec<&Value> = Vec::new();
             for item in &items {
+                #[cfg(feature = "cluster")]
+                if once {
+                    ctx.check_deadline()?;
+                    pass(&Scope { item: Some((&each.name, item)), outer: Some(scope), ..Scope::default() })?;
+                    if stopped.get() {
+                        break;
+                    }
+                    continue;
+                }
                 if seen.iter().any(|s| s.same(item)) {
                     continue;
                 }
@@ -815,6 +839,28 @@ fn finish_row(ctx: &Ctx, q: &Query, scope: &Scope, base: &Hit, stopped: &Cell<bo
             Ok(())
         }
     }
+}
+
+/// A list for `each`, with its repeated items left out if it is a long
+/// one of plain values of one kind, and whether they were: of such
+/// values the bytes tell which are the same, where comparing each with
+/// every other takes the square of a list's length. The rows of a query
+/// over many shards come as such a list (`docs/SCALING.md`, section 6).
+#[cfg(feature = "cluster")]
+fn each_once(mut items: Vec<Value>) -> (Vec<Value>, bool) {
+    const MANY: usize = 64;
+    let plain = |item: &Value| match item {
+        Value::Float(f) => f.is_finite(),
+        Value::Json(_) | Value::List(_) => false,
+        _ => true,
+    };
+    let kind = items.first().map(std::mem::discriminant);
+    if items.len() < MANY || !items.iter().all(|item| Some(std::mem::discriminant(item)) == kind && plain(item)) {
+        return (items, false);
+    }
+    let mut seen = HashSet::with_capacity(items.len());
+    items.retain(|item| seen.insert(row_key(std::slice::from_ref(item))));
+    (items, true)
 }
 
 /// A row's values as bytes that are equal exactly when the rows are the
@@ -1243,9 +1289,24 @@ fn groups_out(ctx: &Ctx, q: &Query, outer: &Scope, agg_nodes: &[&Expr], groups: 
     Ok(RowSet { columns, rows, affected, total: q.with_total.then_some(total) })
 }
 
+/// Which key of a grouping query a part of it is, where the part is a
+/// column that the query groups by: a shard says it once, as the key.
+#[cfg(feature = "cluster")]
+fn key_of(q: &Query, part: &Expr) -> Option<usize> {
+    q.group_by.iter().position(|key| matches!(key, Expr::Column(..)) && key == part)
+}
+
+/// Whether a shard says how many rows it had of a group: where that
+/// tells whose word to take for a part of the query that is no key, or
+/// whether a group that is always there had any.
+#[cfg(feature = "cluster")]
+fn says_rows(q: &Query, plain: &[&Expr]) -> bool {
+    q.group_by.is_empty() || plain.iter().any(|e| key_of(q, e).is_none())
+}
+
 /// A query that groups or aggregates, as each shard of a sharded
 /// database is asked it when it reads several: the shard's groups,
-/// each with its group keys, the parts of the query that hold no
+/// each with its group keys, the other parts of the query that hold no
 /// aggregate, how many rows the shard had of it, and what each
 /// aggregate came to there. An average is asked for as its sum and its
 /// count. `of_shards` makes the query's answer of what they give
@@ -1258,8 +1319,10 @@ pub fn asked_of_each_shard(q: &Query) -> Result<Query> {
     each.order_by.clear();
     let item = |name: String, expr: Expr| Select { name, expr };
     each.select = q.group_by.iter().enumerate().map(|(n, e)| item(format!("key {n}"), e.clone())).collect();
-    each.select.extend(plain.iter().enumerate().map(|(n, e)| item(format!("part {n}"), (*e).clone())));
-    each.select.push(item("rows".to_string(), database_protocol::expr::count()));
+    each.select.extend(plain.iter().enumerate().filter(|(_, e)| key_of(q, e).is_none()).map(|(n, e)| item(format!("part {n}"), (*e).clone())));
+    if says_rows(q, &plain) {
+        each.select.push(item("rows".to_string(), database_protocol::expr::count()));
+    }
     for (n, node) in agg_nodes.iter().enumerate() {
         let Expr::Agg { func, arg, filter, distinct } = node else { unreachable!() };
         if *distinct {
@@ -1297,6 +1360,7 @@ pub fn of_shards(q: &Query, params: &[Value], now: i64, shards: Vec<RowSet>) -> 
         Some(Value::Int(n)) if n >= 0 => Ok(n as u64),
         _ => Err(Error::db(ErrorCode::Internal, "a shard answered a count that is none")),
     };
+    let says_rows = says_rows(q, &plain);
     let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
     // Each group, and whether a shard that had rows of it has said
     // what its parts without aggregates are.
@@ -1305,11 +1369,17 @@ pub fn of_shards(q: &Query, params: &[Value], now: i64, shards: Vec<RowSet>) -> 
         for row in set.rows {
             let mut cells = row.into_iter();
             let keys: Vec<Value> = cells.by_ref().take(q.group_by.len()).collect();
-            let parts: Vec<Value> = cells.by_ref().take(plain.len()).collect();
-            if keys.len() < q.group_by.len() || parts.len() < plain.len() {
+            if keys.len() < q.group_by.len() {
                 return Err(short());
             }
-            let rows = counted(cells.next())?;
+            let parts = plain
+                .iter()
+                .map(|e| match key_of(q, e) {
+                    Some(key) => Ok(keys[key].clone()),
+                    None => cells.next().ok_or_else(short),
+                })
+                .collect::<Result<Vec<Value>>>()?;
+            let rows = if says_rows { counted(cells.next())? } else { 1 };
             let key = row_key(&keys);
             let g = *index.entry(key).or_insert_with(|| {
                 groups.push((new_group(&agg_nodes, AggValues::new()), false));
@@ -1363,7 +1433,7 @@ pub fn of_shards(q: &Query, params: &[Value], now: i64, shards: Vec<RowSet>) -> 
     }
     let groups = groups.into_iter().map(|(group, _)| group).collect();
     let (catalog, cost) = (crate::catalog::Catalog::default(), eval::Cost::default());
-    let ctx = Ctx { pages: &Nothing, catalog: &catalog, now, deadline: None, tape: None, params, cost: &cost, plan: false, role: None, watch: None, held: None };
+    let ctx = Ctx { pages: &Nothing, catalog: &catalog, now, deadline: None, tape: None, params, cost: &cost, plan: false, role: None, watch: None, held: None, given: &[] };
     groups_out(&ctx, q, &Scope::default(), &agg_nodes, groups)
 }
 
@@ -1384,4 +1454,38 @@ pub fn subquery(ctx: &Ctx, scope: &Scope, q: &Query, kind: SubqueryKind) -> Resu
         return Err(Error::db(ErrorCode::InvalidRequest, "a subquery must select a column"));
     }
     Ok(set.rows.into_iter().map(|mut row| row.swap_remove(0)).collect())
+}
+
+#[cfg(all(test, feature = "cluster"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_has_each_item_once_as_a_short_one_does() {
+        let by_comparing = |items: &[Value]| {
+            let mut seen: Vec<Value> = Vec::new();
+            for item in items {
+                if !seen.iter().any(|s| s.same(item)) {
+                    seen.push(item.clone());
+                }
+            }
+            seen
+        };
+        let lists: Vec<Vec<Value>> = vec![
+            (0..500i64).map(|n| Value::Int(n * n % 97)).collect(),
+            (0..500i64).map(|n| Value::Float([0.0, -0.0, 0.5, 1e15, 1e300, 3.0][n as usize % 6] * (n % 7) as f64)).collect(),
+            (0..500i64).map(|n| Value::Text(format!("{}", n % 41))).collect(),
+            (0..500i64).map(|n| Value::Date(n as i32 % 30)).collect(),
+        ];
+        for list in lists {
+            let (once, told) = each_once(list.clone());
+            assert!(told);
+            assert_eq!(once, by_comparing(&list));
+        }
+        // Numbers of two kinds may be equal and have other bytes: such a
+        // list is left as it is, to be compared.
+        let mixed: Vec<Value> = (0..100i64).map(|n| if n % 2 == 0 { Value::Int(n % 10) } else { Value::Float((n % 10) as f64 / 2.0) }).collect();
+        assert_eq!(each_once(mixed.clone()), (mixed, false));
+        assert!(!each_once(vec![Value::Int(1); 3]).1, "a short one too");
+    }
 }

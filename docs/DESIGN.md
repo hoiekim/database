@@ -725,6 +725,25 @@ and not synced: lost in a power cut, it costs the archive a base it
 may already have had. Once a page may be missing it is how the page is
 found again, and is synced before any page goes.
 
+**A power cut loses the last write of that and does not tear it.** It is
+written over itself in place, so it is 512 bytes with a checksum, a
+sector, which is written whole or not at all: the data file's header
+relies on the same. Where it does not check all the same, it is not
+taken to say that pages are missing. The data file is read through: if
+every page its checkpoint names is there, as it was written, the file is
+whole (`Named::all_in`). Else the server does not start, and says which
+files to move away and how the database is had from the archive.
+
+**A data file that lacks pages is never on disk under its name without
+what says so.** The two are renamed one after the other, as a database is
+taken up, let go with its file kept, had back or restored in its place,
+and a power cut may keep either rename and not the other. So the
+directory is synced between the two: `<name>.pages` has its name before
+the data file has its own, and loses it after. What is left beside a
+data file it is not of names another history than the file's header,
+and is not read (`Told::is_of`): that data file is one just restored,
+and is found to be whole as above.
+
 **The data file is then a cache.** A page that has not changed since
 its layer may be absent from this server's disk: a hole in the file,
 and a bit beside it that says so. `Cached` brings such a page from the
@@ -739,7 +758,15 @@ one read from the archive. Bits that do not read as they were written
 say nothing of any page, and none is then taken for here. The bits
 are kept in blocks, and only a block whose bits changed is written: a
 block that was passed over, in a file whose later block was written,
-is zeros there, and says that none of its pages is here.
+is zeros there, and says that none of its pages is here. A block of
+bits is written over itself in place too, and has no second copy: one
+that a cut tears does not check, and costs what the bits save, since
+the whole file is then filled again. The first bits a file is given are
+synced before the file says to go by them, and a file that is to
+be filled again says so, synced, before its bits and then its pages go:
+at no moment does the disk hold a file that lacks pages and is not
+known to, or one that seems to be as of the archive's newest pages
+while the log after them is still to be had from there.
 
 **Pages are let go before a read or a write, or after it, and not
 under it.** Whoever lets pages go holds the file's gate alone;
@@ -867,12 +894,15 @@ files to the archive and removes nothing.
 
 **A server that stops between a checkpoint and its layer** starts
 with a data file whose last checkpoint the archive does not hold.
-With every page here, that costs a base at the next checkpoint. With
+With every page here, that costs a base at the next checkpoint, and
+until the archive has it no page is let go of (`Cached::keep_all`):
+which pages the last checkpoint wrote is not known any more. With
 pages missing, the pages that are here cannot be told from the
 archive's older ones by the bits alone, so all are forgotten: the file
 is opened as of the archive's newest pages, the log files from there
-on are had from the archive where this server has let them go, and
-recovery applies them (`Database::cached`).
+on are had from the archive where this server has let them go, each
+given its name once it is whole, and recovery applies them
+(`Database::cached`).
 
 ## Transactions (`db.rs`, `write.rs`)
 
@@ -2281,7 +2311,20 @@ whatever the machine's speed). The server that answers the most, where that is a
 than the servers do on average, gives the one that answers the fewest
 its busiest databases (`to_give`): each that leaves what it has given
 nearer to what takes it down to the average, and the other no further
-up than that. Only the busiest gives, so two do not give to one server
+up than that. Where none does, it gives the one that leaves the busier
+of the two the least busy: a few busy databases among many servers are
+each asked far more than the average, and would else stay together
+beside servers asked nothing. Either way it gives only what leaves the
+other asked a sixth less at least than it was itself. What a server
+says of itself may be an eighth behind, and loads vary: without that,
+two servers near each other changed places again and again. In a
+simulation of clusters of 3 to 12 servers (loads that vary by a tenth
+from look to look, half an hour, a look every five seconds, 90 runs of
+databases asked the same), a database went back to a server that had
+had it 1.8 times a run, where it was 8.9 by the rule before this; with
+loads that vary by a twentieth, once in a hundred runs, where it was
+2.6 times in each. Loads that vary by a fifth still move databases.
+Only the busiest gives, so two do not give to one server
 at once and take it past the average between them: the busiest of
 those with something to give, as a server whose every database stays
 where it is (given to it a moment ago, or one of two to be merged)
@@ -2360,8 +2403,11 @@ database of the cluster under a name no client can give (`<name>--<n>`,
 shard is placed, woken, let go, archived and moved as any database is,
 with no code of its own for any of it. The record is made first, so
 that of two servers asked for the same name one makes it, and a part
-that cannot be made undoes the rest. What answers for the database is
-"A sharded database", below.
+that cannot be made undoes the rest. The server that makes them has
+every part's turn (`Cluster::turn`) until all are let go: making many
+may take longer than a database may sit idle, and the watch for idle
+ones would otherwise let go of a part its maker is still to let go of.
+What answers for the database is "A sharded database", below.
 
 **What is not there.** A second copy of a database in use, and so any
 takeover that loses nothing, for a database that is not sharded: the
@@ -2516,6 +2562,77 @@ foreign key at rows that may be in another shard. An `auto_increment`
 column of a split table is dealt in strides, each shard its own
 numbers, so that they are unique across the database with no shard
 asking another.
+
+### A query answered in steps (`server/src/session/steps.rs`, `engine/src/given.rs`)
+
+A query whose inner queries each shard can answer for its own rows
+goes to the shards as above, and nothing here is run for it. Where
+`Map::apart` says one cannot be, the server that answers for the
+database takes those inner queries out, leaving a hole for each
+(`Steps::take`), and fills the holes one by one.
+
+**One that names nothing outside itself** is a query like any other: it
+is answered, by these same steps if it needs them, and its value or
+list is written into the hole. An inner query that a shard could have
+answered, but that is the same for every row, is worked out once here
+as well, since the executor would work it out for each row; if it
+fails it is left where it was, for the shard to say so if it comes to
+it.
+
+**One that finds its rows by a key** is taken apart (`keyed`): the
+conditions `own = outer`, the leading values of its range that are the
+outer query's, and the rest, which must name nothing outside. Then:
+
+1. **The keys.** The outer query is asked for the distinct values of its
+   side of those conditions (`loosened`), without the conditions that
+   hold a hole, and without those after one that could fail on a row the
+   hole would have kept from them (`cannot_fail`). So it gives every key
+   the outer query can come to ask for, maybe more, and fails on no row
+   that query would not.
+2. **What each key has.** The inner query is grouped by its own side of
+   the conditions, for those keys alone: over its index, a range for
+   each; else by a look at the keys for each row, in the place among
+   its conditions where the first of them stood. It is a grouping, so
+   `asked_of_each_shard` and `of_shards` do the rest.
+3. **The hole** becomes a look at that result by the outer side: whether
+   the key is there, or its value. A key with no rows has what the
+   aggregate gives for none, 0 for a count, which is asked for once.
+
+**A given table** (`Given`) is how 2 and 3 are run. It goes with the
+request (`Shard::With`), is found by name before the catalog is asked
+(its name begins with a zero byte, which `check_name` refuses to any
+table), and is read by its whole key alone, through a hash of the key's
+bytes. The bytes agree exactly where values of one type are equal; a
+value of another type than the keys' (a float looked up among
+integers) is compared with each key, as `=` compares them. Queries that
+read one are run by the executor, not by the scan of `fast.rs`, and so
+read rows and no columns kept apart; a step that reads none is read as
+any query of its form.
+
+**One version of each shard.** The server begins a reading transaction
+on each shard as it first comes to it, on a connection it keeps until
+the last step, and asks the shard which keys it holds. A shard that was
+split or merged since the map was read says other bits than the map, and
+one that is split, merged or moved from there on closes the connection,
+since what has its name afterwards is another database. Either way the
+map is read again and the query begun again from its first step, eight
+times at the most. The statement's deadline holds over all of the steps.
+A batch's transactions are begun at one place in the order
+(`order::hold_moment`): `Shard::Read` with a part of no queries waits
+for the place as a part with some does, and leaves the reading
+transaction it found it in to the connection.
+
+**What a query may hold** (`ClusterConfig::steps`) is counted as the
+rows are in memory (`given::weight`): the given tables and the lists
+written into the query, as they are made, and the shards' answers,
+each held to an even share of what is left. The shard counts its own
+answer and refuses one that is over. The last step's answer is the
+query's, and is not counted.
+
+**What `each` does with a long list** is in a cluster's build told by
+the items' bytes and not by comparing each with every other
+(`exec::each_once`), which takes the square of the list's length: a
+query over the rows of another gives lists of many thousands.
 
 ### Shards that sleep, and one moment across shards (`engine/src/asleep.rs`, `server/src/asleep.rs`, `order::moment`)
 
@@ -2675,7 +2792,9 @@ query. A shard read where it lies, with no server to ask, is checked
 against the bits the database's record gives it, read after its pages:
 a shard is split or merged only where a server has it, which the
 record says first. Any way the server reads the map again and sends
-the statement once more by it.
+the statement again by it (`across`): eight times at most, as shards may
+be split several times in a row, the second at once and each after that
+a little later than the last.
 
 A log file is read while it is written: a read ends where the file
 ended when the read began, and once the next file is begun, nothing

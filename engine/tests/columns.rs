@@ -31,7 +31,7 @@ use hoie_database_engine::columns::ROWS;
 use hoie_database_engine::db::Database;
 use hoie_database_engine::engine::{Engine, EngineOptions};
 use hoie_database_engine::page::PAGE_SIZE;
-use hoie_database_engine::vfs::{Fate, Fault, File, MemVfs, OpKind, Rng, Vfs};
+use hoie_database_engine::vfs::{Fault, File, MemVfs, OpKind, Rng, Vfs};
 
 const ARCHIVE: &str = "/archive";
 /// Room for every page and block, or little of it.
@@ -230,9 +230,9 @@ fn columns_say_what_the_rows_say_whatever_becomes_of_the_database() {
                 3 => db.checkpoint().unwrap(),
                 4 => {
                     // The server stops, in good order or by a power cut
-                    // that keeps or loses each write that was not synced.
-                    let mut fates = Rng::new(rng.next());
-                    let image = if rng.chance(2) { vfs.snapshot() } else { vfs.crash_image_with(&mut |_| if fates.chance(2) { Fate::Lost } else { Fate::Kept }) };
+                    // that keeps, loses or tears each write that was not
+                    // synced.
+                    let image = if rng.chance(2) { vfs.snapshot() } else { vfs.crash_image(rng.next()) };
                     drop(db);
                     drop(engine);
                     vfs = image;
@@ -258,10 +258,11 @@ fn columns_say_what_the_rows_say_whatever_becomes_of_the_database() {
                     taken += alike(&db, &mut rng, &format!("{when}, taken up"));
                 }
                 7 if rng.chance(2) => {
-                    // Of a checkpoint of its own.
-                    change(&db, &mut rng, rows);
-                    insert(&db, &mut rng, rows..rows + 1);
-                    rows += 1;
+                    // Of a checkpoint of its own, or of the last where
+                    // nothing was committed since.
+                    if rng.chance(2) {
+                        change(&db, &mut rng, rows);
+                    }
                     engine.base_copy(&["test".to_string()]).unwrap();
                 }
                 _ => (0..1 + rng.below(4)).for_each(|_| change(&db, &mut rng, rows)),

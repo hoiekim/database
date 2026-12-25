@@ -488,15 +488,15 @@ impl Catalog {
         Ok(self.said()?.into_iter().map(|(node, _, _, zone)| (node, zone)).collect())
     }
 
-    /// The servers that take databases and say how many requests a
-    /// second they answer, and how many each said, in the order of
-    /// their addresses.
     /// The servers that say none of what they are asked is theirs to give
     /// away now (`register`'s `keeps_all`).
     pub fn keeping(&self) -> io::Result<std::collections::HashSet<String>> {
         Ok(self.texts()?.iter().filter(|text| text.lines().any(|line| line == "keeps all")).filter_map(|text| text.lines().next().filter(|node| !node.is_empty()).map(str::to_string)).collect())
     }
 
+    /// The servers that take databases and say how many requests a
+    /// second they answer, and how many each said, in the order of
+    /// their addresses.
     pub fn rates(&self) -> io::Result<Vec<(String, u64)>> {
         Ok(self.said()?.into_iter().filter_map(|(node, _, rate, _)| Some((node, rate?))).collect())
     }
@@ -1267,8 +1267,19 @@ const GIVEN_AT_ONCE: usize = 4;
 /// take it past the average between them. What it should give is what
 /// takes it down to the average and the other no further up than that.
 /// It gives its busiest databases first, each one that leaves what it
-/// has given nearer to that than it was. So each one given leaves both
-/// servers nearer the average, and none is given back at the next look.
+/// has given nearer to that than it was.
+///
+/// Where none does, it gives one all the same: the one that leaves the
+/// busier of the two servers the least busy. A few busy databases among
+/// many servers are each asked far more than the servers are on average,
+/// and would else stay together, with servers beside them that are asked
+/// nothing.
+///
+/// Whatever is given, the other server is then to be asked a sixth less
+/// at least than this one was (`betters`). What a server says it is asked
+/// may be an eighth off (`to_say`), and what a database is asked varies:
+/// two servers that change places for less would give the same databases
+/// back and forth.
 pub(crate) fn to_give(me: &str, rates: &[(String, u64)], mine: &[(String, u64)], worth: u64, keeping: &std::collections::HashSet<String>) -> Option<(String, Vec<String>)> {
     // The busiest of those that have something to give: one busier that
     // keeps all it has (`register`) gives nothing, and would else keep
@@ -1282,13 +1293,17 @@ pub(crate) fn to_give(me: &str, rates: &[(String, u64)], mine: &[(String, u64)],
     let most = (own - mean).min(mean.saturating_sub(*has));
     let mut asked: Vec<&(String, u64)> = mine.iter().filter(|(_, rate)| *rate > 0).collect();
     asked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let betters = |given: u64| (has + given) * 6 <= own * 5;
     let (mut given, mut names) = (0, Vec::new());
-    for (name, rate) in asked {
+    for (name, rate) in &asked {
         // Past what it should give by less than half of this one.
-        if 2 * (given + rate).saturating_sub(most) < *rate && names.len() < GIVEN_AT_ONCE {
+        if 2 * (given + rate).saturating_sub(most) < *rate && betters(given + rate) && names.len() < GIVEN_AT_ONCE {
             given += rate;
             names.push(name.clone());
         }
+    }
+    if names.is_empty() {
+        names.extend(asked.iter().filter(|(_, rate)| betters(*rate)).min_by_key(|(_, rate)| (has + rate).max(own - rate)).map(|(name, _)| name.clone()));
     }
     (!names.is_empty()).then(|| (least.clone(), names))
 }
@@ -2255,33 +2270,51 @@ pub(crate) fn copies_for(cluster: &Cluster) -> DbResult<bool> {
 /// databases under names no client can give, with the database's
 /// password. False if a database of that name exists. What was made is
 /// undone if any of it cannot be.
-pub(crate) fn create_sharded(state: &Arc<State>, name: &str, password: &str, shards: u32) -> DbResult<bool> {
+pub(crate) async fn create_sharded(state: &Arc<State>, name: &str, password: &str, shards: u32) -> DbResult<bool> {
     use database_engine::engine::{order_name, shard_name};
     if !shards.is_power_of_two() || shards > MOST_SHARDS {
         return Err(DbError::invalid(format!("a sharded database has a power of two of shards, from 1 to {MOST_SHARDS}: not {shards}")));
     }
     let Some(note) = crate::access::secret(password) else { return Err(DbError::invalid("a database's password must not be empty")) };
     let cluster = state.cluster.as_ref().unwrap();
-    let now = cluster.catalog.newest(name).map_err(io_error)?;
+    let now = crate::session::in_place(|| cluster.catalog.newest(name)).map_err(io_error)?;
     if now.as_ref().is_some_and(|now| !now.dropped) {
         return Ok(false);
     }
     let bits = shards.trailing_zeros() as u8;
     let record = Record { note, shards: vec![bits; shards as usize], map: 1, ..Record::default() };
-    if !cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &record).map_err(io_error)? {
+    let parts: Vec<String> = (0..shards).map(|n| shard_name(name, n)).chain([order_name(name)]).collect();
+    // Every part's turn, until all are let go or what was made is undone:
+    // a part is watched for being idle from when it is noted, and making
+    // the rest may take longer than a database may sit idle. Taken before
+    // anything is written, so that nothing is left half made if whoever
+    // asked goes away while they are waited for.
+    let mut turns = Vec::new();
+    for part in &parts {
+        turns.push(cluster.turn(part).await);
+    }
+    crate::session::in_place(|| make_sharded(state, name, password, now.map_or(0, |dropped| dropped.epoch), &record, &parts))
+}
+
+/// `create_sharded`, by whoever has the turn of each of `parts`, which
+/// are the shards and then the order: `record` is to be the database's,
+/// after the one of `epoch`.
+fn make_sharded(state: &Arc<State>, name: &str, password: &str, epoch: u64, record: &Record, parts: &[String]) -> DbResult<bool> {
+    let cluster = state.cluster.as_ref().unwrap();
+    if !cluster.catalog.swap(name, epoch, record).map_err(io_error)? {
         return Ok(false);
     }
-    let parts: Vec<String> = (0..shards).map(|n| shard_name(name, n)).chain([order_name(name)]).collect();
+    let (shards, order) = (record.shards.len() as u32, database_engine::engine::order_name(name));
     let mut made = Vec::new();
     let outcome = (|| {
-        for part in &parts {
+        for part in parts {
             if !claim(state, part)? {
                 return Err(DbError::new(ErrorCode::AlreadyExists, format!("{part:?} is taken: a sharded database of this name was not wholly dropped")));
             }
             made.push(part.clone());
             let db = state.engine.create_shard(part, shards).map_err(|e| e.into_db())?;
             // The order is a database with two tables (`order.rs`).
-            if *part == order_name(name) {
+            if *part == order {
                 let mut txn = db.begin_write(state.config.lock_wait, false).map_err(|e| e.into_db())?;
                 for def in crate::order::order_tables() {
                     txn.ddl(&database_protocol::message::Ddl::CreateTable { def, if_not_exists: false }, None).map_err(|e| e.into_db())?;
@@ -2295,7 +2328,7 @@ pub(crate) fn create_sharded(state: &Arc<State>, name: &str, password: &str, sha
         // the archive, and is taken up by whichever server has the
         // fewest databases when it is first asked for. So the shards of
         // a database are spread over the servers there are.
-        for part in &parts {
+        for part in parts {
             let_go(state, part, true, false)?;
         }
         Ok(())
@@ -3031,12 +3064,18 @@ mod tests {
         assert_eq!(given(&[("x", 1_000)], &mine), None);
         assert_eq!(given(&[("x", 1_000), ("y", 820)], &mine), None);
         assert_eq!(given(&[("w", 1_000), ("y", 0)], &mine), None);
-        // A tenth above it: what it should give is 90, and the one that
-        // is asked 100 takes it nearest to that. And 150, which 200
-        // takes it nearer to than 100 would.
-        assert_eq!(given(&[("x", 1_000), ("y", 819)], &mine), to("y", "d"));
+        // A tenth above it, but the one that is asked 100 would leave
+        // the other asked 919, less than a sixth under what this one
+        // is: the two would soon change places again.
+        assert_eq!(given(&[("x", 1_000), ("y", 819)], &mine), None);
         assert_eq!(given(&[("x", 1_100), ("y", 900)], &mine), None);
-        assert_eq!(given(&[("x", 1_000), ("y", 700)], &mine), to("y", "c"));
+        // What it should give is 150, which 200 is as near to as 100,
+        // and leaves the other asked 900: 100 is given. And 200, which
+        // 200 makes, and leaves it asked 800.
+        assert_eq!(given(&[("x", 1_000), ("y", 700)], &mine), to("y", "d"));
+        assert_eq!(given(&[("x", 1_000), ("y", 600)], &mine), to("y", "c"));
+        assert_eq!(given(&[("x", 1_000), ("y", 733)], &mine), to("y", "d"));
+        assert_eq!(given(&[("x", 1_000), ("y", 734)], &mine), None, "a sixth less, and not nearly");
         // The busiest first, each that leaves what is given nearer to
         // what should be: 500 here, which the first and the last make.
         assert_eq!(given(&[("x", 1_000), ("y", 0)], &mine), to("y", "a d"));
@@ -3070,6 +3109,102 @@ mod tests {
         // No more than four at one look.
         let many: Vec<(String, u64)> = (0..40).map(|n| (format!("d{n:02}"), 10)).collect();
         assert_eq!(to_give("x", &of(&[("x", 400), ("y", 0)]), &many, WORTH_BALANCING, &Default::default()), Some(("y".to_string(), vec!["d00".to_string(), "d01".to_string(), "d02".to_string(), "d03".to_string()])));
+    }
+
+    /// What each server is asked, by the databases it has.
+    fn asked_of(servers: &[Vec<(String, u64)>]) -> Vec<(String, u64)> {
+        servers.iter().enumerate().map(|(n, mine)| (format!("s{n:02}"), mine.iter().map(|(_, rate)| rate).sum())).collect()
+    }
+
+    // R-O27: a few databases that are each asked far more than the
+    // servers are on average are spread too, one to a server while there
+    // are servers, and as evenly as their number allows past that: over
+    // 3 to 12 servers, of which one has them all at first.
+    #[test]
+    fn databases_asked_the_same_are_spread_as_evenly_as_their_number_allows() {
+        for count in 3..=12usize {
+            for databases in 2..=16usize {
+                let mut servers = vec![Vec::new(); count];
+                servers[0] = (0..databases).map(|n| (format!("d{n:02}"), 300)).collect();
+                let mut looks = 0;
+                while let Some((from, to, names)) = {
+                    let rates = asked_of(&servers);
+                    (0..count).find_map(|n| to_give(&rates[n].0, &rates, &servers[n], WORTH_BALANCING, &Default::default()).map(|(to, names)| (n, to, names)))
+                } {
+                    let to: usize = to[1..].parse().unwrap();
+                    let before = servers[from].len();
+                    let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(&mut servers[from]).into_iter().partition(|(name, _)| names.contains(name));
+                    servers[from] = left;
+                    servers[to].extend(gone);
+                    assert!(servers[to].len() < before, "{databases} on {count}: a server was given as many as the giver had");
+                    looks += 1;
+                    assert!(looks <= databases, "{databases} on {count}: databases go round");
+                }
+                let have: Vec<usize> = servers.iter().map(Vec::len).collect();
+                assert!(have.iter().max().unwrap() - have.iter().min().unwrap() <= 1, "{databases} on {count}: {have:?}");
+            }
+        }
+    }
+
+    // R-O27: what databases are asked varies, and what a server says of
+    // itself is behind it by up to an eighth. Half an hour of that, a
+    // look every five seconds, over clusters of 3 to 12 servers: a server
+    // gives as `choose` has it, and databases that vary by a twentieth
+    // stay where they were spread to. (Without the sixth that `betters`
+    // asks for, 51 of the 483 given here went to a server that had had
+    // them, and 28 were given after the first ten minutes.)
+    #[test]
+    fn databases_whose_load_varies_do_not_go_back_and_forth() {
+        const LOOKS: usize = 360;
+        let mut rng = database_engine::vfs::Rng::new(144);
+        let (mut all, mut late, mut back) = (0, 0, 0);
+        for run in 0..60 {
+            let (count, databases) = (3 + run % 10, 2 + (run * 7) % 15);
+            let mut at = vec![0usize; databases];
+            let mut came = vec![0usize; databases];
+            let mut been: Vec<Vec<usize>> = vec![vec![0]; databases];
+            let mut said = vec![0u64; count];
+            // To whom each last gave, what that said then, and when; and
+            // what was counted to it since (`Gave`).
+            let mut gave: Vec<Option<(usize, u64, u64, usize)>> = vec![None; count];
+            const MINUTE: usize = 12;
+            for look in 1..=LOOKS {
+                for me in 0..count {
+                    let load: Vec<u64> = (0..databases).map(|_| 285 + rng.below(31)).collect();
+                    let mine: Vec<(String, u64)> = (0..databases).filter(|d| at[*d] == me && (came[*d] == 0 || look > came[*d] + 1)).map(|d| (d.to_string(), load[d])).collect();
+                    if let Some(rate) = to_say(mine.iter().map(|(_, rate)| rate).sum(), said[me]) {
+                        said[me] = rate;
+                    }
+                    let movable: Vec<(String, u64)> = mine.into_iter().filter(|(d, _)| came[d.parse::<usize>().unwrap()] == 0 || look >= came[d.parse::<usize>().unwrap()] + MINUTE).collect();
+                    let mut rates: Vec<(String, u64)> = said.iter().enumerate().map(|(n, rate)| (n.to_string(), *rate)).collect();
+                    if let Some((to, then, given, when)) = gave[me] {
+                        if look < when + MINUTE {
+                            if said[to] == then {
+                                continue;
+                            }
+                            rates[to].1 = rates[to].1.max((then + given).min(said[me]));
+                        }
+                    }
+                    let Some((to, names)) = to_give(&me.to_string(), &rates, &movable, WORTH_BALANCING, &Default::default()) else { continue };
+                    let to: usize = to.parse().unwrap();
+                    let mut given = 0;
+                    for name in names {
+                        let d: usize = name.parse().unwrap();
+                        given += load[d];
+                        (at[d], came[d]) = (to, look);
+                        all += 1;
+                        late += usize::from(look > LOOKS / 3);
+                        back += usize::from(been[d].contains(&to));
+                        been[d].push(to);
+                    }
+                    gave[me] = Some((to, said[to], given, look));
+                }
+            }
+            let have: Vec<usize> = (0..count).map(|n| at.iter().filter(|at| **at == n).count()).collect();
+            assert!(have.iter().max().unwrap() - have.iter().min().unwrap() <= 1, "{databases} on {count}: {have:?}");
+        }
+        println!("{all} given in all, {late} of them after ten minutes, {back} to a server that had had it");
+        assert!(all > 300 && late * 50 <= all && back * 50 <= all, "{all} given, {late} after ten minutes, {back} back to where they had been");
     }
 
     // R-O27: a server that gave databases gives none until the one it

@@ -153,7 +153,7 @@ impl Asleep {
     pub fn query(&self, role: Option<&str>, q: &Query, params: &[Value], plan: bool, deadline: Option<Instant>) -> (Result<RowSet>, Read) {
         let role = role.map(|name| crate::catalog::role_in(&self.catalog, name));
         let cost = Cost::default();
-        let ctx = Ctx { pages: &self.store, catalog: &self.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan, role: role.as_deref(), watch: None, held: None };
+        let ctx = Ctx { pages: &self.store, catalog: &self.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan, role: role.as_deref(), watch: None, held: None, given: &[] };
         let rows = exec::query(&ctx, q, &Scope::default());
         (rows, cost.take())
     }

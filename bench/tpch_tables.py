@@ -14,8 +14,8 @@ columns, from a generator of its own with a fixed seed, so the same
 rows each time. Not dbgen's rows, nor its comments' grammar: a comment
 is words from a list, and the words some queries look for are among
 them. Money is a float, as the engine's tests hold it, and a date is a
-date. `compare` reads the tables into DuckDB, asks it each query this
-database answers (`QUERIES`, below), and compares with `answers/qN.tsv`:
+date. `compare` reads the tables into DuckDB, asks it the benchmark's
+twenty-two queries (`QUERIES`, below), and compares with `answers/qN.tsv`:
 the same rows in the same order, texts, dates and integers the same,
 and every float within a part in a billion, which is what adding the
 same floats in another order may change. It exits with 1 if any differs.
@@ -197,7 +197,7 @@ SCHEMA = {
 }
 
 # TPC-H's queries with the substitution parameters of its validation run
-# (2.4.n.4), those a sharded database answers: section 1's rules.
+# (2.4.n.4), all twenty-two.
 QUERIES = {
     1: """select l_returnflag, l_linestatus, sum(l_quantity), sum(l_extendedprice),
         sum(l_extendedprice * (1 - l_discount)), sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)),
@@ -275,16 +275,31 @@ QUERIES = {
         where o_orderkey = l_orderkey and l_shipmode in ('MAIL', 'SHIP') and l_commitdate < l_receiptdate
           and l_shipdate < l_commitdate and l_receiptdate >= date '1994-01-01' and l_receiptdate < date '1995-01-01'
         group by l_shipmode order by l_shipmode""",
+    13: """select c_count, count(*) as custdist
+        from (select c_custkey, count(o_orderkey) as c_count from customer
+              left outer join orders on c_custkey = o_custkey and o_comment not like '%special%requests%'
+              group by c_custkey) as c_orders
+        group by c_count order by custdist desc, c_count desc""",
     14: """select 100.00 * sum(case when p_type like 'PROMO%' then l_extendedprice * (1 - l_discount) else 0 end)
           / sum(l_extendedprice * (1 - l_discount))
         from lineitem, part
         where l_partkey = p_partkey and l_shipdate >= date '1995-09-01' and l_shipdate < date '1995-10-01'""",
+    15: """with revenue as materialized (
+          select l_suppkey as supplier_no, sum(l_extendedprice * (1 - l_discount)) as total_revenue from lineitem
+          where l_shipdate >= date '1996-01-01' and l_shipdate < date '1996-01-01' + interval 3 month
+          group by l_suppkey)
+        select s_suppkey, s_name, s_address, s_phone, total_revenue from supplier, revenue
+        where s_suppkey = supplier_no and total_revenue = (select max(total_revenue) from revenue)
+        order by s_suppkey""",
     16: """select p_brand, p_type, p_size, count(distinct ps_suppkey) as supplier_cnt
         from partsupp, part
         where p_partkey = ps_partkey and p_brand <> 'Brand#45' and p_type not like 'MEDIUM POLISHED%'
           and p_size in (49, 14, 23, 45, 19, 3, 36, 9)
           and ps_suppkey not in (select s_suppkey from supplier where s_comment like '%Customer%Complaints%')
         group by p_brand, p_type, p_size order by supplier_cnt desc, p_brand, p_type, p_size""",
+    17: """select sum(l_extendedprice) / 7.0 as avg_yearly from lineitem, part
+        where p_partkey = l_partkey and p_brand = 'Brand#23' and p_container = 'MED BOX'
+          and l_quantity < (select 0.2 * avg(l_quantity) from lineitem where l_partkey = p_partkey)""",
     18: """select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, sum(l_quantity)
         from customer, orders, lineitem
         where o_orderkey in (select l_orderkey from lineitem group by l_orderkey having sum(l_quantity) > 300)
@@ -301,6 +316,14 @@ QUERIES = {
           or (p_partkey = l_partkey and p_brand = 'Brand#34' and p_container in ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')
             and l_quantity >= 20 and l_quantity <= 20 + 10 and p_size between 1 and 15
             and l_shipmode in ('AIR', 'AIR REG') and l_shipinstruct = 'DELIVER IN PERSON')""",
+    20: """select s_name, s_address from supplier, nation
+        where s_suppkey in (select ps_suppkey from partsupp
+            where ps_partkey in (select p_partkey from part where p_name like 'forest%')
+              and ps_availqty > (select 0.5 * sum(l_quantity) from lineitem
+                  where l_partkey = ps_partkey and l_suppkey = ps_suppkey
+                    and l_shipdate >= date '1994-01-01' and l_shipdate < date '1994-01-01' + interval 1 year))
+          and s_nationkey = n_nationkey and n_name = 'CANADA'
+        order by s_name""",
     21: """select s_name, count(*) as numwait
         from supplier, lineitem l1, orders, nation
         where s_suppkey = l1.l_suppkey and o_orderkey = l1.l_orderkey and o_orderstatus = 'F'
@@ -310,6 +333,13 @@ QUERIES = {
               and l3.l_suppkey <> l1.l_suppkey and l3.l_receiptdate > l3.l_commitdate)
           and s_nationkey = n_nationkey and n_name = 'SAUDI ARABIA'
         group by s_name order by numwait desc, s_name limit 100""",
+    22: """select cntrycode, count(*) as numcust, sum(c_acctbal) as totacctbal
+        from (select substring(c_phone from 1 for 2) as cntrycode, c_acctbal from customer
+              where substring(c_phone from 1 for 2) in ('13', '31', '23', '29', '30', '18', '17')
+                and c_acctbal > (select avg(c_acctbal) from customer
+                    where c_acctbal > 0.00 and substring(c_phone from 1 for 2) in ('13', '31', '23', '29', '30', '18', '17'))
+                and not exists (select * from orders where o_custkey = c_custkey)) as custsale
+        group by cntrycode order by cntrycode""",
 }
 
 
@@ -338,7 +368,10 @@ def compare(directory):
         con.execute(f"insert into {name} select * from read_csv('{os.path.join(directory, name + '.tbl')}', delim = '|', header = false, quote = '', escape = '', columns = {{{', '.join(repr(c.split()[0]) + ': ' + repr(c.split()[1].upper()) for c in columns.split(', '))}}})")
     rows = con.execute("select count(*) from lineitem").fetchone()[0]
     failed = False
-    for n, sql in QUERIES.items():
+    # Q13 and Q15 are also asked of one database, where they have been
+    # (`tpch_groupings_of_groupings_over_one_database`).
+    of_one = [n for n in (13, 15) if os.path.exists(os.path.join(directory, "answers", f"q{n}-one.tsv"))]
+    for n, sql in [*QUERIES.items(), *((f"{n}-one", QUERIES[n]) for n in of_one)]:
         theirs = con.execute(sql).fetchall()
         path = os.path.join(directory, "answers", f"q{n}.tsv")
         if not os.path.exists(path):

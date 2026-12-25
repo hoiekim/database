@@ -815,8 +815,13 @@ impl Engine {
             // again, the database carries on from it as after a stop in
             // good order, and the archive's copy of its log continues.
             let kept = format!("{name}{ASLEEP}");
-            crate::cached::rename_side(vfs, dir, name, Some(&kept))?;
+            // The data file first, and what says which pages it lacks
+            // once that is on disk: a power cut leaves no file under the
+            // database's name without it, and one kept without it is not
+            // had back (`resume_database`).
             vfs.rename(&data_path(dir, name), &data_path(dir, &kept))?;
+            vfs.sync_dir(dir)?;
+            crate::cached::rename_side(vfs, dir, name, Some(&kept))?;
             let (newest, end) = db.log_kept();
             for generation in wal::list_logs(vfs, dir, name)? {
                 let path = wal::wal_path(dir, name, generation);
@@ -1116,7 +1121,11 @@ impl Engine {
             }
         };
         wal::remove_all_logs(vfs, dir, name)?;
+        // What says which pages are here is on disk under the name before
+        // the data file has it: a power cut leaves no file that lacks
+        // pages with nothing to say so.
         crate::cached::rename_side(vfs, dir, &temp, Some(name))?;
+        vfs.sync_dir(dir)?;
         vfs.rename(&data_path(dir, &temp), &data_path(dir, name))?;
         vfs.sync_dir(dir)?;
         let mut opened = Arc::try_unwrap(pages).unwrap_or_else(|shared| (*shared).clone());
@@ -1198,6 +1207,12 @@ impl Engine {
         if !self.inner.vfs.exists(&data_path(&self.inner.dir, &kept)) {
             return Ok(false);
         }
+        // Without what says which pages it lacks, as a power cut in the
+        // middle of keeping it or of having it back leaves it, it is not
+        // known to be the database.
+        if self.inner.options.db.layers.is_some() && !self.inner.vfs.exists(&crate::cached::side_path(&self.inner.dir, &kept)) {
+            return Ok(false);
+        }
         if self.inner.databases().contains_key(name) {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
         }
@@ -1207,6 +1222,7 @@ impl Engine {
             vfs.rename(&wal::wal_path(dir, &kept, generation), &wal::wal_path(dir, name, generation))?;
         }
         crate::cached::rename_side(vfs, dir, &kept, Some(name))?;
+        vfs.sync_dir(dir)?;
         vfs.rename(&data_path(dir, &kept), &data_path(dir, name))?;
         vfs.sync_dir(dir)?;
         let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
@@ -1297,9 +1313,16 @@ impl Engine {
             self.end_history(&old);
         }
         crate::wal::remove_all_logs(vfs, dir, name)?;
-        #[cfg(feature = "cluster")]
-        crate::cached::rename_side(vfs, dir, temp, Some(name))?;
         vfs.rename(&dir.join(format!("{temp}.db")), &dir.join(format!("{name}.db")))?;
+        // What says which pages the old file lacked goes once that file
+        // has gone on disk. Left beside the new one by a power cut, it
+        // names another history, and is not taken for the new one's
+        // (`Told::is_of`).
+        #[cfg(feature = "cluster")]
+        {
+            vfs.sync_dir(dir)?;
+            crate::cached::rename_side(vfs, dir, temp, Some(name))?;
+        }
         crate::wal::remove_all_logs(vfs, dir, temp)?;
         vfs.sync_dir(dir)?;
         let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);

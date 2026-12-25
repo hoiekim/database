@@ -889,13 +889,7 @@ pub(crate) async fn moment(state: &Arc<State>, database: &str, role: &str, parts
                 Err(e) => failed = Some(e),
             }
         }
-        // The place is let go of: nothing waits for it, and the reader
-        // does not wait for that.
-        let (gone, name) = (state.clone(), order_name(database));
-        tokio::spawn(async move {
-            let delete = Request::Delete(Delete::from("entries").key([position as i64]));
-            let _ = gone.cluster.as_ref().expect("a server in a cluster").peers.ask(&gone, &name, &delete, 1).await;
-        });
+        let_go(state, database, position);
         if let Some(e) = failed {
             return Err(e);
         }
@@ -926,6 +920,79 @@ pub(crate) async fn moment(state: &Arc<State>, database: &str, role: &str, parts
         return Ok(Some(answers));
     }
     Ok(None)
+}
+
+/// Has every shard of `shards` read at one place in the order of
+/// `database`, as `moment` does, for queries that are asked one after
+/// another: each shard in a reading transaction at that place, as
+/// `role`, on a connection this server keeps.
+pub(crate) async fn hold_moment(state: &Arc<State>, database: &str, role: &str, shards: &[u32]) -> DbResult<Vec<(u32, database_client::Kept)>> {
+    let each = |asked: Vec<BoxFuture<DbResult<(u32, database_client::Kept, Word)>>>| async move {
+        let mut asking: tokio::task::JoinSet<_> = asked.into_iter().collect();
+        let mut answered = Vec::new();
+        while let Some(joined) = asking.join_next().await {
+            answered.push(joined.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))??);
+        }
+        answered.sort_by_key(|(shard, _, _)| *shard);
+        Ok::<_, DbError>(answered)
+    };
+    // The connections first, so that little passes between a place and
+    // the reads at it.
+    let mut kept = each(
+        shards
+            .iter()
+            .map(|shard| {
+                let (state, shard, name) = (state.clone(), *shard, shard_name(database, *shard));
+                Box::pin(async move { Ok((shard, state.cluster.as_ref().expect("a server in a cluster").peers.keep(&state, &name).await?, Word::Passed)) }) as BoxFuture<_>
+            })
+            .collect(),
+    )
+    .await?;
+    let sorted: Vec<u32> = kept.iter().map(|(shard, _, _)| *shard).collect();
+    for _ in 0..RUNS {
+        let (position, time, prevs) = place(state, database, role, &sorted).await?;
+        let asked = kept.into_iter().zip(prevs).map(|((shard, mut kept, before), prev)| {
+            let (state, database) = (state.clone(), database.to_string());
+            let read = Request::Shard(Shard::Read { position, prev, time, role: role.to_string(), part: Part::Statements(Vec::new()).encode() });
+            Box::pin(async move {
+                // At a place that another shard had gone past.
+                if before != Word::Passed {
+                    kept.ask(Request::Rollback, 1).await?;
+                }
+                loop {
+                    let word = match kept.ask(read.clone(), 1).await?.pop() {
+                        Some(Response::Chunk(word)) => Word::decode(&word)?,
+                        other => return Err(DbError::new(ErrorCode::Internal, format!("shard {shard} answered {other:?} to a read at a place in the order"))),
+                    };
+                    match word {
+                        Word::Behind(ran) => bring_missed(&state, &database, shard, ran, prev).await?,
+                        Word::Yes(_) | Word::Passed => return Ok((shard, kept, word)),
+                        Word::No { error, .. } => return Err(error),
+                        other => return Err(DbError::new(ErrorCode::Internal, format!("a shard answered {other:?} to a read at a place in the order"))),
+                    }
+                }
+            }) as BoxFuture<_>
+        });
+        let answered = each(asked.collect()).await;
+        let_go(state, database, position);
+        kept = answered?;
+        if kept.iter().all(|(_, _, word)| *word != Word::Passed) {
+            return Ok(kept.into_iter().map(|(shard, kept, _)| (shard, kept)).collect());
+        }
+    }
+    Err(DbError::new(ErrorCode::Conflict, "the shards were written past every place they were to be read at: run the batch again"))
+}
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// Lets go of a place that was read at: nothing waits for it, and the
+/// reader does not wait for that.
+fn let_go(state: &Arc<State>, database: &str, position: u64) {
+    let (gone, name) = (state.clone(), order_name(database));
+    tokio::spawn(async move {
+        let delete = Request::Delete(Delete::from("entries").key([position as i64]));
+        let _ = gone.cluster.as_ref().expect("a server in a cluster").peers.ask(&gone, &name, &delete, 1).await;
+    });
 }
 
 /// What the statements of each part of an entry that committed
