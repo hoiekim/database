@@ -2255,33 +2255,51 @@ pub(crate) fn copies_for(cluster: &Cluster) -> DbResult<bool> {
 /// databases under names no client can give, with the database's
 /// password. False if a database of that name exists. What was made is
 /// undone if any of it cannot be.
-pub(crate) fn create_sharded(state: &Arc<State>, name: &str, password: &str, shards: u32) -> DbResult<bool> {
+pub(crate) async fn create_sharded(state: &Arc<State>, name: &str, password: &str, shards: u32) -> DbResult<bool> {
     use database_engine::engine::{order_name, shard_name};
     if !shards.is_power_of_two() || shards > MOST_SHARDS {
         return Err(DbError::invalid(format!("a sharded database has a power of two of shards, from 1 to {MOST_SHARDS}: not {shards}")));
     }
     let Some(note) = crate::access::secret(password) else { return Err(DbError::invalid("a database's password must not be empty")) };
     let cluster = state.cluster.as_ref().unwrap();
-    let now = cluster.catalog.newest(name).map_err(io_error)?;
+    let now = crate::session::in_place(|| cluster.catalog.newest(name)).map_err(io_error)?;
     if now.as_ref().is_some_and(|now| !now.dropped) {
         return Ok(false);
     }
     let bits = shards.trailing_zeros() as u8;
     let record = Record { note, shards: vec![bits; shards as usize], map: 1, ..Record::default() };
-    if !cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &record).map_err(io_error)? {
+    let parts: Vec<String> = (0..shards).map(|n| shard_name(name, n)).chain([order_name(name)]).collect();
+    // Every part's turn, until all are let go or what was made is undone:
+    // a part is watched for being idle from when it is noted, and making
+    // the rest may take longer than a database may sit idle. Taken before
+    // anything is written, so that nothing is left half made if whoever
+    // asked goes away while they are waited for.
+    let mut turns = Vec::new();
+    for part in &parts {
+        turns.push(cluster.turn(part).await);
+    }
+    crate::session::in_place(|| make_sharded(state, name, password, now.map_or(0, |dropped| dropped.epoch), &record, &parts))
+}
+
+/// `create_sharded`, by whoever has the turn of each of `parts`, which
+/// are the shards and then the order: `record` is to be the database's,
+/// after the one of `epoch`.
+fn make_sharded(state: &Arc<State>, name: &str, password: &str, epoch: u64, record: &Record, parts: &[String]) -> DbResult<bool> {
+    let cluster = state.cluster.as_ref().unwrap();
+    if !cluster.catalog.swap(name, epoch, record).map_err(io_error)? {
         return Ok(false);
     }
-    let parts: Vec<String> = (0..shards).map(|n| shard_name(name, n)).chain([order_name(name)]).collect();
+    let (shards, order) = (record.shards.len() as u32, database_engine::engine::order_name(name));
     let mut made = Vec::new();
     let outcome = (|| {
-        for part in &parts {
+        for part in parts {
             if !claim(state, part)? {
                 return Err(DbError::new(ErrorCode::AlreadyExists, format!("{part:?} is taken: a sharded database of this name was not wholly dropped")));
             }
             made.push(part.clone());
             let db = state.engine.create_shard(part, shards).map_err(|e| e.into_db())?;
             // The order is a database with two tables (`order.rs`).
-            if *part == order_name(name) {
+            if *part == order {
                 let mut txn = db.begin_write(state.config.lock_wait, false).map_err(|e| e.into_db())?;
                 for def in crate::order::order_tables() {
                     txn.ddl(&database_protocol::message::Ddl::CreateTable { def, if_not_exists: false }, None).map_err(|e| e.into_db())?;
@@ -2295,7 +2313,7 @@ pub(crate) fn create_sharded(state: &Arc<State>, name: &str, password: &str, sha
         // the archive, and is taken up by whichever server has the
         // fewest databases when it is first asked for. So the shards of
         // a database are spread over the servers there are.
-        for part in &parts {
+        for part in parts {
             let_go(state, part, true, false)?;
         }
         Ok(())

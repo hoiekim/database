@@ -2190,8 +2190,11 @@ database of the cluster under a name no client can give (`<name>--<n>`,
 shard is placed, woken, let go, archived and moved as any database is,
 with no code of its own for any of it. The record is made first, so
 that of two servers asked for the same name one makes it, and a part
-that cannot be made undoes the rest. What answers for the database is
-"A sharded database", below.
+that cannot be made undoes the rest. The server that makes them has
+every part's turn (`Cluster::turn`) until all are let go: making many
+may take longer than a database may sit idle, and the watch for idle
+ones would otherwise let go of a part its maker is still to let go of.
+What answers for the database is "A sharded database", below.
 
 **What is not there.** A second copy of a database in use, and so any
 takeover that loses nothing, for a database that is not sharded: the
