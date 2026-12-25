@@ -495,7 +495,10 @@ brought in.
 `database detach shop` lets a database go from the server that has it:
 its connections are told `Unavailable` at their next request, connect
 again, and it wakes on the server with the fewest. That is also how
-one is moved off a busy server by hand.
+one is moved off a busy server by hand. A dump of it that is under way
+is not waited for and goes on, as of the moment it began; the server
+then keeps no file of the database. No database is let go of as idle
+while it is dumped, nor while the others of the same dump are.
 
 **Servers spread what they are asked by themselves.** Every few seconds
 (`DATABASE_BALANCE_SECONDS`, 5) a server counts the requests it

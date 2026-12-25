@@ -604,6 +604,9 @@ pub(crate) struct Cluster {
     arriving: Mutex<HashMap<String, usize>>,
     /// The use made of each database this server has.
     uses: Mutex<HashMap<String, Arc<Activity>>>,
+    /// The databases that are being read whole for a connection that is
+    /// on none of them, counted by how many read each (`reading`).
+    read_whole: Mutex<HashMap<String, usize>>,
     /// The databases another server gave this one (`give`), and when it
     /// took each up: none of them is given away again for `WAIT_MOST`,
     /// so that what the servers say they answer, which lags, does not
@@ -759,6 +762,7 @@ impl Cluster {
             deposed: Mutex::default(),
             arriving: Mutex::default(),
             uses: Mutex::new(HashMap::new()),
+            read_whole: Mutex::default(),
             came: Mutex::new(HashMap::new()),
             to_be_merged: Mutex::new(std::collections::HashSet::new()),
             keeps_all: AtomicBool::new(false),
@@ -870,7 +874,7 @@ impl Cluster {
                     if cluster.stopping.load(Ordering::Relaxed) || !cluster.uses.lock().unwrap().get(&name).is_some_and(|now| Arc::ptr_eq(now, &watched)) {
                         return;
                     }
-                    if watched.requests.load(Ordering::Relaxed) != seen || watched.busy.load(Ordering::Relaxed) > 0 {
+                    if watched.requests.load(Ordering::Relaxed) != seen || watched.busy.load(Ordering::Relaxed) > 0 || cluster.is_read_whole(&name) {
                         continue;
                     }
                     match detach(&state, &name).await {
@@ -894,6 +898,29 @@ impl Cluster {
         activity
     }
 
+    /// Counts whoever reads all of the databases `names`, for as long as
+    /// what is returned is kept: a dump or a check, which may take longer
+    /// than a database may sit idle and need not be asked for on a
+    /// connection to the database. Counted before the databases are
+    /// looked up: see `Engine::detach_database_with`.
+    pub(crate) fn reading(state: &Arc<State>, names: &[String]) -> Option<Reading> {
+        let mut read = state.cluster.as_ref()?.read_whole.lock().unwrap();
+        for name in names {
+            *read.entry(name.clone()).or_default() += 1;
+        }
+        Some(Reading { state: state.clone(), names: names.to_vec() })
+    }
+
+    /// Whether somebody reads the database `name` now, or a request of a
+    /// connection to it is being answered.
+    fn is_read(&self, name: &str) -> bool {
+        self.is_read_whole(name) || self.uses.lock().unwrap().get(name).is_some_and(|activity| activity.busy.load(Ordering::Relaxed) > 0)
+    }
+
+    fn is_read_whole(&self, name: &str) -> bool {
+        self.read_whole.lock().unwrap().contains_key(name)
+    }
+
     /// What the waiters of the shard `name` are told by.
     pub fn turns_of(&self, name: &str) -> Arc<Turns> {
         self.turned.lock().unwrap().entry(name.to_string()).or_default().clone()
@@ -905,6 +932,27 @@ impl Cluster {
         if let Some(activity) = self.uses.lock().unwrap().remove(name) {
             activity.gone.send_replace(true);
             self.changed.notify_one();
+        }
+    }
+}
+
+/// Held by whoever reads databases whole: `Cluster::reading`.
+pub(crate) struct Reading {
+    state: Arc<State>,
+    names: Vec<String>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let Some(cluster) = &self.state.cluster else { return };
+        let mut read = cluster.read_whole.lock().unwrap();
+        for name in &self.names {
+            if let Some(count) = read.get_mut(name) {
+                *count -= 1;
+                if *count == 0 {
+                    read.remove(name);
+                }
+            }
         }
     }
 }
@@ -1964,24 +2012,24 @@ fn let_go_to(state: &Arc<State>, name: &str, record: bool, warm: bool, to: Optio
     let size = std::fs::metadata(state.config.data_dir.join(format!("{name}.db"))).map_or(u64::MAX, |file| file.len());
     // Kept, if it is this server's to keep, not more than it keeps, and
     // read by nobody now: a file that is kept may be opened and written
-    // again, and a request still reading it must find it as it was.
+    // again, and a request still reading it must find it as it was. A
+    // file that is not kept is read on by whoever has it open.
     // A request that was just answered is counted until its task has
     // let go of it, a moment after its client read the answer and may
     // have asked for this: so a moment is waited before a file is given
-    // up for being read.
-    let reading = || cluster.uses.lock().unwrap().get(name).is_some_and(|activity| activity.busy.load(Ordering::Relaxed) > 0);
+    // up for being read. Not for a dump, which takes as long as its
+    // client does.
+    let keep = record && warm && size <= cluster.warm;
     let waited = std::time::Instant::now();
-    while reading() && waited.elapsed() < Duration::from_millis(250) {
+    while keep && cluster.is_read(name) && !cluster.is_read_whole(name) && waited.elapsed() < Duration::from_millis(250) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let read_now = reading();
-    let keep = record && warm && size <= cluster.warm && !read_now;
     // What each role's password is known by, for the record: read now,
     // while the database is here to be read and takes no more changes.
     let roles = roles_of(&db);
-    let gone = db.settle(version).and_then(|()| state.engine.detach_database(&db, keep));
-    let history = match gone {
-        Ok(history) => history,
+    let gone = db.settle(version).and_then(|()| state.engine.detach_database_with(&db, || keep && !cluster.is_read(name)));
+    let (history, keep) = match gone {
+        Ok(gone) => gone,
         Err(e) => {
             // Written to again, a commit waits for its followers again.
             if handing {

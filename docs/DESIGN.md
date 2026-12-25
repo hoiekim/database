@@ -2182,6 +2182,13 @@ meanwhile, and the file is removed unread. The record is what decides,
 never the file's presence or age. What is kept is bounded
 (`DATABASE_WARM_MB`), the oldest going first; and the record says
 which server kept the file (`last`), so that the router asks it first.
+A file is kept only if nobody reads it, since it is written again once
+the database is back, and pages that were free for a new database may
+be ones an old reader is still to come to. That is looked at once the
+database can no longer be looked up here (`detach_database_with`): a
+reader is counted before it looks the database up, and so is either
+seen or finds it gone. A file that is not kept is removed by its name,
+and whoever has it open reads it to the end.
 
 **Idle is no request, not no connection.** An application's pool keeps
 connections for as long as it runs, so a database judged by its
@@ -2190,7 +2197,10 @@ one counter of its database; when a database comes to a server, one
 task is started for it, which sleeps `DATABASE_IDLE_SECONDS`, looks at
 the counter, and lets the database go if it has not moved. A database
 that is used costs one atomic add a request and one look every five
-minutes; a server with no database has no task at all. When a
+minutes; a server with no database has no task at all. An
+administrator's dump or check is on a connection to no database, and is
+counted for each database it is of (`Cluster::reading`), which is not
+idle until it ends. When a
 database goes, its connections are closed by the server rather than
 left to be told at their next request: a closed connection is found
 by the check every client makes of one that has sat idle, before it
