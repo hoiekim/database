@@ -737,7 +737,7 @@ impl Engine {
             vfs.rename(&data_path(dir, name), &data_path(dir, &kept))?;
             vfs.sync_dir(dir)?;
             crate::cached::rename_side(vfs, dir, name, Some(&kept))?;
-            let ((newest, end), _) = db.log_kept();
+            let (newest, end) = db.log_kept();
             for generation in wal::list_logs(vfs, dir, name)? {
                 let path = wal::wal_path(dir, name, generation);
                 // The file being written was begun with the room of the
@@ -982,7 +982,7 @@ impl Engine {
             // The new history: where it begins, and the one layer that
             // makes these pages its own: the header under its uuid, and
             // what the log changed.
-            changed.extend(cached.changed());
+            changed.extend(cached.changed(crate::page::PageId::MAX));
             changed.sort_unstable();
             changed.dedup();
             // No commit in it was made after now, where the log gave

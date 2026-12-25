@@ -709,7 +709,15 @@ that a build without `cluster` cannot use anyway. Any build with
 the archive whole.** A page written while a layer is being copied is
 noted again after its write, so that a copy that caught half of it is
 followed by one that has all. A layer that cannot be written leaves
-its pages noted, and the next holds them too. What the archive is
+its pages noted, and the next holds them too. So does a page past the
+end of the checkpoint the layer is of: commits go on while the archive
+is given a checkpoint's files, and pages of theirs may be written to
+the data file early. A base ends where its checkpoint ends, and a layer
+is read no further, so such a page stays noted for the next layer
+(`Cached::changed`): the next checkpoint finds it written already, and
+would not write it again. One before that end, which was free at the
+checkpoint and has been given out since, is in the base or the layer as
+it was written, or is noted again if it was written later. What the archive is
 known to hold is kept beside the data file, in `<name>.pages`, as the
 number of the log file that follows the newest checkpoint whose pages
 are all there. While every page of the file is here, that is written
