@@ -694,19 +694,22 @@ impl Objects {
     /// empty: the keys there, and the prefixes one part deeper, each
     /// without `prefix`, the latter without their slash.
     pub fn list(&self, prefix: &str) -> io::Result<(Vec<String>, Vec<String>)> {
-        self.list_before(prefix, None)
+        self.list_between(prefix, None, None)
     }
 
-    /// `list`, of the names that sort before `before` where one is
-    /// given: the listing is given in order, and no further page is
-    /// asked for once one reaches it.
-    pub fn list_before(&self, prefix: &str, before: Option<&str>) -> io::Result<(Vec<String>, Vec<String>)> {
+    /// `list`, of the names that sort after `after` and before `before`,
+    /// where they are given: the listing is given in order, and is asked
+    /// for from the first on; no further page is asked for once one
+    /// reaches the second.
+    pub fn list_between(&self, prefix: &str, after: Option<&str>, before: Option<&str>) -> io::Result<(Vec<String>, Vec<String>)> {
         let (mut keys, mut deeper) = (Vec::new(), Vec::new());
         let mut token: Option<String> = None;
         loop {
             let mut request = Request::new("GET", "").query("list-type", "2").query("delimiter", "/").query("prefix", prefix);
             if let Some(token) = &token {
                 request = request.query("continuation-token", token.clone());
+            } else if let Some(after) = after {
+                request = request.query("start-after", format!("{prefix}{after}"));
             }
             let answer = self.ask(request)?;
             if answer.status != 200 {
@@ -1103,7 +1106,12 @@ impl Vfs for ObjectVfs {
 
     #[cfg(feature = "cluster")]
     fn list_before(&self, dir: &Path, before: &str) -> io::Result<Vec<String>> {
-        Ok(self.objects.list_before(&prefix_of(dir)?, Some(before))?.0)
+        Ok(self.objects.list_between(&prefix_of(dir)?, None, Some(before))?.0)
+    }
+
+    #[cfg(feature = "cluster")]
+    fn list_after(&self, dir: &Path, after: &str) -> io::Result<Vec<String>> {
+        Ok(self.objects.list_between(&prefix_of(dir)?, Some(after), None)?.0)
     }
 
     #[cfg(feature = "cluster")]

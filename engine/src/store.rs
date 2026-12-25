@@ -579,11 +579,6 @@ impl Store {
         Ok((Store::assemble(file, cache, id, meta.clone(), free, chain_pages, limits), meta, catalog, unchecked))
     }
 
-    /// Gives a data file that nothing has open another uuid: a new
-    /// history, which no log file of the old one is taken for (see
-    /// `archive.rs`). The checkpoint is otherwise as it was, written as
-    /// the next one is, to one copy of the header and then the other: a
-    /// crash leaves the file with one uuid or the other.
     /// What the last checkpoint of a data file that nothing has open
     /// left in its header.
     #[cfg(feature = "cluster")]
@@ -592,6 +587,35 @@ impl Store {
         Ok(newest(&copies)?.clone())
     }
 
+    /// Says of the checkpoint of a data file that nothing has open that
+    /// log file `wal_gen` is the first after it, and returns the header
+    /// it then has. The caller knows that no log file from the one it
+    /// named until then up to that one holds a commit.
+    #[cfg(feature = "cluster")]
+    pub fn renumber(file: &dyn File, wal_gen: u64) -> Result<Meta> {
+        let meta = Self::peek(file)?;
+        let meta = Meta { counter: meta.counter + 1, wal_gen, ..meta };
+        write_headers(file, &meta)?;
+        Ok(meta)
+    }
+
+    /// `renumber`, of the file this store has open. The caller holds the
+    /// next checkpoint off.
+    #[cfg(feature = "cluster")]
+    pub fn renumber_checkpoint(&self, wal_gen: u64) -> Result<()> {
+        self.check_failed()?;
+        let meta = self.meta();
+        let meta = Meta { counter: meta.counter + 1, wal_gen, ..meta };
+        write_headers(&*self.file, &meta).inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+        self.alloc.lock().unwrap().meta = meta;
+        Ok(())
+    }
+
+    /// Gives a data file that nothing has open another uuid: a new
+    /// history, which no log file of the old one is taken for (see
+    /// `archive.rs`). The checkpoint is otherwise as it was, written as
+    /// the next one is, to one copy of the header and then the other: a
+    /// crash leaves the file with one uuid or the other.
     pub fn rebrand(file: &dyn File, uuid: [u8; 16]) -> Result<()> {
         let copies = read_headers(&|buf, at| read_exact_at(file, buf, at))?;
         let meta = newest(&copies)?;

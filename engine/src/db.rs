@@ -1597,6 +1597,21 @@ impl Database {
         let oldest = locals.first().copied().unwrap_or(generation);
         let continues = matches!(progress.chain, Chain::Next(next) if next >= oldest && next <= generation);
         let mut refused = None;
+        // A base is of the checkpoint its number names, and so are the
+        // layers after it: a data file whose checkpoint is older than
+        // the log file being written, with no commit since, is first
+        // given the number the base will have. Were its own left in it,
+        // a history taken up from the base would begin at a log file
+        // before the one its pages are followed by.
+        #[cfg(feature = "cluster")]
+        if self.cached.get().is_some() {
+            let named = self.store.meta().wal_gen;
+            let keep = self.options.archive_keep;
+            let due = base || !continues || progress.damaged.is_some() || self.base_due.load(Ordering::Relaxed) || (!keep.is_zero() && progress.base_time < archive::horizon(keep));
+            if named < generation && due {
+                self.store.renumber_checkpoint(generation)?;
+            }
+        }
         // A base of the data file as its checkpoint stands. Nothing a
         // checkpoint names is written again before the next, and the
         // caller holds the next one off. The log file being written is

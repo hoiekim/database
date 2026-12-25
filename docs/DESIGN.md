@@ -813,6 +813,33 @@ layer (`Engine::take_up_with`). A history is given a base of its own
 when one is next due, and the ones it carried on are then marked as
 ended.
 
+**A base has the number of its checkpoint, also in a quiet database.**
+A base is numbered by the log file being written, which may be later
+than the one the data file's checkpoint names: each checkpoint that is
+asked for closes the log file, though nothing was committed and no page
+is written. So before a base is written of a database with no commit
+since its checkpoint, the data file is given the base's number
+(`Store::renumber_checkpoint`): the header alone is written, both its
+copies, as a checkpoint writes them. The base, the layers after it, the
+log and what a shard is split from (`Database::checkpoint_layered`)
+then speak of one checkpoint by one number.
+
+A server that is in no cluster leaves the older number in its data file,
+and so in the base. Its archive may be taken up in a cluster: whoever
+does gives the new data file the base's number (`Store::renumber`), and
+reads the log from there, since the files between held nothing and may
+have been removed with all else from before the base.
+
+**A log with a file missing is not one that ends there.** Whoever takes
+a database up from its pages reads the archive's log files after them
+until one is not there. The names of those from there on are listed as
+well, and where one comes after the file that is missing, the database
+is not taken up: the commits in that file would be left out, and nobody
+told. Nor is a shard split without them (`Engine::read_log_since`). The
+listing is one request more in an object store, made at the same time as
+the first two files are asked for, so a take-up waits no longer for it
+(`Archive::logs_from`).
+
 Until it has that base, the new history is its first layer and what
 follows it. Its log begins at the file after that layer
 (`Listing::next`): the file the pages were taken at, or a later one
