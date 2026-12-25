@@ -334,6 +334,31 @@ fn columns_are_made_of_what_two_scans_have_found_unchanged() {
     assert!(!db.make_columns(&|| false).unwrap());
 }
 
+// A column that queries begin to ask for once others are kept is made by
+// the engine's own thread as the first were: every leaf of a segment
+// that lacks it counts, however many the segment has.
+#[test]
+fn a_column_asked_for_later_is_made_with_nobody_calling_for_it() {
+    let _alone = alone();
+    let vfs = MemVfs::new();
+    let engine = server(&vfs, "/a", 0);
+    let db = engine.create_database("test").unwrap();
+    fill(&db, &mut Rng::new(3), 4_000);
+    for column in ["price", "rate"] {
+        let q = Query::table("t").planned().select("sum", sum(col(column)));
+        let began = std::time::Instant::now();
+        loop {
+            let before = ROWS.load(Relaxed);
+            db.begin_read().query(&q, None).unwrap();
+            if ROWS.load(Relaxed) - before == 4_000 {
+                break;
+            }
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "{column} is still read of rows, after thirty seconds of queries");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
 // The archive holds the columns that stand, and not twice as much again
 // however often the table is written over; a new history has its own
 // once it has a base, and the files it read of the other may go.
@@ -460,12 +485,15 @@ fn columns_that_cannot_be_kept_or_read_are_read_as_rows() {
             assert!(second.take_up(&history, "test").unwrap());
             alike(&second.database("test").unwrap(), &mut rng, &format!("{file} damaged"));
         }
-        // And without it.
+        // And without it, from after the database was taken up with it.
         let image = vfs.snapshot();
-        image.remove(&Path::new(ARCHIVE).join(&history).join(file)).unwrap();
         let second = server(&image, "/c", 0);
         assert!(second.take_up(&history, "test").unwrap());
-        alike(&second.database("test").unwrap(), &mut rng, &format!("{file} gone"));
+        image.remove(&Path::new(ARCHIVE).join(&history).join(file)).unwrap();
+        let db = second.database("test").unwrap();
+        make(&db, &mut rng, &format!("{file} gone"));
+        // What it said is made again.
+        assert!(alike(&db, &mut rng, &format!("{file} gone, and made again")) > 10_000, "without {file}");
     }
 }
 

@@ -1792,7 +1792,7 @@ struct Span {
     segment: Arc<Segment>,
     /// The last of its leaves that is among them.
     leaf: usize,
-    serves: bool,
+    serves: Serves,
     from: usize,
     to: usize,
 }
@@ -1866,31 +1866,30 @@ fn read_run<P: Pages + ?Sized>(pages: &P, root: PageId, reading: &Reading, run: 
             let last = span.as_ref().map(|span| (&span.segment, span.leaf));
             if let Some((segment, leaf)) = kept.find(*id, last) {
                 // Where the span before ends, or a span of its own.
-                let goes_on = span.as_mut().filter(|span| Arc::ptr_eq(&span.segment, &segment) && span.to == segment.starts[leaf] as usize && span.serves);
+                let goes_on = span.as_mut().filter(|span| Arc::ptr_eq(&span.segment, &segment) && span.to == segment.starts[leaf] as usize && span.serves == Serves::Yes);
                 if let Some(span) = goes_on {
                     (span.leaf, span.to) = (leaf, segment.starts[leaf + 1] as usize);
                     continue;
                 }
                 let serves = match &span {
-                    Some(before) if Arc::ptr_eq(&before.segment, &segment) => if before.serves { Serves::Yes } else { Serves::No },
+                    Some(before) if Arc::ptr_eq(&before.segment, &segment) => before.serves,
                     _ => serves(&segment, reading.plan),
                 };
-                lacks = matches!(serves, Serves::Lacks);
-                if let Some(before) = span.as_mut().filter(|span| span.serves) {
+                lacks = serves == Serves::Lacks;
+                if let Some(before) = span.as_mut().filter(|span| span.serves == Serves::Yes) {
                     if !read_span(pages, kept, reading, before, &mut held, sums)? {
                         return Ok(false);
                     }
                 }
                 let (from, to) = (segment.starts[leaf] as usize, segment.starts[leaf + 1] as usize);
-                let serves = matches!(serves, Serves::Yes);
                 span = Some(Span { segment, leaf, serves, from, to });
-                if serves {
+                if serves == Serves::Yes {
                     continue;
                 }
             }
         }
         // The rows of the leaves before this one come before its own.
-        if let (Some(kept), Some(before)) = (kept, span.as_mut().filter(|span| span.serves)) {
+        if let (Some(kept), Some(before)) = (kept, span.as_mut().filter(|span| span.serves == Serves::Yes)) {
             if !read_span(pages, kept, reading, before, &mut held, sums)? {
                 return Ok(false);
             }
@@ -1912,7 +1911,7 @@ fn read_run<P: Pages + ?Sized>(pages: &P, root: PageId, reading: &Reading, run: 
             return Ok(false);
         }
     }
-    if let (Some(kept), Some(last)) = (kept, span.as_mut().filter(|span| span.serves)) {
+    if let (Some(kept), Some(last)) = (kept, span.as_mut().filter(|span| span.serves == Serves::Yes)) {
         if !read_span(pages, kept, reading, last, &mut held, sums)? {
             return Ok(false);
         }

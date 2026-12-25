@@ -533,6 +533,7 @@ struct Written {
 }
 
 /// How a segment serves a scan.
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Serves {
     Yes,
     /// Not until columns it lacks are made.
@@ -717,9 +718,18 @@ impl Columns {
         let Some((history, generation, n)) = pages.columns() else { return Ok(Vec::new()) };
         let name = map_file(generation, n);
         let damaged = || Error::corrupt(format!("{name} of {history} in the archive is damaged"));
-        let file = archive.open(history, &name)?;
-        let mut map = vec![0u8; usize::try_from(file.len()?).map_err(|_| damaged())?];
-        read_exact_at(&*file, &mut map, 0)?;
+        // One that is gone, though it was listed, names nothing: the
+        // archive did answer.
+        let read = || -> Result<Vec<u8>> {
+            let file = archive.open(history, &name)?;
+            let mut map = vec![0u8; usize::try_from(file.len()?).map_err(|_| damaged())?];
+            read_exact_at(&*file, &mut map, 0)?;
+            Ok(map)
+        };
+        let map = match read() {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::corrupt(format!("{name} of {history} is not in the archive any more"))),
+            map => map?,
+        };
         let named = map_of(&map, archive).ok_or_else(damaged)?;
         // The files' indexes, at once where that is worth doing. One
         // that cannot be had costs its own columns alone.
