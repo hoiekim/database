@@ -1267,6 +1267,43 @@ async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<(
     Ok(())
 }
 
+// R-O18. A server drops only what is its own: one whose database was
+// taken from it by force, and which has not heard of it, is told whose
+// it is. The database stays as it is on the server that has it; and the
+// first server serves its copy no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_is_not_dropped_by_the_server_it_was_taken_from() -> DbResult<()> {
+    let shared = Shared::new();
+    let nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let direct = [Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&nodes[0]))).await?, Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&nodes[1]))).await?];
+    direct[0].admin().create_database("shop", PASSWORD).await?;
+    let shop = Client::connect_url(&nodes[0].url("shop")).await?;
+    shop.create_table(events()).await?;
+    shop.insert(Insert::into("events").set("id", 1)).await?;
+    shop.close();
+    direct[0].admin().checkpoint().await?;
+    direct[1].admin().attach("shop", true).await?;
+    assert!(has_files(&nodes[0], "shop") && has_files(&nodes[1], "shop"));
+
+    let refused = direct[0].admin().drop_database("shop").await.unwrap_err();
+    assert!(refused.code == ErrorCode::Unavailable && refused.message.contains(&at(&nodes[1])), "{refused:?}");
+    let record = catalog.read("shop").unwrap().expect("another server's database is dropped in the catalog");
+    assert!(record.node == at(&nodes[1]) && record.loaded, "{record:?}");
+    until("the first server to be rid of its copy", || !has_files(&nodes[0], "shop")).await;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    assert_eq!(ids(&shop).await?, BTreeSet::from([1]));
+    shop.insert(Insert::into("events").set("id", 2)).await?;
+
+    // Dropped by the server that has it, it is gone, and its name free.
+    direct[1].admin().drop_database("shop").await?;
+    assert_eq!(catalog.read("shop").unwrap(), None);
+    direct[0].admin().create_database("shop", PASSWORD).await?;
+    assert!(Client::connect_url(&nodes[0].url("shop")).await?.describe().await?.is_empty());
+    Ok(())
+}
+
 // R-O23. A database let go by one server is taken up by another without
 // being copied: it answers from the pages it is asked for, and what the
 // first server may still do is nothing to it. Taken back by force, as

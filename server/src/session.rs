@@ -2428,58 +2428,35 @@ impl Session {
                 if password.is_empty() {
                     return Err(DbError::invalid("a database's password must not be empty"));
                 }
+                let exists = || DbError::new(ErrorCode::AlreadyExists, format!("database {name:?} already exists"));
+                #[cfg(feature = "cluster")]
+                if state.cluster.is_some() {
+                    let made = Box::pin(crate::cluster::create_database(&state, &name, &password)).await?;
+                    return if made || if_not_exists { Ok(vec![Response::Ok]) } else { Err(exists()) };
+                }
                 if state.engine.database(&name).is_ok() {
-                    return if if_not_exists { Ok(vec![Response::Ok]) } else { Err(DbError::new(ErrorCode::AlreadyExists, format!("database {name:?} already exists"))) };
+                    return if if_not_exists { Ok(vec![Response::Ok]) } else { Err(exists()) };
                 }
                 in_place(move || {
-                    // In a cluster the name is taken for all its servers
-                    // before anything is made under it here.
-                    #[cfg(feature = "cluster")]
-                    if state.cluster.is_some() {
-                        database_engine::engine::check_database_name(&name).map_err(|e| e.into_db())?;
-                        if !crate::cluster::claim(&state, &name)? {
-                            return if if_not_exists { Ok(()) } else { Err(DbError::new(ErrorCode::AlreadyExists, format!("database {name:?} already exists"))) };
-                        }
-                        let made = state.engine.create_database(&name).map_err(|e| e.into_db()).and_then(|_| state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string())));
-                        return match made {
-                            Ok(()) => crate::cluster::note_local(&state),
-                            Err(e) => {
-                                let _ = state.engine.drop_database(&name);
-                                let _ = crate::cluster::forget(&state, &name);
-                                Err(e)
-                            }
-                        };
-                    }
                     state.engine.create_database(&name).map_err(|e| e.into_db())?;
                     state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))
                 })?;
                 Ok(vec![Response::Ok])
             }
             Admin::DropDatabase { name, if_exists } => {
+                // In a cluster, also one that no server has, in the
+                // archive, and a sharded one, shard by shard.
+                #[cfg(feature = "cluster")]
+                if state.cluster.is_some() {
+                    let found = Box::pin(crate::cluster::drop_database(&state, &name)).await?;
+                    return if found || if_exists { Ok(vec![Response::Ok]) } else { Err(DbError::not_found("no such database")) };
+                }
                 if state.engine.database(&name).is_err() {
-                    // In a cluster, a database that no server has is
-                    // dropped where it is: in the archive; and a sharded
-                    // one is dropped shard by shard.
-                    #[cfg(feature = "cluster")]
-                    if state.cluster.is_some() {
-                        let (work, asked) = (state.clone(), name.clone());
-                        if let Some(record) = in_place(move || crate::cluster::sharded_record(&work, &asked))? {
-                            Box::pin(crate::cluster::drop_sharded(&state, &name, &record)).await?;
-                            return Ok(vec![Response::Ok]);
-                        }
-                        let found = in_place(move || crate::cluster::drop_elsewhere(&state, &name))?;
-                        return if found || if_exists { Ok(vec![Response::Ok]) } else { Err(DbError::not_found("no such database")) };
-                    }
                     return if if_exists { Ok(vec![Response::Ok]) } else { Err(DbError::not_found(format!("no database {name:?}"))) };
                 }
                 in_place(move || {
                     state.engine.drop_database(&name).map_err(|e| e.into_db())?;
-                    state.access.lock().unwrap().remove(&name).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
-                    #[cfg(feature = "cluster")]
-                    if state.cluster.is_some() {
-                        crate::cluster::forget(&state, &name)?;
-                    }
-                    Ok::<_, DbError>(())
+                    state.access.lock().unwrap().remove(&name).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))
                 })?;
                 Ok(vec![Response::Ok])
             }
