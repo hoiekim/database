@@ -490,7 +490,7 @@ impl Following {
             // Asked about a history this server carried on, by one that
             // has not read the database's record since: it is told
             // which history the log here is of, and promised nothing.
-            let (generation, offset) = state.engine.database(&leading.name).map(|db| db.log_kept().0).unwrap_or((0, 0));
+            let (generation, offset) = state.engine.database(&leading.name).map(|db| db.log_kept()).unwrap_or((0, 0));
             return Ok(Response::Chunk(Position { promised: mine, history: leading.history.clone(), generation, offset }.encode()));
         }
         match ask {
@@ -500,7 +500,7 @@ impl Following {
                 // An older file as far as its records go, which this
                 // server may not have looked for yet: it began to send
                 // after the file was written.
-                let end = match state.engine.database(&leading.name).map(|db| db.log_kept().0) {
+                let end = match state.engine.database(&leading.name).map(|db| db.log_kept()) {
                     Ok((newest, end)) if newest == generation => end,
                     _ => self.end_here(state, leading, generation),
                 };
@@ -510,7 +510,7 @@ impl Following {
             }
             ask => {
                 let promises = matches!(ask, Follow::Promise) && leading.promises(term, self.lead_after / 2);
-                let (generation, offset) = state.engine.database(&leading.name).map(|db| db.log_kept().0).unwrap_or((0, 0));
+                let (generation, offset) = state.engine.database(&leading.name).map(|db| db.log_kept()).unwrap_or((0, 0));
                 Ok(Response::Chunk(Position { promised: if promises { term } else { mine }, history: leading.history.clone(), generation, offset }.encode()))
             }
         }
@@ -566,7 +566,7 @@ impl Following {
         let Ok(db) = state.engine.database(name) else { return };
         // Its own copy of what it now writes is the log itself.
         self.forget(name);
-        let (at, _) = db.log_kept();
+        let at = db.log_kept();
         let leading = Arc::new(Leading {
             name: name.to_string(),
             history: record.history.clone(),
@@ -761,8 +761,9 @@ impl Following {
                         continue;
                     }
                     // The files before the archive's newest pages are
-                    // needed by nobody.
-                    match state.engine.database(&leading.name).ok().and_then(|db| db.log_kept().1) {
+                    // needed by nobody. (Not asked where the log ends: a
+                    // checkpoint may hold that while it waits for this.)
+                    match state.engine.database(&leading.name).ok().and_then(|db| db.log_layered()) {
                         Some(layered) if layered > forgotten => {
                             forgotten = layered;
                             // A copy of this history, which this one is
@@ -1512,12 +1513,12 @@ mod tests {
         txn.commit().unwrap();
         // The file it wrote those to, as it is when the next is begun
         // and the server starts again with both.
-        let (generation, end) = db.log_kept().0;
+        let (generation, end) = db.log_kept();
         let path = wal::wal_path(&dir, "shop", generation);
         let file = std::fs::read(&path).unwrap();
         assert!(end > wal::FIRST_RECORD && file.len() as u64 >= end);
         db.checkpoint().unwrap();
-        let newest = db.log_kept().0;
+        let newest = db.log_kept();
         assert!(newest.0 > generation);
         std::fs::write(&path, &file).unwrap();
         let history = database_engine::archive::history_name("shop", &db.store().meta().uuid);
