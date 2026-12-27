@@ -2581,10 +2581,17 @@ seconds, and carries any that is older than ten seconds to its shards
 as its author would have. With no entry left it looks no more until
 the order is next asked something, which is how an entry gets there:
 a server with no order, or with orders nothing is written across,
-wakes for none of this. An entry is removed from the order once every shard has its
-outcome; a shard keeps the outcomes it knows, and of each that
-committed what its part answered, until it is told that every entry up
-to a position is settled everywhere. They are kept in the catalog
+wakes for none of this. An entry is removed from the order once every
+shard has its outcome, by its author, which has then heard it, or by
+that server. One that settles it on the way to a later entry leaves it
+there, since its author may not have asked every shard yet. A shard
+keeps the outcomes it knows, and of each that committed what its part
+answered, until it is told that every entry up to a position has left
+the order. So an author hears what its entry did for as long as the
+entry is there, however late it asks; one that asks after those ten
+seconds may find the outcome gone, and answers `Connection`, that it is
+not known. They are not kept longer for it, since with one kept every
+later one is, and each vote copies them all. They are kept in the catalog
 (`aside::Shard`), the answers last, so a build that kept no answers
 reads the rest and ignores them, and a catalog it stored is read with
 none: of an entry that committed before, its shards then say only
@@ -2874,8 +2881,8 @@ are on the server that runs it, in their turns, on a blocking thread.
    to the tables in either log stops the merge, which is made at a later
    look: the rows taken were of the tables as they were.
 3. Once neither shard has a vote waiting and the order holds no entry
-   that touched either (its `ran` rows, which go once every shard of an
-   entry has its outcome), both are held, checked so again, given their
+   that touched either (its `ran` rows, which go as an entry leaves the
+   order), both are held, checked so again, given their
    last commits, and one swap of the database's record is the merge:
    the sibling's bits one fewer, the last shard gone from the map, its
    next version, and `split <sibling> <history>` with `split <last>`
