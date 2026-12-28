@@ -1402,7 +1402,8 @@ async fn a_database_let_go_of_and_written_again_under_a_dump_is_dumped_as_it_was
     let shop = Client::connect_url(&url(&router, "shop")).await?;
     for letter in ["b", "c", "d"] {
         again(false, || shop.update(Update::table("events").whole().set("body", letter.repeat(4000)))).await?;
-        direct.admin().checkpoint().await?;
+        // Its own alone: `other` may be on its way out just now.
+        again(false, || async { shop.admin().checkpoint().await }).await?;
     }
     go_on.send(()).unwrap();
     let dump = dumping.await.unwrap()?;
