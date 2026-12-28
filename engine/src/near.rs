@@ -162,6 +162,7 @@ mod tests {
     use crate::store::{Limits, Writer};
     use crate::vfs::{MemVfs, Vfs};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn store() -> Arc<Store> {
         let file = MemVfs::new().open(std::path::Path::new("near.db"), true).unwrap();
@@ -234,11 +235,18 @@ mod tests {
     // the next commit and is given the freed numbers again as soon as
     // nothing holds them back. A hold that the writer could miss
     // (`Store::pin`), or a page kept past its number's next use, would
-    // be read here as the page of a later version.
+    // be read here as the page of a later version. The writer waits for
+    // the readers at every step of its way: on a busy machine it would
+    // otherwise be done before they had read.
     #[test]
     fn readers_beside_a_writer_read_the_pages_of_the_version_they_hold() {
         use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
         const VERSIONS: u64 = 20_000;
+        // The readers are to read more versions than this, and the writer
+        // takes as many steps, one for each.
+        const WANTED: u64 = 100;
+        const STEP: u64 = VERSIONS / WANTED;
+        const PATIENCE: Duration = Duration::from_secs(60);
         let store = store();
         // The one page of each version, by the version: version `v` is
         // a page that says `v`, and the commit of `v + 1` frees it.
@@ -275,7 +283,26 @@ mod tests {
             .collect();
         let mut reused = 0;
         let mut highest = 0;
+        // Until `done`, a reader ends only by a panic, which its join
+        // below hands on.
+        let ended = || readers.iter().any(|reader| reader.is_finished());
         for version in 1..=VERSIONS {
+            // Waited for before this version is made, so that the reads
+            // are done while there are still numbers to give out.
+            if version % STEP == 0 {
+                let wanted = version / STEP;
+                let waiting = Instant::now();
+                while read.load(Ordering::Relaxed) <= wanted && !ended() {
+                    if waiting.elapsed() > PATIENCE {
+                        done.store(true, Ordering::Relaxed);
+                        panic!("the readers read {} versions by version {version}, and not more than {wanted} after {PATIENCE:?} of waiting for them", read.load(Ordering::Relaxed));
+                    }
+                    std::thread::yield_now();
+                }
+                if ended() {
+                    break;
+                }
+            }
             let mut writer = Writer::new(store.clone());
             // Leaves and branches by turns: a thread keeps the two
             // differently.
@@ -298,7 +325,7 @@ mod tests {
         // The test is of numbers given out again while readers read:
         // it must have seen both.
         assert!(reused > VERSIONS / 2, "only {reused} of {VERSIONS} pages took a number that had been another's");
-        assert!(read.load(Ordering::Relaxed) > 100, "the readers read {} versions", read.load(Ordering::Relaxed));
+        assert!(read.load(Ordering::Relaxed) > WANTED, "the readers read {} versions", read.load(Ordering::Relaxed));
     }
 
     #[test]
