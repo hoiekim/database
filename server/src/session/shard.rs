@@ -687,30 +687,35 @@ impl Session {
     async fn decide_entry(&mut self, db: Arc<Database>, position: u64, commit: bool) -> DbResult<Vec<Response>> {
         let wait = self.state.config.lock_wait;
         let turn = self.turn(wait).await?;
-        let writing = db.clone();
+        let turned = self.state.cluster.as_ref().expect("a shard is in a cluster").turns_of(&self.name);
+        let (writing, turns) = (db.clone(), turned.clone());
         let recorded = in_place(move || {
             let shard = writing.shard();
             if !shard.votes.contains_key(&position) {
                 return match shard.decided.get(&position) {
                     Some(recorded) if *recorded != commit => Err(DbError::new(ErrorCode::Internal, format!("the entry at {position} of the order has another outcome on this shard than the one it is now told"))),
                     None if position > shard.ran => Err(DbError::invalid(format!("this shard has not run the entry at {position} of the order"))),
-                    _ => Ok((writing.latest_version(), false)),
+                    _ => Ok(writing.latest_version()),
                 };
             }
             let mut txn = begin_write(&As::new(writing.clone(), None), wait, false)?;
             let vote = txn.outcome(position, commit).map_err(into_db)?;
             let version = txn.commit_start().map_err(into_db)?.map_or(writing.latest_version(), |committed| committed.version());
-            Ok((version, commit && vote.all))
+            // In the turn: whoever finds the outcome here in a later one
+            // finds that it is to be noted too.
+            if commit && vote.all {
+                turns.changed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(version)
         });
         drop(turn);
-        let (version, changed_all) = recorded?;
-        durable_commit(&As::new(db.clone(), None), version).await?;
-        let cluster = self.state.cluster.as_ref().expect("a shard is in a cluster");
-        cluster.turns_of(&self.name).tell();
-        // The cluster's record of the shard holds its roles too.
-        if changed_all {
+        durable_commit(&As::new(db.clone(), None), recorded?).await?;
+        turned.tell();
+        // The cluster's catalog holds the roles too. Also where another
+        // server had the outcome recorded, and its note is not made yet.
+        if turned.unnoted() {
             let (state, name) = (self.state.clone(), self.name.clone());
-            in_place(move || crate::cluster::note_change(&state, &name))?;
+            in_place(move || crate::cluster::note_shard(&state, &name))?;
         }
         Ok(vec![Response::Ok])
     }

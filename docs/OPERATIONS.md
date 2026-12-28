@@ -469,7 +469,9 @@ One case is narrower than it need be. If a server died between a
 change of roles and the record of it, the record has the roles as they
 were before: a connection as a role made or changed just then is
 refused until a connection with the database's own password, or the
-administrator's, has woken it.
+administrator's, has woken it. For a sharded database that server is the
+one that has its first shard, and the record is put right when it starts
+again, or as another takes that shard up.
 
 ### Administering it
 
@@ -1630,7 +1632,9 @@ named by its data file's identity as well as by its database's name.
   that read and write the same rows: see `PERFORMANCE.md`.
 - `database checkpoint`: writes everything committed into the data
   files now and empties the logs. Never needed; useful before copying
-  the files of a stopped server.
+  the files of a stopped server. Asked of the whole server, it passes
+  over a database that is dropped or let go of meanwhile, and one that
+  cannot be written is the answer once every other has its checkpoint.
 - **Slow statements.** With `DATABASE_SLOW_MS=100` the server writes a
   line to its log (standard error) for every statement that takes 100
   milliseconds or more:

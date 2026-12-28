@@ -2399,7 +2399,7 @@ impl Session {
     fn targets(&self) -> DbResult<Vec<Arc<Database>>> {
         match &self.database {
             Some(_) => Ok(vec![self.database()?.database().clone()]),
-            None => self.state.engine.names().iter().map(|n| self.state.engine.database(n).map_err(|e| e.into_db())).collect(),
+            None => Ok(self.state.engine.all()),
         }
     }
 
@@ -2506,8 +2506,14 @@ impl Session {
                 Ok(vec![Response::Names(state.engine.names())])
             }
             Admin::Checkpoint => {
-                let targets = self.targets()?;
-                in_place(move || targets.iter().try_for_each(|db| db.checkpoint())).map_err(|e| e.into_db())?;
+                match self.database {
+                    Some(_) => {
+                        let db = self.database()?;
+                        in_place(move || db.database().checkpoint())
+                    }
+                    None => in_place(move || state.engine.checkpoint_all()),
+                }
+                .map_err(|e| e.into_db())?;
                 Ok(vec![Response::Ok])
             }
             Admin::Check => {

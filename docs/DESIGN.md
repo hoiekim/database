@@ -2183,6 +2183,15 @@ sharded database goes to its record first and then to its shards: a
 split or a merge gives what it makes the password of the record it
 replaces, and fails if that is no longer the newest.
 
+The roles of a sharded database are in its record as its first shard has
+them, and the server that has that shard writes them there
+(`note_shard`): when the shard records the outcome of a change, before
+that is answered, and when the shard is taken up. The changes of one
+role by several servers then end in the record as they end in the order,
+whichever of the servers hears last that its own is made; and one whose
+server is lost is in the record once whoever finishes it from the order
+has told the first shard its outcome.
+
 **A server keeps the file of what it lets go** (`detach_database`
 with `keep`, `resume_database`). Reading a database back from the
 archive costs in proportion to its size, and the commonest waking is

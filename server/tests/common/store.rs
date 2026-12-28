@@ -44,7 +44,8 @@ pub struct Faults {
     /// How long a write of anything under the archive takes, in
     /// milliseconds: an archive that is behind what was committed.
     pub slow_archive: AtomicU64,
-    /// Uploads begun and neither completed nor given up.
+    /// Uploads begun and neither completed nor given up: counted
+    /// before the answer goes out, on which a test reads it.
     pub uploads: AtomicUsize,
     /// Requests answered, ever.
     pub requests: AtomicU64,
@@ -298,10 +299,12 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
                 held.next_upload += 1;
                 let upload = format!("upload-{}", held.next_upload);
                 held.uploads.insert(upload.clone(), BTreeMap::new());
+                faults.uploads.store(held.uploads.len(), Ordering::Relaxed);
                 answer(&mut stream, "200 OK", &[], format!("<?xml version=\"1.0\"?><InitiateMultipartUploadResult><UploadId>{upload}</UploadId></InitiateMultipartUploadResult>").as_bytes(), head)
             }
             ("POST", false) => match query.get("uploadId").and_then(|upload| held.uploads.remove(upload)) {
                 Some(parts) => {
+                    faults.uploads.store(held.uploads.len(), Ordering::Relaxed);
                     // Every part but the last is as large as the interface asks.
                     let sizes: Vec<usize> = parts.values().map(Vec::len).collect();
                     let said = String::from_utf8_lossy(&body).matches("<Part>").count();
@@ -319,11 +322,11 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
                     Some(upload) => drop(held.uploads.remove(upload)),
                     None => drop(held.objects.remove(&key)),
                 }
+                faults.uploads.store(held.uploads.len(), Ordering::Relaxed);
                 answer(&mut stream, "204 No Content", &[], b"", head)
             }
             _ => failure(&mut stream, "400 Bad Request", "InvalidRequest", head),
         };
-        faults.uploads.store(held.uploads.len(), Ordering::Relaxed);
         drop(held);
         if !sent {
             return;
