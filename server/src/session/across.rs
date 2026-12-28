@@ -694,8 +694,9 @@ impl Session {
     }
 
     /// A change to the roles: the same on every shard, at one place in
-    /// the order, and then in the cluster's record of the database,
-    /// which a connection's password is checked against.
+    /// the order. The first shard has it in the cluster's record of the
+    /// database, which a connection's password is checked against,
+    /// before it says that it has the outcome (`cluster::note_shard`).
     async fn change_roles_across(&mut self, admin: Admin) -> DbResult<Vec<Response>> {
         self.not_for_a_role_here()?;
         let secret = |password: &str| crate::access::secret(password).ok_or_else(|| DbError::invalid("a role's password must not be empty"));
@@ -710,12 +711,9 @@ impl Session {
         let known = self.known(false).await?;
         let parts = (0..known.map.bits.len() as u32).map(|shard| (shard, Part::Roles(change.clone()).of(&known.map.bits, shard))).collect();
         match order::across(&self.state, &self.name, "", parts).await? {
-            Outcome::Committed(_) => {}
-            Outcome::Refused(e) => return Err(e),
+            Outcome::Committed(_) => Ok(vec![Response::Ok]),
+            Outcome::Refused(e) => Err(e),
         }
-        let (state, name) = (self.state.clone(), self.name.clone());
-        in_place(move || crate::cluster::note_roles(&state, &name, &change))?;
-        Ok(vec![Response::Ok])
     }
 }
 
