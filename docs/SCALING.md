@@ -1404,7 +1404,8 @@ it costs no server anything (R-O17).
   before it does anything else, as a server checks a connection to a
   database it does not have now.
 - **Changes to roles go through the order** (section 5), so every shard
-  changes at one place.
+  changes at one place. The first shard's server writes them to the
+  record, as the shard has them once the change is made.
 - **Rights per table are checked by each shard for its part,** as a
   server checks them now. The coordinator holds no rights of its own: it
   sends each part as the connection's role.

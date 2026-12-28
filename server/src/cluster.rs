@@ -383,6 +383,8 @@ impl Catalog {
     /// first of that name). False, with nothing changed, if a record
     /// after that one exists already: somebody else decided first.
     pub fn swap(&self, name: &str, after: u64, to: &Record) -> io::Result<bool> {
+        #[cfg(test)]
+        tests::about_to_swap(self, name);
         if !self.shelf.link(name, after + 1, &to.text())? {
             return Ok(false);
         }
@@ -677,9 +679,19 @@ pub(crate) struct Turns {
     /// across shards holding rows of it (`Session::turn_alone`). While
     /// any does, the shard votes on no further entry.
     pub alone: std::sync::atomic::AtomicUsize,
+    /// How many changes of the shard's tables or roles have committed
+    /// here, counted in the turn each was made in.
+    pub changed: AtomicU64,
+    /// Up to which of them the catalog has the roles (`note_shard`).
+    noted: AtomicU64,
 }
 
 impl Turns {
+    /// Whether the catalog may lack a change of the shard's roles.
+    pub fn unnoted(&self) -> bool {
+        self.noted.load(Ordering::SeqCst) < self.changed.load(Ordering::SeqCst)
+    }
+
     pub fn tell(&self) {
         self.told.send_modify(|turns| *turns += 1);
     }
@@ -1097,30 +1109,6 @@ pub(crate) async fn gone_shard(state: &Arc<State>, name: &str) -> DbResult<Optio
     .await?
 }
 
-
-
-/// Brings the roles in the record of the sharded database `name` up to
-/// a change every shard has made: a connection's password is checked
-/// against the record, by a server that has none of the database.
-pub(crate) fn note_roles(state: &Arc<State>, name: &str, change: &crate::order::RoleChange) -> DbResult<()> {
-    use crate::order::RoleChange;
-    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
-    for _ in 0..64 {
-        let Some(now) = cluster.catalog.read(name).map_err(io_error)?.filter(Record::sharded) else { return Ok(()) };
-        let mut roles = now.roles.clone();
-        match change {
-            RoleChange::Create { name, secret, .. } if !roles.iter().any(|(role, _)| role == name) => roles.push((name.clone(), secret.clone())),
-            RoleChange::Secret { name, secret } => roles.iter_mut().filter(|(role, _)| role == name).for_each(|(_, kept)| *kept = secret.clone()),
-            RoleChange::Drop { name, .. } => roles.retain(|(role, _)| role != name),
-            _ => {}
-        }
-        if roles == now.roles || cluster.catalog.swap(name, now.epoch, &Record { epoch: 0, roles, ..now.clone() }).map_err(io_error)? {
-            return Ok(());
-        }
-    }
-    Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
-}
-
 /// What whoever asks a server to take up a sharded database's own name
 /// is told: it has no files, and each of its shards is taken up alone.
 fn sharded(name: &str) -> DbError {
@@ -1275,6 +1263,7 @@ async fn attach_known(state: &Arc<State>, name: &str, greeting: bool, force: boo
         cluster.activity(&state, &name);
         // From here on its log is kept on its followers too.
         cluster.following.lead(&state, &name, &loaded);
+        note_taken_up(&state, &name);
         // What taking it up ran is run again when the next is.
         crate::memory::settle_again();
         Ok(())
@@ -2203,6 +2192,69 @@ pub(crate) fn note_change(state: &Arc<State>, name: &str) -> DbResult<()> {
     Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
 }
 
+/// Brings the catalog up to the roles the shard `name`, which this
+/// server has, was given by the order: its own record, and for the first
+/// shard, which every sharded database has, the database's too, which a
+/// connection to the database is checked against.
+///
+/// By whoever has the shard, from what the shard has: so the record
+/// follows the order of the changes, however many servers ask for them,
+/// and also where the one that asked is gone, since whoever finishes the
+/// change has the shard record its outcome. That is not answered before
+/// this is done (`Turns::unnoted`).
+pub(crate) fn note_shard(state: &Arc<State>, name: &str) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("a shard is in a cluster");
+    let turns = cluster.turns_of(name);
+    let changed = turns.changed.load(Ordering::SeqCst);
+    // One that was counted may be on its way to the disk still, and is
+    // read only once it is there.
+    if let Ok(db) = state.engine.database(name) {
+        db.settle(db.latest_version()).map_err(|e| e.into_db())?;
+    }
+    note_change(state, name)?;
+    if let Some(database) = database_engine::engine::sharded_of(name).filter(|database| name == database_engine::engine::shard_name(database, 0)) {
+        note_first_shard(state, name, database)?;
+    }
+    turns.noted.fetch_max(changed, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Writes the roles of `name`, the first shard of `database`, to the
+/// database's record.
+fn note_first_shard(state: &Arc<State>, name: &str, database: &str) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("a shard is in a cluster");
+    for _ in 0..64 {
+        // The database's record, then that the shard is this server's,
+        // then its roles: they hold every change that was in the record
+        // when it was read, and one noted since has it refused.
+        let Some(now) = cluster.catalog.read(database).map_err(io_error)?.filter(Record::sharded) else { return Ok(()) };
+        let here = cluster.catalog.read(name).map_err(io_error)?.is_some_and(|shard| shard.node == cluster.node && shard.loaded);
+        // Else whoever has it notes them, as it takes it up.
+        let Some(db) = state.engine.database(name).ok().filter(|_| here) else {
+            return Err(DbError::new(ErrorCode::Unavailable, format!("{name:?} went from this server before a change of its roles was noted; reconnect")));
+        };
+        let roles = roles_of(&db);
+        if roles == now.roles || cluster.catalog.swap(database, now.epoch, &Record { epoch: 0, roles, ..now }).map_err(io_error)? {
+            return Ok(());
+        }
+    }
+    Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {database:?} changes faster than it can be brought up to date")))
+}
+
+/// `note_shard`, for the first shard of a sharded database as this
+/// server takes it up: the one that had it may have been lost between a
+/// change and the note of it. Where it fails, it is done before the
+/// shard next answers for an outcome.
+fn note_taken_up(state: &Arc<State>, name: &str) {
+    if database_engine::engine::sharded_of(name).is_none_or(|database| name != database_engine::engine::shard_name(database, 0)) {
+        return;
+    }
+    state.cluster.as_ref().expect("a shard is in a cluster").turns_of(name).changed.fetch_add(1, Ordering::SeqCst);
+    if let Err(e) = note_shard(state, name) {
+        eprintln!("database: cluster: the roles of {name:?} are not in its database's record yet: {e}");
+    }
+}
+
 /// One try of `note`: false if the record was replaced by another
 /// between its being read and its being written, or the database changed
 /// before it was written. With `remove_here` false,
@@ -2752,6 +2804,7 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
                 break;
             }
             if noted(state, &name, false)? {
+                note_taken_up(state, &name);
                 done = true;
                 break;
             }
@@ -3229,6 +3282,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    type BeforeSwap = Box<dyn FnMut(&Catalog, &str)>;
+
+    thread_local! {
+        static BEFORE_SWAP: std::cell::RefCell<Option<BeforeSwap>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn about_to_swap(catalog: &Catalog, name: &str) {
+        // Not in place meanwhile, for what it swaps itself.
+        if let Some(mut before) = BEFORE_SWAP.take() {
+            before(catalog, name);
+            BEFORE_SWAP.set(Some(before));
+        }
+    }
+
+    /// Runs `work` on this thread, and `before` each time it is about to
+    /// replace a record it has read, given the record's name: what
+    /// another server does just then.
+    fn before_each_swap<T>(before: impl FnMut(&Catalog, &str) + 'static, work: impl FnOnce() -> T) -> T {
+        BEFORE_SWAP.set(Some(Box::new(before)));
+        let done = work();
+        BEFORE_SWAP.set(None);
+        done
+    }
+
     /// Writes the record of `name` again and again for as long as
     /// `node` has it, as a change of its followers does, until dropped.
     struct Writing(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
@@ -3371,26 +3448,124 @@ mod tests {
 
     // R-O29. The record of a shard that was split is written, by the
     // server that has it, as the split is finished: each half's record
-    // names the half's history all the same.
+    // names the half's history all the same. Written each time between
+    // its being read and its being replaced, up to the last time that
+    // is tried.
     #[test]
     fn a_split_is_finished_however_often_the_record_of_a_half_is_written_meanwhile() {
         let dir = place();
         let cluster = Cluster::open_in(config(&dir, "a:1").cluster.as_ref().unwrap(), None, &dir).unwrap();
-        for round in 0..20 {
-            let database = &*format!("shop{round}").leak();
-            let shard = &*format!("{database}--0").leak();
-            assert!(cluster.catalog.swap(shard, 0, &Record { node: "a:1".into(), loaded: true, history: "whole".into(), ..Record::default() }).unwrap());
+        for times in 0..16 {
+            let (database, shard) = (format!("shop{times}"), format!("shop{times}--0"));
+            assert!(cluster.catalog.swap(&shard, 0, &Record { node: "a:1".into(), loaded: true, history: "whole".into(), ..Record::default() }).unwrap());
             let split = vec![(0, "low".to_string()), (1, "high".to_string())];
-            assert!(cluster.catalog.swap(database, 0, &Record { shards: vec![1, 1], map: 2, split, ..Record::default() }).unwrap());
-            let writing = Writing::of(&cluster.catalog, shard, "a:1");
-            assert!(crate::split::finish_split(&cluster, database).unwrap().unwrap().split.is_empty());
-            drop(writing);
+            assert!(cluster.catalog.swap(&database, 0, &Record { shards: vec![1, 1], map: 2, split, ..Record::default() }).unwrap());
+            let written = Arc::new(AtomicU64::new(0));
+            let writing = {
+                let written = written.clone();
+                move |catalog: &Catalog, name: &str| {
+                    if name == shard && written.load(Ordering::Relaxed) < times {
+                        let now = catalog.read(name).unwrap().unwrap();
+                        assert!(catalog.swap(name, now.epoch, &Record { term: now.term + 1, ..now }).unwrap());
+                        written.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            };
+            let finished = before_each_swap(writing, || crate::split::finish_split(&cluster, &database));
+            assert!(finished.unwrap().unwrap().split.is_empty());
+            assert_eq!(written.load(Ordering::Relaxed), times);
             for (n, history) in ["low", "high"].into_iter().enumerate() {
                 let half = cluster.catalog.read(&format!("{database}--{n}")).unwrap().unwrap();
-                assert_eq!((half.history.as_str(), half.node.as_str()), (history, ""), "round {round}");
+                assert_eq!((half.history.as_str(), half.node.as_str()), (history, ""), "written {times} times");
             }
         }
         drop(cluster);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first shard of a sharded database `shop`, on the server of
+    /// `state`, with the role `clerk`: made without the order.
+    fn first_shard(state: &Arc<State>) -> Arc<database_engine::db::Database> {
+        assert!(claim(state, "shop--0").unwrap());
+        let db = state.engine.create_shard("shop--0", 1).unwrap();
+        state.access.lock().unwrap().set("shop--0", "a-password").unwrap();
+        change(&db, |tx| tx.create_role("clerk", &[1; 48], false));
+        note_local(state).unwrap();
+        assert!(state.cluster.as_ref().unwrap().catalog.swap("shop", 0, &Record { shards: vec![0], map: 1, ..Record::default() }).unwrap());
+        db
+    }
+
+    fn change(db: &Arc<database_engine::db::Database>, change: impl FnOnce(&mut database_engine::write::Tx) -> database_engine::error::Result<()>) {
+        let mut txn = db.begin_write(Duration::from_secs(5), false).unwrap();
+        txn.change_roles(change).unwrap();
+        txn.commit().unwrap();
+    }
+
+    // R-O21, R-A4. The record of a sharded database is written, and a
+    // role changed once more, between the reading of the two and the
+    // writing: the record keeps what was written, and has the role as it
+    // is. A shard that is another server's by now says nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_roles_of_a_sharded_database_are_noted_as_its_first_shard_has_them() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let catalog = &state.cluster.as_ref().unwrap().catalog;
+        let db = first_shard(&state);
+        let mut meanwhile = {
+            let db = db.clone();
+            Some(move |catalog: &Catalog| {
+                change(&db, |tx| tx.set_role_secret("clerk", &[2; 48]));
+                let now = catalog.read("shop").unwrap().unwrap();
+                assert!(catalog.swap("shop", now.epoch, &Record { note: vec![9; 48], ..now }).unwrap());
+            })
+        };
+        let writing = move |catalog: &Catalog, name: &str| {
+            if name == "shop" {
+                meanwhile.take().into_iter().for_each(|write| write(catalog));
+            }
+        };
+        before_each_swap(writing, || note_shard(&state, "shop--0")).unwrap();
+        let noted = catalog.read("shop").unwrap().unwrap();
+        assert_eq!((noted.roles, noted.note), (vec![("clerk".to_string(), vec![2; 48])], vec![9; 48]));
+
+        // Taken over, and the role changed there.
+        let shard = catalog.read("shop--0").unwrap().unwrap();
+        assert!(catalog.swap("shop--0", shard.epoch, &Record { node: "b:1".into(), ..shard }).unwrap());
+        let now = catalog.read("shop").unwrap().unwrap();
+        let there = Record { roles: vec![("clerk".into(), vec![3; 48])], ..now.clone() };
+        assert!(catalog.swap("shop", now.epoch, &there).unwrap());
+        assert_eq!(note_shard(&state, "shop--0").unwrap_err().code, ErrorCode::Unavailable);
+        assert_eq!(catalog.read("shop").unwrap().unwrap().roles, there.roles);
+        drop((db, state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O21, R-A4. A server lost between a change of the roles and the
+    // note of it leaves the record of the sharded database as it was
+    // before: whoever has the first shard next puts it right, that
+    // server as it starts again or another as it takes the shard up. A
+    // role that was dropped is then gone from it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_roles_that_was_not_noted_is_noted_by_whoever_has_the_first_shard_next() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let catalog = &state.cluster.as_ref().unwrap().catalog;
+        let db = first_shard(&state);
+        note_shard(&state, "shop--0").unwrap();
+        let roles = || catalog.read("shop").unwrap().unwrap().roles;
+        assert_eq!(roles(), [("clerk".to_string(), vec![1; 48])]);
+
+        change(&db, |tx| tx.set_role_secret("clerk", &[2; 48]));
+        let starting = state.clone();
+        crate::spawn_blocking(move || begin(&starting)).await.unwrap().unwrap();
+        assert_eq!(roles(), [("clerk".to_string(), vec![2; 48])]);
+
+        change(&db, |tx| tx.drop_role("clerk", false));
+        detach(&state, "shop--0").await.unwrap();
+        assert_eq!(roles().len(), 1);
+        attach(&state, "shop--0", false, false).await.unwrap();
+        assert!(roles().is_empty());
+        drop((db, state));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

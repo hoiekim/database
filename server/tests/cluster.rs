@@ -174,6 +174,19 @@ impl Shared {
         .await
     }
 
+    /// A server that listens at `port`, and that every server reaches,
+    /// itself too, through what stands `between`.
+    async fn node_behind(&self, port: u16, between: &Between) -> TestServer {
+        let (archive, cluster, objects, settle_after) = (self.archive(), self.cluster(), self.objects(), self.settle_after);
+        TestServer::start_with(TempDir::new(), move |config| {
+            config.objects = objects;
+            config.listen = ([127, 0, 0, 1], port).into();
+            config.archive = Some(archive);
+            config.cluster = Some(ClusterConfig { idle: Duration::ZERO, settle_after, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{}", between.port)) });
+        })
+        .await
+    }
+
     async fn router(&self) -> Router {
         Router::start(RouterConfig { objects: self.objects(), ..RouterConfig::new(self.cluster()) }).await.unwrap()
     }
@@ -1389,7 +1402,8 @@ async fn a_database_let_go_of_and_written_again_under_a_dump_is_dumped_as_it_was
     let shop = Client::connect_url(&url(&router, "shop")).await?;
     for letter in ["b", "c", "d"] {
         again(false, || shop.update(Update::table("events").whole().set("body", letter.repeat(4000)))).await?;
-        direct.admin().checkpoint().await?;
+        // Its own alone: `other` may be on its way out just now.
+        again(false, || async { shop.admin().checkpoint().await }).await?;
     }
     go_on.send(()).unwrap();
     let dump = dumping.await.unwrap()?;
@@ -4623,7 +4637,10 @@ impl Between {
                                 asked.extend_from_slice(&out[..n]);
                                 {
                                     let mut lose = lose.lock().unwrap();
-                                    if lose.as_ref().is_some_and(|(database, mark)| holds(&asked, database) && holds(&asked, mark)) {
+                                    // In what has just come: a connection
+                                    // may have carried its like before.
+                                    let new = |mark: &str| asked.len().saturating_sub(n + mark.len() - 1);
+                                    if lose.as_ref().is_some_and(|(database, mark)| holds(&asked, database) && holds(&asked[new(mark)..], mark)) {
                                         (*lose, lost) = (None, true);
                                     }
                                 }
@@ -4851,6 +4868,116 @@ async fn a_transaction_across_shards_left_in_the_order_is_finished_by_the_server
     assert!(order.query(Query::table("entries").planned()).await?.is_empty() && order.query(Query::table("ran").planned()).await?.is_empty(), "the order holds nothing that is finished");
     assert_eq!((quantity(here).await?, quantity(there).await?), (2, 2));
     assert_eq!((waiting_on(&shards[0]).await?, waiting_on(&shards[1]).await?), (0, 0));
+    Ok(())
+}
+
+/// A sharded database `shop` of two shards with a role `reporting`,
+/// every part of it on `node`.
+async fn shop_with_a_role_on(node: &TestServer) -> DbResult<Client> {
+    let administrator = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(node))).await?;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    for part in ["shop--0", "shop--1", "shop--order"] {
+        administrator.admin().attach(part, false).await?;
+    }
+    let shop = Client::connect_url(&node.url("shop")).await?;
+    shop.roles().create("reporting", "first").await?;
+    Ok(shop)
+}
+
+/// Whether the record of `shop` has the role `reporting` with `password`.
+fn role_opens(catalog: &Catalog, password: &str) -> bool {
+    let record = catalog.read("shop").unwrap().unwrap();
+    record.roles.iter().any(|(role, secret)| role == "reporting" && hoie_database::sha256(&[&secret[..16], password.as_bytes()].concat())[..] == secret[16..])
+}
+
+// R-O21, R-A4. Two servers change one role of a sharded database, and
+// the one whose change is first in the order hears last that it is
+// done: what opens the database is what the second change made of the
+// role, as on the shards.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_changes_of_a_role_from_two_servers_the_later_in_the_order_stands() -> DbResult<()> {
+    let shared = Shared::new();
+    let listen = free_port();
+    let between = Between::start(listen).await;
+    let second = shared.node_behind(listen, &between).await;
+    let shop = shop_with_a_role_on(&second).await?;
+    let first = shared.node(Duration::ZERO).await;
+    let router = shared.router().await;
+    let at_first = Client::connect_url(&first.url("shop")).await?;
+    // The last a server asks for a change is that its entry leaves the
+    // order: a delete from the table `entries`, as it is written.
+    let done = "\u{c}\u{7}entries";
+
+    let (came, lose) = between.hold("shop--order", done);
+    let earlier = tokio::spawn({
+        let shop = at_first.clone();
+        async move { shop.roles().set_password("reporting", "earlier").await }
+    });
+    tokio::time::timeout(Duration::from_secs(60), came).await.expect("the first is made").expect("the first is made");
+    shop.roles().set_password("reporting", "later").await?;
+    assert!(!earlier.is_finished(), "the first change was answered before the second was made");
+    drop(lose);
+    earlier.await.unwrap()?;
+    assert!(!admitted(&router, "shop", "reporting", "earlier").await, "the password from before opens it");
+    assert!(admitted(&router, "shop", "reporting", "later").await, "the password it was given last does not");
+
+    // Dropped, and made again by the other.
+    let (came, lose) = between.hold("shop--order", done);
+    let dropped = tokio::spawn(async move { at_first.roles().drop("reporting").await });
+    tokio::time::timeout(Duration::from_secs(60), came).await.expect("the first is made").expect("the first is made");
+    shop.roles().create("reporting", "again").await?;
+    assert!(!dropped.is_finished(), "the role was dropped before it was made again");
+    drop(lose);
+    dropped.await.unwrap()?;
+    assert!(admitted(&router, "shop", "reporting", "again").await, "the role is on the shards, and opens nothing");
+    assert!(!admitted(&router, "shop", "reporting", "later").await);
+    shop.roles().drop("reporting").await?;
+    assert!(!admitted(&router, "shop", "reporting", "again").await, "a dropped role opens it");
+    Ok(())
+}
+
+// R-O21, R-O22, R-A4. A change of a role whose server is not heard of
+// again is finished from the order, and is then what opens the database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_a_role_left_in_the_order_is_in_the_record_once_it_is_finished() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.settle_after = SETTLE_AFTER;
+    let listen = free_port();
+    let between = Between::start(listen).await;
+    let second = shared.node_behind(listen, &between).await;
+    let _shop = shop_with_a_role_on(&second).await?;
+    let first = shared.node(Duration::ZERO).await;
+    let catalog = shared.catalog();
+    // It never hears that shard 1 has voted.
+    let (came, _lose) = between.hold("shop--1", "reporting");
+    let at_first = Client::connect_url(&first.url("shop")).await?;
+    let asked = tokio::spawn(async move { at_first.roles().set_password("reporting", "second").await });
+    tokio::time::timeout(Duration::from_secs(60), came).await.expect("shard 1 votes").expect("shard 1 votes");
+    until("the change to be in the record", || role_opens(&catalog, "second")).await;
+    assert!(!asked.is_finished() && !role_opens(&catalog, "first"));
+    Ok(())
+}
+
+// R-O21, R-A4. A change of a role whose record could not be written is
+// not answered as made, and is in the record once it can be.
+#[cfg(not(feature = "objects"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_a_role_that_could_not_be_noted_is_noted_when_it_can_be() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.settle_after = SETTLE_AFTER;
+    let node = shared.node(Duration::ZERO).await;
+    let shop = shop_with_a_role_on(&node).await?;
+    // The database's records cannot be read.
+    let (records, away) = (shared.cluster().join("db/shop"), shared.cluster().join("away"));
+    std::fs::rename(&records, &away).unwrap();
+    std::fs::write(&records, "").unwrap();
+    let unknown = shop.roles().set_password("reporting", "second").await.unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::Connection, "{unknown}");
+    std::fs::remove_file(&records).unwrap();
+    std::fs::rename(&away, &records).unwrap();
+    let catalog = shared.catalog();
+    until("the change to be in the record", || role_opens(&catalog, "second")).await;
+    assert!(!role_opens(&catalog, "first"));
     Ok(())
 }
 
