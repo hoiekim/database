@@ -1,0 +1,28 @@
+name: macos
+
+# What needs a macOS runner, apart from `ci`: when GitHub has none free it
+# cancels the job, the run counts as failed, and `cd` deploys only what a
+# whole run of `ci` passed. Nothing here is deployed.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  # The client that `swift` tests in `ci`, on macOS, where its TLS is
+  # Apple's Network framework (which no Linux runner compiles), against a
+  # server built here. The build compiles `HoieDatabase` too; its tests,
+  # which need the library, run on Linux alone.
+  swift-macos:
+    runs-on: macos-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server
+        run: cargo build -p hoie-database --locked --features tls,cluster
+      - name: Client
+        run: |
+          swift --version
+          swift build
+          swift test --filter HoieDatabaseClientTests
