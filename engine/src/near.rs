@@ -239,10 +239,16 @@ mod tests {
     fn readers_beside_a_writer_read_the_pages_of_the_version_they_hold() {
         use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
         const VERSIONS: u64 = 20_000;
+        // The writer is done with those in a few hundredths of a second,
+        // in which readers that share its processor get hardly a turn:
+        // it goes on until they have read `READ` versions, up to this
+        // many of its own.
+        const MOST: u64 = 50 * VERSIONS;
+        const READ: u64 = 100;
         let store = store();
         // The one page of each version, by the version: version `v` is
         // a page that says `v`, and the commit of `v + 1` frees it.
-        let page_of_version: Arc<Vec<AtomicU32>> = Arc::new((0..=VERSIONS).map(|_| AtomicU32::new(0)).collect());
+        let page_of_version: Arc<Vec<AtomicU32>> = Arc::new((0..=MOST).map(|_| AtomicU32::new(0)).collect());
         let says = |page: &[u8]| u64::from_le_bytes(page[HEADER..HEADER + 8].try_into().unwrap());
         let (done, read) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let readers: Vec<_> = (0..4)
@@ -275,7 +281,9 @@ mod tests {
             .collect();
         let mut reused = 0;
         let mut highest = 0;
-        for version in 1..=VERSIONS {
+        let mut version = 0;
+        while version < VERSIONS || (version < MOST && read.load(Ordering::Relaxed) <= READ) {
+            version += 1;
             let mut writer = Writer::new(store.clone());
             // Leaves and branches by turns: a thread keeps the two
             // differently.
@@ -297,8 +305,8 @@ mod tests {
         }
         // The test is of numbers given out again while readers read:
         // it must have seen both.
-        assert!(reused > VERSIONS / 2, "only {reused} of {VERSIONS} pages took a number that had been another's");
-        assert!(read.load(Ordering::Relaxed) > 100, "the readers read {} versions", read.load(Ordering::Relaxed));
+        assert!(reused > version / 2, "only {reused} of {version} pages took a number that had been another's");
+        assert!(read.load(Ordering::Relaxed) > READ, "the readers read {} versions", read.load(Ordering::Relaxed));
     }
 
     #[test]
