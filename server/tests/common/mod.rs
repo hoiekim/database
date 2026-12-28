@@ -54,6 +54,43 @@ pub fn free_port() -> u16 {
     panic!("no port between {FIRST} and {} is free", FIRST + PORTS);
 }
 
+/// Has `server` make a checkpoint of all its databases, `a` to `d`, and
+/// `c` go by `go` in the middle of it: once `a` has its checkpoint, so
+/// that the server has set out, and while a writer of `b` keeps it from
+/// getting further. Fails unless the checkpoint of all is answered as
+/// made, and `d`, which comes after `c`, has one.
+pub async fn a_checkpoint_of_all_while_one_goes<F: std::future::Future<Output = DbResult<()>>>(server: &TestServer, go: impl FnOnce() -> F) -> DbResult<()> {
+    // The number of the log file a database writes to: a checkpoint
+    // that has something to write begins the next.
+    let log = |name: &str| {
+        let begins = format!("{name}.wal-");
+        std::fs::read_dir(server.dir.path()).unwrap().filter_map(|file| file.unwrap().file_name().to_str()?.strip_prefix(&begins)?.parse::<u64>().ok()).max().expect("a database has a log file")
+    };
+    let mut clients = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let client = server.client(name).await;
+        client.create_table(TableDef::new("t").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await?;
+        clients.push(client);
+    }
+    let (a, d) = (log("a"), log("d"));
+    let writer = clients[1].begin().await?;
+    let administrator = server.admin().await;
+    let all = tokio::spawn(async move { administrator.admin().checkpoint().await });
+    for _ in 0..3000 {
+        if log("a") > a {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(log("a") > a && log("d") == d && !all.is_finished(), "the checkpoint of all waits for the writer of `b`");
+    go().await?;
+    assert!(!all.is_finished());
+    writer.rollback().await?;
+    all.await.unwrap()?;
+    assert!(log("d") > d, "what comes after the one that went has no checkpoint");
+    Ok(())
+}
+
 /// A directory under the system's temporary one, removed when dropped.
 pub struct TempDir(PathBuf);
 
