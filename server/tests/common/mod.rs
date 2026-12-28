@@ -43,8 +43,11 @@ pub fn free_port() -> u16 {
     static GIVEN: AtomicU32 = AtomicU32::new(0);
     for _ in 0..PORTS {
         let port = (FIRST + (std::process::id().wrapping_mul(7919).wrapping_add(GIVEN.fetch_add(1, Ordering::Relaxed))) % PORTS) as u16;
-        // Something else on this machine may hold it.
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        // Something else on this machine may listen there. Asked by a
+        // connection, and not by listening there a moment: a process
+        // another test starts in that moment has the listener too, until
+        // it runs its own program, and the port is taken for as long.
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
             return port;
         }
     }
