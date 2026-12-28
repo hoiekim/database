@@ -263,6 +263,15 @@ async fn databases_are_separate_and_guarded() -> DbResult<()> {
 }
 
 // R-O2: neither the server nor any database accepts an empty password.
+// R-O2. A checkpoint of the whole server makes one of every database
+// that is there, though one of them is dropped as it is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_of_every_database_passes_over_one_that_is_dropped_meanwhile() -> DbResult<()> {
+    let server = TestServer::start().await;
+    let administrator = server.admin().await;
+    a_checkpoint_of_all_while_one_goes(&server, || async { administrator.admin().drop_database("c").await }).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn empty_passwords_are_refused_for_databases_and_the_server() -> DbResult<()> {
     let dir = TempDir::new();

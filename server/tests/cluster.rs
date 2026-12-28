@@ -4890,6 +4890,16 @@ fn role_opens(catalog: &Catalog, password: &str) -> bool {
     record.roles.iter().any(|(role, secret)| role == "reporting" && hoie_database::sha256(&[&secret[..16], password.as_bytes()].concat())[..] == secret[16..])
 }
 
+// R-O17, R-O18. A checkpoint of a whole server passes over a database
+// that is let go of as it is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_of_every_database_passes_over_one_that_is_let_go_meanwhile() -> DbResult<()> {
+    let shared = Shared::new();
+    let node = shared.node(Duration::ZERO).await;
+    let administrator = node.admin().await;
+    a_checkpoint_of_all_while_one_goes(&node, || async { administrator.admin().detach("c").await }).await
+}
+
 // R-O21, R-A4. Two servers change one role of a sharded database, and
 // the one whose change is first in the order hears last that it is
 // done: what opens the database is what the second change made of the

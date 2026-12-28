@@ -1638,12 +1638,31 @@ impl Engine {
         names
     }
 
+    /// Every database there is now, in the order of their names: but for
+    /// one that is being restored, which is none yet.
+    pub fn all(&self) -> Vec<Arc<Database>> {
+        let mut all: Vec<Arc<Database>> = self.inner.databases().iter().filter(|(name, _)| !name.contains(RESTORING)).map(|(_, db)| db.clone()).collect();
+        all.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+        all
+    }
+
+    /// Makes a checkpoint of every database, one after the other. What
+    /// one of them fails with is returned once the others have theirs.
     pub fn checkpoint_all(&self) -> Result<()> {
-        let dbs: Vec<Arc<Database>> = self.inner.databases().values().cloned().collect();
-        for db in dbs {
-            db.checkpoint()?;
+        let mut outcome = Ok(());
+        for db in self.all() {
+            let made = db.checkpoint();
+            // One that was dropped, replaced or let go of since refuses
+            // in the words of one that a disk error stopped. That one is
+            // still the engine's; the other was taken from it before it
+            // refused anything, and has nothing left to write here.
+            let gone = || !self.inner.databases().get(db.name()).is_some_and(|now| Arc::ptr_eq(now, &db));
+            if matches!(made, Err(Error::Db(_))) && gone() {
+                continue;
+            }
+            outcome = outcome.and(made);
         }
-        Ok(())
+        outcome
     }
 
     /// How many times the checkpointing thread has looked at the

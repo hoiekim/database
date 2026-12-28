@@ -1552,6 +1552,49 @@ fn a_header_copy_damaged_at_rest_loses_no_commit() {
     }
 }
 
+// ------------------------------------------ a checkpoint of every database
+
+/// The disk fails under one of three databases: the checkpoint of all is
+/// answered with that, once the other two have theirs, and again for as
+/// long as that database is there. Once it is dropped there is nothing
+/// left to fail.
+#[test]
+fn a_checkpoint_of_every_database_says_which_the_disk_failed_after_the_others_are_made() {
+    let vfs = MemVfs::new();
+    let engine = try_start(&vfs).unwrap();
+    let dbs: Vec<_> = ["a", "b", "c"].into_iter().map(|name| engine.create_database(name).unwrap()).collect();
+    let commit = |db: &Arc<Database>, table: &str| {
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        txn.ddl(&Ddl::CreateTable { def: TableDef::new(table).column(ColumnDef::new("id", Type::Int)).primary_key(["id"]), if_not_exists: false }, None).unwrap();
+        txn.commit().unwrap();
+    };
+    // The number of the log file each writes to: a checkpoint that has
+    // something to write begins the next, and lets go of the one before.
+    let logs = || {
+        let files = vfs.list(dbs[0].dir()).unwrap();
+        ["a", "b", "c"].map(|name| files.iter().filter_map(|file| wal_generation(name, file)).collect::<Vec<_>>())
+    };
+    dbs.iter().for_each(|db| commit(db, "first"));
+    let before = logs();
+    vfs.set_plan(Some(Box::new(|op: &Op| match op.kind {
+        OpKind::Write { .. } if op.path.file_name().is_some_and(|name| name.to_str().unwrap().starts_with("b.")) => Fault::Fail(std::io::ErrorKind::Other),
+        _ => Fault::None,
+    })));
+    assert!(matches!(engine.checkpoint_all(), Err(Error::Io(_))));
+    vfs.set_plan(None);
+    let after = logs();
+    assert!(after[0] > before[0] && after[2] > before[2] && after[0].len() == 1 && after[2].len() == 1, "{before:?} {after:?}");
+    assert!(dbs[1].has_failed());
+
+    commit(&dbs[0], "second");
+    commit(&dbs[2], "second");
+    assert!(matches!(engine.checkpoint_all(), Err(Error::Db(e)) if e.code == ErrorCode::Unavailable && e.message.contains("\"b\"")));
+    let again = logs();
+    assert!(again[0] > after[0] && again[2] > after[2], "{after:?} {again:?}");
+    engine.drop_database("b").unwrap();
+    engine.checkpoint_all().unwrap();
+}
+
 // ------------------------------------------------ the commit that panics
 
 /// Between a commit's record reaching the log and the commit becoming
