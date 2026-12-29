@@ -76,33 +76,40 @@ async fn a_dump_taken_under_load_restores_whole() -> DbResult<()> {
         }
     });
     let admin = server.admin().await;
-    let mut dump = Vec::new();
-    // How many commit while one dump is taken is up to the machine: the
-    // dump to restore is the first beside which enough did.
+    // How many commit while one dump is taken is up to the machine, which
+    // may be slow at the one and quick at the other: dumps are taken until
+    // enough did beside them all, and each that had any beside it is
+    // restored, into a new, empty server.
+    let mut beside = 0;
     let dumping = Instant::now();
-    loop {
-        dump.clear();
+    let (fresh_server, restored) = loop {
+        let mut dump = Vec::new();
         let before = committed.load(Ordering::Relaxed);
         let bytes = admin.admin().dump(&[], &mut dump).await?;
         let during = committed.load(Ordering::Relaxed) - before;
         assert_eq!(bytes as usize, dump.len());
-        // A writer that ended by itself panicked, and says so below.
-        if during > 10 || writer.is_finished() {
-            break;
+        // Until `stop`, the writer ends only by a panic.
+        assert!(!writer.is_finished(), "the writer failed: {:?}", writer.await);
+        assert!(dumping.elapsed() < Duration::from_secs(60), "writes went on during the dumps: {beside} did in a minute of them");
+        if during == 0 {
+            continue;
         }
-        assert!(dumping.elapsed() < Duration::from_secs(60), "writes went on during the dump: {during} did during the last, after a minute of dumps");
-    }
+        let fresh_server = TestServer::start().await;
+        fresh_server.admin().await.admin().restore(&mut dump.as_slice(), false).await?;
+        // The databases' passwords came with it.
+        let restored = Client::connect_url(&fresh_server.url("test")).await?;
+        assert_paired(&restored).await?;
+        beside += during;
+        if beside > 10 {
+            break (fresh_server, restored);
+        }
+    };
     stop.store(true, Ordering::Relaxed);
     writer.await.unwrap();
 
-    // Into a new, empty server.
-    let fresh_server = TestServer::start().await;
+    // The last of them holds all the rest too.
     let fresh_admin = fresh_server.admin().await;
-    fresh_admin.admin().restore(&mut dump.as_slice(), false).await?;
     assert_eq!(fresh_admin.admin().list_databases().await?, ["second", "test"]);
-    // The databases' passwords came with it.
-    let restored = Client::connect_url(&fresh_server.url("test")).await?;
-    assert_paired(&restored).await?;
     let notes = restored.query(Query::table("notes").whole()).await?;
     assert_eq!(notes.len(), 2);
     assert_eq!(notes.first().unwrap().get::<String>("body")?, long);
