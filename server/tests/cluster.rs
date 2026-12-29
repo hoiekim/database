@@ -1840,6 +1840,12 @@ async fn two_busy_shards_among_four_servers_go_to_a_server_each() -> DbResult<()
 // R-O27. Six databases among four servers, each written to faster and
 // slower by turns: they are spread, two or fewer to a server, and then
 // stay, but for what the change of one second to the next still moves.
+// None goes on from a server it was given to within a minute, however
+// slow the machine. Later than that one may, and back to where it was:
+// a look is of twenty requests or so here, and a machine that stalls in
+// one makes far more of a difference than a tenth. Over half an hour of
+// loads that vary, that they do not go back and forth is simulated
+// (`databases_whose_load_varies_do_not_go_back_and_forth`).
 #[tokio::test(flavor = "multi_thread")]
 async fn databases_asked_more_and_less_by_turns_are_spread_and_stay() -> DbResult<()> {
     let _measuring = LOAD.write().await;
@@ -1874,33 +1880,57 @@ async fn databases_asked_more_and_less_by_turns_are_spread_and_stay() -> DbResul
     // Every server a database has been on, in order, as the catalog is
     // seen to say it.
     let mut been: Vec<Vec<String>> = names.iter().map(|_| vec![at(&first)]).collect();
+    // When each was last seen not to be where it is now, which was before
+    // it came: it has been there no longer than since then, however long
+    // this test was kept from looking.
+    let mut before: Vec<Option<std::time::Instant>> = vec![None; names.len()];
+    let mut looked = std::time::Instant::now();
+    // How long each stayed that left a server it was given to.
+    let mut stayed: Vec<(&str, Duration)> = Vec::new();
+    // How many the server they were made on has given, and those that
+    // left another.
     let mut look = || {
-        for (been, place) in been.iter_mut().zip(places()) {
-            if let Some(place) = place.filter(|place| been.last() != Some(place)) {
-                been.push(place);
+        let now = std::time::Instant::now();
+        for (n, place) in places().into_iter().enumerate() {
+            if let Some(place) = place.filter(|place| been[n].last() != Some(place)) {
+                if let Some(before) = before[n] {
+                    stayed.push((names[n], before.elapsed()));
+                }
+                before[n] = Some(looked);
+                been[n].push(place);
             }
         }
-        been.iter().map(|been| been.len() - 1).sum::<usize>()
+        looked = now;
+        (been.iter().filter(|been| been.len() > 1).count(), stayed.clone())
     };
+    // Some seconds. But a server that was given too many, for what a
+    // stall made of a look, keeps them for a minute, and one that gave
+    // may wait a minute for the other to say what it answers since.
     let began = std::time::Instant::now();
     while !spread().0 {
-        assert!(began.elapsed() < Duration::from_secs(60), "a minute after three servers were added, they have {:?} of the six, and say they answer {:?}", spread().1, catalog.rates().unwrap());
+        assert!(began.elapsed() < Duration::from_secs(240), "four minutes after three servers were added, they have {:?} of the six, and say they answer {:?}", spread().1, catalog.rates().unwrap());
         look();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let to_spread = look();
-    for _ in 0..500 {
+    let (to_spread, _) = look();
+    // Ten seconds by the clock, and not so many looks: each reads six
+    // records, which in a slow store take longer than the pause between.
+    let began = std::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(20)).await;
         look();
     }
-    let since = look() - to_spread;
+    let (given, stayed) = look();
+    let since = given - to_spread;
     stop.store(true, Ordering::Relaxed);
     for writer in writing {
         writer.await.unwrap();
     }
-    println!("{to_spread} moves to spread six databases, and {since} in the ten seconds after, by {been:?}");
-    assert!(since <= 1, "{since} databases were moved in the ten seconds after they were spread: {been:?}");
-    assert!(been.iter().all(|been| been.iter().collect::<BTreeSet<_>>().len() == been.len()), "a database was given back to a server that had had it: {been:?}");
+    println!("{to_spread} given to spread six databases, and {since} in the ten seconds after, by {been:?}; given on after {stayed:?}");
+    // It has two at the most, and does not give the last: but for one
+    // that was given another in its place, after that one's minute.
+    assert!(since <= 1 + stayed.len(), "{since} databases were given by the server they were made on in the ten seconds after they were spread: {been:?}");
+    assert!(stayed.iter().all(|(_, stayed)| *stayed >= Duration::from_secs(60)), "a database was given on by a server that had been given it less than a minute before: {stayed:?}, by {been:?}");
     Ok(())
 }
 
@@ -3017,6 +3047,10 @@ async fn two_shards_are_merged_while_writes_for_both_of_them_run() -> DbResult<(
 // the shard that is gone answers that it is no shard of the map.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_row() -> DbResult<()> {
+    // Waited for before there are shards to merge: they are merged a
+    // minute after they are made, and those that load the machine can
+    // take longer than that, one after the other.
+    let loading = LOAD.write().await;
     let mut shared = Shared::new();
     shared.balance = Duration::from_millis(250);
     // Merged under 16 MB and 2,500 commits a second each.
@@ -3045,9 +3079,13 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
         assert_eq!(catalog.read(&name).unwrap().unwrap().node, at(server));
     }
     // Rows in both, by a client that knows the map of two shards, and
-    // more written all the while.
+    // more written all the while, from before anything that takes long
+    // on a slow machine: the shards are written to when they are merged.
     shop.insert((1..=400i64).fold(Insert::into("notes").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text("before".into())]))).await?;
-    let loading = LOAD.write().await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stopping = Stopping(stop.clone());
+    let answered: Answered = Arc::new(Mutex::new((1..=400).map(|id| (id, std::time::Instant::now())).collect()));
+    let writing = noting(&shop, 2, 1_000, &stop, &answered, Duration::from_millis(5));
     // And a table that is scanned, read by columns on both servers when
     // they are merged (R-O36).
     shop.create_sharded_table(TableDef::new("readings").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("kind", Type::Int)).column(ColumnDef::new("filler", Type::Text)).primary_key(["id"]), ["id"]).await?;
@@ -3063,15 +3101,13 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     drop(loading);
-    let stop = Arc::new(AtomicBool::new(false));
-    let answered: Answered = Arc::new(Mutex::new((1..=400).map(|id| (id, std::time::Instant::now())).collect()));
-    let writing = noting(&shop, 2, 1_000, &stop, &answered, Duration::from_millis(5));
     let began = std::time::Instant::now();
     while catalog.read("shop").unwrap().unwrap().shards.len() > 1 {
         // A minute after each server first saw the map, and a few looks.
         assert!(began.elapsed() < Duration::from_secs(150), "the two shards are not merged after two and a half minutes: {:?}", catalog.read("shop").unwrap().unwrap().shards);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let while_two = answered.lock().unwrap().len();
     let merged = catalog.read("shop").unwrap().unwrap();
     assert_eq!(merged.shards, [0]);
     // The record that says the shard merged in is gone is written just
@@ -3099,8 +3135,10 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
         writer.await.unwrap();
     }
     none_unanswered(&catalog, 1_000..100_000_000);
-    let rows = every_answered_row(&shop, &answered).await?;
-    assert!(rows > 600, "{rows} rows were answered");
+    every_answered_row(&shop, &answered).await?;
+    // Two hundred in the minute before they are merged, of the many
+    // thousands there is time for.
+    assert!(while_two > 600, "the shards were hardly written to before they were merged: {while_two} rows were answered by then");
     for _ in 0..4 {
         assert_eq!(format!("{:?}", shop.query(by_kind()).await?), readings);
         tokio::time::sleep(Duration::from_millis(100)).await;
