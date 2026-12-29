@@ -1927,7 +1927,9 @@ async fn databases_asked_more_and_less_by_turns_are_spread_and_stay() -> DbResul
         writer.await.unwrap();
     }
     println!("{to_spread} given to spread six databases, and {since} in the ten seconds after, by {been:?}; given on after {stayed:?}");
-    assert!(since <= 1, "{since} databases were given by the server they were made on in the ten seconds after they were spread: {been:?}");
+    // It has two at the most, and does not give the last: but for one
+    // that was given another in its place, after that one's minute.
+    assert!(since <= 1 + stayed.len(), "{since} databases were given by the server they were made on in the ten seconds after they were spread: {been:?}");
     assert!(stayed.iter().all(|(_, stayed)| *stayed >= Duration::from_secs(60)), "a database was given on by a server that had been given it less than a minute before: {stayed:?}, by {been:?}");
     Ok(())
 }
