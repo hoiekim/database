@@ -687,8 +687,9 @@ holds:
   transaction's part").
 
 An entry stays in the order until every shard it touches has recorded
-its outcome, and is then taken out: the order holds what is in flight,
-and each shard's log holds what was done.
+its outcome and the server that put it there has heard it, which then
+takes it out: the order holds what is in flight, and each shard's log
+holds what was done.
 
 **An optimistic transaction's part.** The transaction begins on each
 shard its statements come to, as a fork there, and at its commit each
@@ -778,7 +779,9 @@ its part answered with an outcome that committed, for as long as it
 keeps the outcome: so the entry's own server, if another settled the
 entry before it heard every vote, is given each shard's answers when it
 asks again, and answers its client what the statements did, as it would
-have. Votes were first
+have. For that the entry stays in the order when another settles it on
+the way to a later one: a shard lets go of the outcomes of entries that
+have left the order, and of no other. Votes were first
 written here as sent by each shard to the others. Carried by whoever
 brings the entry, they take 2*n* messages for *n* shards where that
 took *n*², a shard never has to find another shard, and nothing new has
@@ -845,8 +848,11 @@ for a server.
 - **Whoever brought the entry dies**, between the entry's commit in the
   order and the last shard's record of its outcome: the entry is still
   in the order, and the server that has the order brings it again once
-  it has been there a while (ten seconds). So does whoever brings a
-  later entry to a shard that has not run this one.
+  it has been there a while (ten seconds), and takes it out. Whoever
+  brings a later entry to a shard that has not run this one brings it
+  too, and leaves it there. A server that is not dead, and asks a shard
+  only after those ten seconds, may find the outcome gone: it then
+  tells its client that it is not known.
 - **A primary is cut off from its copies:** they take over without it
   (section 4), and once they have promised a newer term it can get no
   vote onto a majority, so it gives none. The entry is the new

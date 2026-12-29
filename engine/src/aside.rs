@@ -149,9 +149,9 @@ pub struct Shard {
     /// their positions.
     pub votes: BTreeMap<u64, Arc<Vote>>,
     /// The outcomes it has recorded, by position, for as long as
-    /// another shard of the entry may still ask: whether each
-    /// committed. Those of entries that every shard has recorded are
-    /// let go of with the next vote (`Tx::vote`).
+    /// whoever carries the entry may still ask: whether each
+    /// committed. Those of entries that have left the order are let go
+    /// of with the next vote (`Tx::vote`).
     pub decided: BTreeMap<u64, bool>,
     /// What the shard answered with its vote on each entry of `decided`
     /// that committed, kept as long as its outcome: the server that

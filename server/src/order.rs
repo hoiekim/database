@@ -25,6 +25,12 @@
 //! has the order carries on with every entry that is still in it after
 //! a while (`sweep`), and so does whoever brings a later entry to a
 //! shard that has not run an earlier one (`Word::Behind`).
+//!
+//! **An entry leaves the order once its author has heard what came of
+//! it**, or `sweep` finds it there after that while. A shard keeps an
+//! outcome until every entry up to it has left (`Entry::settled`). So
+//! whoever settles another's entry on the way leaves it in the order
+//! (`bring_missed`): its author may not have asked yet.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -567,7 +573,8 @@ pub(crate) struct Entry {
     pub time: i64,
     /// The role its statements run as; empty for the database's owner.
     pub role: String,
-    /// Every entry up to here has its outcome on every shard it touched.
+    /// Every entry up to here has left the order: it has its outcome on
+    /// every shard it touched, and nobody is to ask for it any more.
     pub settled: u64,
     /// Each shard it touches: its number, the position of the entry
     /// before this one that touched it, and its part.
@@ -653,24 +660,22 @@ async fn read(state: &Arc<State>, database: &str, position: u64) -> DbResult<Opt
 /// What `settle` returns: boxed, since it calls itself.
 type Settling<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<Option<(bool, Vec<Word>)>>> + Send + 'a>>;
 
-/// Carries an entry to each of its shards, tells each the outcome their
-/// votes come to, and takes the entry out of the order. Returns whether
-/// the entry committed and what each shard answered, in the order of
-/// the entry's parts; or nothing, if the entry had its outcome on every
-/// shard long since. Whatever of this was done before is done again to
-/// no effect: a shard that has voted gives its vote again, and one that
-/// has the outcome says so.
+/// Carries an entry to each of its shards, and tells each the outcome
+/// their votes come to. Returns whether the entry committed and what
+/// each shard answered, in the order of the entry's parts; or nothing,
+/// if the entry had its outcome on every shard long since. Whatever of
+/// this was done before is done again to no effect: a shard that has
+/// voted gives its vote again, and one that has the outcome says so.
+///
+/// The entry stays in the order, for its author or `sweep` to take out
+/// (`take_out`).
 ///
 /// Boxed: an entry that finds a shard behind first settles the entries
 /// that shard has missed, each by this same way.
 pub(crate) fn settle<'a>(state: &'a Arc<State>, database: &'a str, entry: &'a Entry) -> Settling<'a> {
     Box::pin(async move {
-        let cluster = state.cluster.as_ref().expect("a server in a cluster");
-        // A place that queries read at has nothing to carry: its reader
-        // went, and it is taken out.
+        // A place that queries read at has nothing to carry.
         if entry.parts.iter().all(|(_, _, part)| part.first() == Some(&5)) {
-            let delete = Request::Delete(Delete::from("entries").key([entry.position as i64]));
-            cluster.peers.ask(state, &order_name(database), &delete, 1).await?;
             return Ok(None);
         }
         let mut asked = tokio::task::JoinSet::new();
@@ -721,20 +726,28 @@ pub(crate) fn settle<'a>(state: &'a Arc<State>, database: &'a str, entry: &'a En
         while let Some(joined) = told.join_next().await {
             joined.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))??;
         }
-        // Every shard has the outcome: the entry leaves the order. An
-        // entry left there by a failure here is taken out by `sweep`.
-        let p = entry.position as i64;
-        let mut items = vec![BatchItem { statement: Request::Delete(Delete::from("entries").key([p])), expect: None }];
-        items.extend(entry.parts.iter().map(|(shard, _, _)| BatchItem { statement: Request::Delete(Delete::from("ran").key([i64::from(*shard), p])), expect: None }));
-        let answers = items.len();
-        cluster.peers.ask(state, &order_name(database), &Request::Batch(items), answers).await?;
         Ok((!settled).then_some((commit, words)))
     })
 }
 
+/// Takes an entry that is settled out of the order: once none before it
+/// is left there, its shards let go of its outcome at their next vote.
+/// An entry left there by a failure here is taken out by `sweep`.
+async fn take_out(state: &Arc<State>, database: &str, entry: &Entry) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("a server in a cluster");
+    let p = entry.position as i64;
+    let mut items = vec![BatchItem { statement: Request::Delete(Delete::from("entries").key([p])), expect: None }];
+    items.extend(entry.parts.iter().map(|(shard, _, _)| BatchItem { statement: Request::Delete(Delete::from("ran").key([i64::from(*shard), p])), expect: None }));
+    let answers = items.len();
+    cluster.peers.ask(state, &order_name(database), &Request::Batch(items), answers).await?;
+    Ok(())
+}
+
 /// Carries to `shard` of `database`, in order, each entry that touched
 /// it after the one at `ran`, the last it ran, up to `prev`: it missed
-/// them, and is brought an entry that follows them.
+/// them, and is brought an entry that follows them. Each is left in the
+/// order: its author is late with it, and asks its shards what came of
+/// it yet.
 async fn bring_missed(state: &Arc<State>, database: &str, shard: u32, ran: u64, prev: u64) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("a server in a cluster");
     let missed = Query::table("ran").range(KeyRange::within([i64::from(shard)], Bound::excluded([ran as i64]), Bound::included([prev as i64]))).columns(["position"]);
@@ -796,9 +809,12 @@ pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts
         // by this server or by another: a failure here is not its
         // outcome.
         let unknown = |e: DbError| DbError::new(ErrorCode::Connection, format!("the transaction across shards was given its place in the database's order, and this server could not see it to its end ({}): whether it commits is not known here, and the server that has the order finishes it", e.message));
-        let Some((commit, words)) = settle(state, database, &entry).await.map_err(unknown)? else {
-            // By another server, and so long since that no shard keeps
-            // what came of it.
+        let settled = settle(state, database, &entry).await.map_err(unknown)?;
+        take_out(state, database, &entry).await.map_err(unknown)?;
+        let Some((commit, words)) = settled else {
+            // By the server that has the order, once the entry had been
+            // there for `ClusterConfig::settle_after`, and so long since
+            // that no shard keeps what came of it.
             return Err(unknown(DbError::new(ErrorCode::Unavailable, "another server saw it to its end first, and its shards have let go of the outcome")));
         };
         if commit {
@@ -1030,6 +1046,7 @@ async fn sweep(state: &Arc<State>, database: &str) -> DbResult<()> {
     for row in &old {
         if let Some(entry) = read(state, database, int(row.first())? as u64).await? {
             settle(state, database, &entry).await?;
+            take_out(state, database, &entry).await?;
         }
     }
     Ok(())
