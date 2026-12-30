@@ -37,7 +37,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use database_protocol::error::{DbError, DbResult, ErrorCode};
 use database_protocol::message::Moment;
@@ -650,7 +650,7 @@ pub(crate) struct Cluster {
     /// has (`order::sweeping`).
     sweeping: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// This server's connections to the cluster's other databases.
-    pub peers: crate::order::Peers,
+    pub peers: Arc<crate::order::Peers>,
     /// For each shard this server has that an entry of its database's
     /// order has touched: what its waiters are told by.
     pub turned: Mutex<HashMap<String, Arc<Turns>>>,
@@ -668,6 +668,12 @@ pub(crate) struct Cluster {
     pub zone: String,
 }
 
+/// How long after the shard's vote on an entry this server finishes the
+/// entry itself for whoever waits for its outcome: longer than its author
+/// takes to when nothing has failed, so that the entry of a server that is
+/// only slow is seldom carried twice.
+const FINISH_AFTER: Duration = Duration::from_secs(1);
+
 /// What those who wait on a shard's part in its database's order are
 /// told by.
 #[derive(Default)]
@@ -684,6 +690,10 @@ pub(crate) struct Turns {
     pub changed: AtomicU64,
     /// Up to which of them the catalog has the roles (`note_shard`).
     noted: AtomicU64,
+    /// When this server finishes an entry the shard has voted on for
+    /// whoever waits for it (`order::finish`), by the entry's position:
+    /// none while it does.
+    due: Mutex<HashMap<u64, Option<Instant>>>,
 }
 
 impl Turns {
@@ -694,6 +704,35 @@ impl Turns {
 
     pub fn tell(&self) {
         self.told.send_modify(|turns| *turns += 1);
+    }
+
+    /// The shard has voted on the entry at `position`. What is kept of
+    /// others goes with their outcomes: `waits` says which have none.
+    pub fn voted(&self, position: u64, waits: impl Fn(u64) -> bool) {
+        let mut due = self.due.lock().unwrap();
+        due.entry(position).or_insert_with(|| Some(Instant::now() + FINISH_AFTER));
+        due.retain(|position, _| waits(*position));
+    }
+
+    /// How long until this server finishes the entry at `position` for
+    /// one who waits for it: zero to the one who is to have it finished
+    /// now, and none to others while it is. A vote this server found in
+    /// the shard's log counts from when it is first waited for.
+    pub fn due(&self, position: u64) -> Option<Duration> {
+        let (mut due, now) = (self.due.lock().unwrap(), Instant::now());
+        let at = due.entry(position).or_insert(Some(now + FINISH_AFTER));
+        let left = (*at)?.saturating_duration_since(now);
+        if left.is_zero() {
+            *at = None;
+        }
+        Some(left)
+    }
+
+    /// The entry at `position` was tried: it has its outcome, or is due
+    /// again.
+    pub fn tried(&self, position: u64) {
+        self.due.lock().unwrap().insert(position, Some(Instant::now() + FINISH_AFTER));
+        self.tell();
     }
 }
 
@@ -2974,6 +3013,27 @@ mod tests {
     fn catalog() -> (Catalog, PathBuf) {
         let dir = std::env::temp_dir().join(format!("database-catalog-{}-{}", std::process::id(), TEMPORARIES.fetch_add(1, Ordering::Relaxed)));
         (Catalog::open(&dir).unwrap(), dir)
+    }
+
+    // R-O22. An entry is finished for one who waits for it a while after
+    // the shard's vote on it, however late that one comes; by one at a
+    // time; and again after as long, if it still has no outcome.
+    #[test]
+    fn an_entry_is_due_a_while_after_its_vote_and_for_one_of_those_who_wait() {
+        let turns = Turns::default();
+        turns.voted(7, |position| position == 7);
+        std::thread::sleep(FINISH_AFTER);
+        assert_eq!(turns.due(7), Some(Duration::ZERO));
+        assert_eq!(turns.due(7), None, "it is being finished");
+        // A vote that was in the log counts from when it is waited for.
+        assert_eq!(turns.due(8), Some(FINISH_AFTER));
+        turns.tried(7);
+        assert!(turns.due(7).is_some());
+        std::thread::sleep(FINISH_AFTER);
+        assert_eq!(turns.due(7), Some(Duration::ZERO));
+        // Those with an outcome are not kept.
+        turns.voted(9, |position| position == 9);
+        assert_eq!(turns.due.lock().unwrap().keys().copied().collect::<Vec<_>>(), [9]);
     }
 
     // A record read a moment ago is taken as it is while no record has

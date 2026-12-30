@@ -5003,6 +5003,211 @@ async fn a_write_across_shards_settled_by_a_later_one_leaves_the_order_though_it
     Ok(())
 }
 
+/// A sharded database of two shards on one server, where a write across
+/// them is left unfinished by a second server that is killed in the
+/// middle of it. The one left finishes nothing of itself for two
+/// minutes, far longer than one that waits for a row waits.
+struct LeftUnfinished {
+    shared: Shared,
+    between: Between,
+    _node: TestServer,
+    shop: Client,
+    order: Client,
+    /// Accounts of the shards 0 and 1: those the write left unfinished is
+    /// to, and two that it does not touch.
+    held: [i64; 2],
+    free: [i64; 2],
+}
+
+/// `amount` added to the balance of each, answered as `answer`.
+fn added(accounts: [i64; 2], amount: i64, answer: &str) -> Batch {
+    accounts.into_iter().fold(Batch::new(), |batch, id| batch.add(Update::table("accounts").key([id]).set("balance", col("balance") + amount).returning_expr(answer, col("balance"))))
+}
+
+impl LeftUnfinished {
+    async fn new() -> DbResult<LeftUnfinished> {
+        let mut shared = Shared::new();
+        shared.settle_after = Duration::from_secs(120);
+        let (between, node, listen) = Between::before_a_server(&shared).await;
+        let direct = |database: &str| format!("database://{database}:{PASSWORD}@127.0.0.1:{listen}");
+        Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{listen}")).await?.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+        let shop = Client::connect_url(&direct("shop")).await?;
+        shop.create_sharded_table(accounts(), ["id"]).await?;
+        let in_shard = |shard: u32| (1..).filter(move |id| hoie_database::shard_of(&[hoie_database::Value::Int(*id)], 2) == shard);
+        let (mut here, mut there) = (in_shard(0), in_shard(1));
+        let (held, free) = ([here.next().unwrap(), there.next().unwrap()], [here.next().unwrap(), there.next().unwrap()]);
+        for id in held.into_iter().chain(free) {
+            shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+        }
+        let order = Client::connect_url(&direct("shop--order")).await?;
+        Ok(LeftUnfinished { shared, between, _node: node, shop, order, held, free })
+    }
+
+    /// Has a second server, which has no part of the database, add 10 to
+    /// both, and kills it: once both shards have voted, or once shard 0
+    /// has and before shard 1 is asked.
+    async fn leave(&self, voted: bool) -> DbResult<()> {
+        let (dir, port) = (TempDir::new(), free_port());
+        let other = Process::start(&self.shared, dir.path(), port).await;
+        let asking = Client::connect_url(&format!("database://shop:{PASSWORD}@127.0.0.1:{port}")).await?;
+        // Not told by what another such server wrote, which may still be
+        // on its way to a shard with who finishes it.
+        let mark = format!("balance by the server at {port}");
+        let (came, lost) = if voted { self.between.hold("shop--1", &mark) } else { self.between.keep("shop--1", &mark) };
+        let batch = added(self.held, 10, &mark);
+        let asked = tokio::spawn(async move { asking.batch(batch).await });
+        tokio::time::timeout(Duration::from_secs(60), came).await.expect("it comes to shard 1").expect("it comes to shard 1");
+        // Shard 0 is asked at the same time, and may be later.
+        let shard = Client::connect_url(&format!("database://shop--0:{PASSWORD}@127.0.0.1:{}", self.between.port)).await?;
+        for _ in 0..6000 {
+            if waiting_on(&shard).await? == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(waiting_on(&shard).await?, 1, "shard 0 has voted");
+        other.kill();
+        drop(lost);
+        assert_eq!(asked.await.unwrap().unwrap_err().code, ErrorCode::Connection, "its client's server is gone");
+        Ok(())
+    }
+
+    async fn balances(&self) -> DbResult<(i64, i64)> {
+        Ok((balance(&self.shop, self.held[0]).await?, balance(&self.shop, self.held[1]).await?))
+    }
+
+    /// Waits until the balances are these. Both shards are told an
+    /// outcome at once: one that waited on one of them goes on when that
+    /// one has it, and the other may be later.
+    async fn come_to(&self, balances: (i64, i64)) -> DbResult<()> {
+        for _ in 0..6000 {
+            if self.balances().await? == balances {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.balances().await?, balances, "every write was made once, and the ones left unfinished on both shards");
+        Ok(())
+    }
+}
+
+// R-O22. A write across shards whose server is killed before it asks one of
+// them is finished once another write has waited a while for one of its
+// rows, by the server of the shard that one waits on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_goes_on_soon_after_a_server_is_killed_before_it_asked_every_shard() -> DbResult<()> {
+    let left = LeftUnfinished::new().await?;
+    left.leave(false).await?;
+    left.shop.update(Update::table("accounts").key([left.held[0]]).set("balance", col("balance") + 1)).await?;
+    left.come_to((111, 110)).await?;
+    Ok(())
+}
+
+// R-O22. So is one whose server is killed once every shard has voted, which
+// no later write across the shards finishes on its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_goes_on_soon_after_a_server_is_killed_when_every_shard_had_voted() -> DbResult<()> {
+    let left = LeftUnfinished::new().await?;
+    left.leave(true).await?;
+    left.shop.batch(added(left.free, 1, "balance")).await?;
+    assert_eq!(left.balances().await?, (100, 100), "nothing has finished it");
+    left.shop.update(Update::table("accounts").key([left.held[1]]).set("balance", col("balance") + 1)).await?;
+    left.come_to((110, 111)).await?;
+    Ok(())
+}
+
+// R-O22. Whatever waits for a write left unfinished has it finished: a
+// transaction of one shard at its commit, one that takes the shard for
+// itself as it begins, a later write across the shards, a change of the
+// tables, and queries that read every shard at one moment.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_waits_for_a_write_left_unfinished_has_it_finished() -> DbResult<()> {
+    let left = LeftUnfinished::new().await?;
+    let (shop, [here, there]) = (&left.shop, left.held);
+    let shard = Client::connect_url(&format!("database://shop--0:{PASSWORD}@127.0.0.1:{}", left.between.port)).await?;
+    let add = || Update::table("accounts").key([here]).set("balance", col("balance") + 1);
+
+    left.leave(true).await?;
+    let beside = shard.begin_optimistic().await?;
+    beside.update(add()).await?;
+    beside.commit().await?;
+    left.come_to((111, 110)).await?;
+
+    left.leave(true).await?;
+    let alone = shard.begin().await?;
+    alone.update(add()).await?;
+    alone.commit().await?;
+    left.come_to((122, 120)).await?;
+
+    left.leave(true).await?;
+    shop.batch(added([here, there], 1, "balance")).await?;
+    left.come_to((133, 131)).await?;
+
+    left.leave(true).await?;
+    shop.create_sharded_table(events(), ["id"]).await?;
+    left.come_to((143, 141)).await?;
+
+    left.leave(true).await?;
+    let read = [here, there].into_iter().fold(Batch::new(), |batch, id| batch.add(Query::table("accounts").key([id])));
+    let read = shop.batch(read).await?;
+    assert_eq!(read.iter().map(|rows| column::<i64>(rows, "balance")).collect::<Vec<_>>(), [[153], [151]], "every write before the moment");
+    Ok(())
+}
+
+// R-O22. Many later writes across the shards that wait for one left
+// unfinished hold every connection their server keeps to a shard, and it
+// is finished all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_left_unfinished_is_finished_though_those_who_wait_hold_every_connection() -> DbResult<()> {
+    let left = LeftUnfinished::new().await?;
+    // Twice as many as a server keeps to a database of its cluster.
+    const WRITERS: i64 = 16;
+    let shop = Client::connect_url(&format!("database://shop:{PASSWORD}@127.0.0.1:{}?pool={WRITERS}", left.between.port)).await?;
+    left.leave(true).await?;
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|_| {
+            let (shop, batch) = (shop.clone(), added(left.held, 1, "balance"));
+            tokio::spawn(async move { shop.batch(batch).await })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.unwrap()?;
+    }
+    left.come_to((110 + WRITERS, 110 + WRITERS)).await?;
+    Ok(())
+}
+
+// R-O22. A write that waits for a row has the write across shards that holds
+// it finished though that one's server is up and only slow. It stays in
+// the order, so that its server is told what it did when it asks at
+// last, and takes it out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_across_shards_finished_for_one_that_waits_is_answered_what_it_did() -> DbResult<()> {
+    let left = LeftUnfinished::new().await?;
+    let (came, lose) = left.between.hold("shop--1", "balance by the slow server");
+    let slow = tokio::spawn({
+        let (shop, batch) = (left.shop.clone(), added(left.held, 10, "balance by the slow server"));
+        async move { shop.batch(batch).await }
+    });
+    tokio::time::timeout(Duration::from_secs(60), came).await.expect("shard 1 answers").expect("shard 1 answers");
+    left.shop.update(Update::table("accounts").key([left.held[1]]).set("balance", col("balance") + 1)).await?;
+    // The outcome is told to every shard at once: the other may be later.
+    left.shop.update(Update::table("accounts").key([left.held[0]]).set("balance", col("balance") + 1)).await?;
+    left.come_to((111, 111)).await?;
+    // Later ones have the shards let go of what has left the order.
+    for _ in 0..2 {
+        left.shop.batch(added(left.free, 1, "balance")).await?;
+    }
+    assert!(!slow.is_finished(), "its server has not heard shard 1");
+    assert_eq!(left.order.query(Query::table("entries").planned()).await?.len(), 1, "it stays while its server may still ask");
+    drop(lose);
+    let answers = slow.await.unwrap()?;
+    assert_eq!(answers.iter().map(|rows| column::<i64>(rows, "balance by the slow server")).collect::<Vec<_>>(), [[110], [110]]);
+    left.come_to((111, 111)).await?;
+    assert!(left.order.query(Query::table("entries").planned()).await?.is_empty(), "its server took it out of the order");
+    Ok(())
+}
+
 // R-O22. A transaction across shards that the server which began it could not
 // see to its end stays in the order, and the server that has the order
 // finishes it: on every shard, or on none.

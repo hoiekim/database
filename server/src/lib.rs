@@ -235,8 +235,9 @@ pub struct ClusterConfig {
     pub warm: u64,
     /// How long a transaction across shards may be in its database's
     /// order before the server that has the order carries it to its
-    /// shards itself: longer than whoever put it there takes to finish
-    /// it when nothing has failed.
+    /// shards itself and takes it out: for so long, whoever put it there
+    /// can still be told what came of it. One that somebody waits for is
+    /// finished sooner, and stays in the order until then.
     #[cfg(feature = "cluster")]
     pub settle_after: Duration,
     /// How many bytes of its databases' pages this server keeps on its

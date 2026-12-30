@@ -562,15 +562,16 @@ connects to them itself, by the names above, through the same router.
   write is not sent again: the client is answered `Connection`, which
   says that the outcome is not known, as when its own connection
   breaks. A query is sent again and answered.
-- **A write on several shards goes through the order.** The server
-  that was asked appends it to `shop--order`, carries it to each shard
-  it touches, and tells each the outcome once all have answered. If
-  that server dies on the way, the server that has the order finishes
-  what is left in it: ten seconds after it was appended, on every shard
-  or on none. While one waits for its outcome, the rows it read or
-  wrote on a shard are set aside: reads see them as they were, and a
-  write to one of them waits for the outcome, up to the time a writer
-  waits for its turn, and is then refused with `LockTimeout`.
+- **A write on several shards goes through the order.** The server that
+  was asked appends it to `shop--order`, carries it to each shard it
+  touches, and tells each the outcome once all have answered. If that
+  server dies on the way, another finishes the write, on every shard or
+  on none: about a second after it stopped if somebody else waits for
+  one of its rows, or ten seconds after it was appended if nobody does.
+  While one waits for its outcome, the rows it read or wrote on a shard
+  are set aside: reads see them as they were, and a write to one of them
+  waits for the outcome, up to the time a writer waits for its turn, and
+  is then refused with `LockTimeout`.
 - **A query over shards that sleep wakes none of them.** A shard nobody
   used for `DATABASE_IDLE_SECONDS` goes to the archive as any database
   does. A query that reads every shard reads such a shard where it

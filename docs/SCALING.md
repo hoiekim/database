@@ -720,12 +720,13 @@ and one shard send another what it read before the other runs, as first
 written here, would spare the application that; it is not built, since
 the transaction it would serve already has a way.
 
-**Running an entry.** Whoever puts an entry in the order then carries
-it to the shards: the coordinator, or, if that server dies or cannot
-reach a shard, the server that has the order, which looks every little
-while for entries that have been in it too long. Each brings the entry
-to the primary of each shard it touches, as the catalog names it, and
-again to a new primary until the shard has recorded the entry's
+**Running an entry.** Whoever puts an entry in the order then carries it
+to the shards: the coordinator, or, if that server dies or cannot reach
+a shard, the server of a shard on which somebody waits for the entry,
+or, if nobody does, the server that has the order, which looks every
+little while for entries that have been in it too long. Each brings the
+entry to the primary of each shard it touches, as the catalog names it,
+and again to a new primary until the shard has recorded the entry's
 outcome. Each shard takes its entries in order of position, and a shard
 brought an entry before the one before it says so, and is brought that
 one first:
@@ -847,12 +848,16 @@ for a server.
   writes to rows an entry in flight with it set aside.
 - **Whoever brought the entry dies**, between the entry's commit in the
   order and the last shard's record of its outcome: the entry is still
-  in the order, and the server that has the order brings it again once
-  it has been there a while (ten seconds), and takes it out. Whoever
-  brings a later entry to a shard that has not run this one brings it
-  too, and leaves it there. A server that is not dead, and asks a shard
-  only after those ten seconds, may find the outcome gone: it then
-  tells its client that it is not known.
+  in the order. The first who waits for one of its rows more than a
+  second after the shard's vote has the server of that shard bring it
+  again, so that writes to those rows wait for about that long, where
+  the order and the entry's other shards are on servers that are up.
+  Whoever brings a later entry to a shard that has not run this one
+  brings it too. Both leave it in the order, and the server that has the
+  order takes it out once it has been there a while (ten seconds),
+  having brought it again if nobody had. A server that is not dead, and
+  asks a shard only after those ten seconds, may find the outcome gone:
+  it then tells its client that it is not known.
 - **A primary is cut off from its copies:** they take over without it
   (section 4), and once they have promised a newer term it can get no
   vote onto a majority, so it gives none. The entry is the new
@@ -1460,7 +1465,7 @@ The names here are to be settled in each phase.
 | A commit on one shard | nothing | one round trip to a follower (section 4) | the same |
 | A transaction across shards | | | the order's commit, two round trips to each shard, each shard's vote written to a majority, and the outcome's record on each; each shard runs its part once, and holds the rows it touches, not its turn, until the outcome (section 5) |
 | Disk | nothing | pages in the object store, packed, at most one and a half times over; a cache on the server; the log on three servers until its layer is written, and packed in the archive | the same |
-| A server lost | | writes again elsewhere within 10 s | the same; shards with an entry in flight with it wait as long |
+| A server lost | | writes again elsewhere within 10 s | the same; writes to the rows an entry in flight with it set aside wait about a second, or, where that entry touches a shard it had, about a second past its takeover |
 
 ## How it is measured
 

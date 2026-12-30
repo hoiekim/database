@@ -127,9 +127,10 @@ enum Tried {
     Voted(Vec<u8>, u64),
     /// The entry has its outcome here, or the shard is behind.
     Said(Word),
-    /// The part waits for an earlier entry to have its outcome: that
-    /// one set aside what this one touches.
-    Aside,
+    /// The part waits for an earlier entry to have its outcome, the one
+    /// at this position: it set aside what this one touches. Or, with
+    /// none, for a writer that waits to have the shard alone.
+    Aside(Option<u64>),
 }
 
 /// The part a transaction sealed under `ticket`. One given the ticket
@@ -272,8 +273,9 @@ fn vote_on(db: &Arc<Database>, role: Option<Arc<str>>, position: u64, prev: u64,
     // flight: what those voted on rests on the tables as they are. And
     // every entry waits for a writer that waits to have the shard with
     // none in flight.
-    if (part.changes_all() && !shard.votes.is_empty()) || turns.alone.load(Ordering::Relaxed) > 0 {
-        return Ok(Tried::Aside);
+    let first = shard.votes.keys().next().copied().filter(|_| part.changes_all());
+    if first.is_some() || turns.alone.load(Ordering::Relaxed) > 0 {
+        return Ok(Tried::Aside(first));
     }
     // A sealed transaction runs as whoever ran it, at its own time.
     let (role, time) = match sealed {
@@ -299,7 +301,7 @@ fn vote_on(db: &Arc<Database>, role: Option<Arc<str>>, position: u64, prev: u64,
             Err(e) => (Word::No { step: 0, error: into_db(e) }, Vote::default()),
         },
         Err((step, error)) => match txn.aside() {
-            Some(_) => return Ok(Tried::Aside),
+            Some(position) => return Ok(Tried::Aside(Some(position))),
             None => (Word::No { step, error }, Vote::default()),
         },
     };
@@ -558,11 +560,13 @@ impl Session {
             let (trying, part, role, kept, turns) = (db.clone(), part.clone(), role.clone(), sealed.clone(), turned.clone());
             let tried = in_place(move || vote_on(&trying, role, position, prev, settled, time, &part, kept.as_deref(), &turns, deadline, wait));
             drop(turn);
-            let left = match tried? {
+            let (left, holds) = match tried? {
                 Tried::Voted(word, version) => {
                     if let (Some(ticket), true) = (ticket, sealed.is_some()) {
                         cluster.sealed.lock().unwrap().forget(&ticket);
                     }
+                    let shard = db.shard();
+                    turned.voted(position, |position| shard.votes.contains_key(&position));
                     // The vote is on disk before any server hears it.
                     durable_commit(&As::new(db, None), version).await?;
                     turned.tell();
@@ -573,7 +577,7 @@ impl Session {
                     if left.is_zero() {
                         return Ok(vec![Response::Chunk(Word::Behind(ran).encode())]);
                     }
-                    left
+                    (left, None)
                 }
                 Tried::Said(word) => {
                     // What it says of an outcome rests on the record of
@@ -581,17 +585,17 @@ impl Session {
                     durable(&As::new(db.clone(), None), db.latest_version()).await?;
                     return Ok(vec![Response::Chunk(word.encode())]);
                 }
-                Tried::Aside => {
+                Tried::Aside(holds) => {
                     let left = wait.saturating_sub(started.elapsed());
                     if left.is_zero() {
                         return Err(lock_timeout(wait));
                     }
-                    left
+                    (left, holds)
                 }
             };
             // Until the shard votes or records an outcome, or the wait
             // is over: then it is looked at again.
-            let _ = tokio::time::timeout(left, seen.changed()).await;
+            self.told_of(&turned, &mut seen, holds, left).await;
         }
     }
 
@@ -662,13 +666,13 @@ impl Session {
                 self.began_as = txn.role().cloned();
                 self.txn = Some(Txn::Read(txn));
             }
-            let left = match read {
+            let (left, holds) = match read {
                 Some(Word::Behind(ran)) => {
                     let left = BEHIND.saturating_sub(behind.get_or_insert_with(Instant::now).elapsed());
                     if left.is_zero() {
                         return Ok(vec![Response::Chunk(Word::Behind(ran).encode())]);
                     }
-                    left
+                    (left, None)
                 }
                 Some(word) => return Ok(vec![Response::Chunk(word.encode())]),
                 // An entry before it waits for its outcome here.
@@ -677,10 +681,10 @@ impl Session {
                     if left.is_zero() {
                         return Err(lock_timeout(wait));
                     }
-                    left
+                    (left, db.shard().votes.range(..position).next().map(|(position, _)| *position))
                 }
             };
-            let _ = tokio::time::timeout(left, seen.changed()).await;
+            self.told_of(&turned, &mut seen, holds, left).await;
         }
     }
 
@@ -746,15 +750,13 @@ impl Session {
         loop {
             seen.borrow_and_update();
             let turn = self.turn(wait).await?;
-            if db.shard().votes.is_empty() {
-                return Ok(turn);
-            }
+            let Some(first) = db.shard().votes.keys().next().copied() else { return Ok(turn) };
             drop(turn);
             let left = wait.saturating_sub(started.elapsed());
             if left.is_zero() {
                 return Err(lock_timeout(wait));
             }
-            let _ = tokio::time::timeout(left, seen.changed()).await;
+            self.told_of(&turns, &mut seen, Some(first), left).await;
         }
     }
 
@@ -821,7 +823,8 @@ impl Session {
     pub(super) async fn outcome_of(&self, db: &As, position: u64, started: Instant) -> DbResult<()> {
         let wait = self.state.config.lock_wait;
         let Some(cluster) = &self.state.cluster else { return Ok(()) };
-        let mut seen = cluster.turns_of(&self.name).told.subscribe();
+        let turns = cluster.turns_of(&self.name);
+        let mut seen = turns.told.subscribe();
         loop {
             seen.borrow_and_update();
             if !db.shard().votes.contains_key(&position) {
@@ -831,7 +834,24 @@ impl Session {
             if left.is_zero() {
                 return Err(DbError::new(ErrorCode::LockTimeout, format!("a transaction across shards has held a row this statement would write for {wait:?}: try again")));
             }
-            let _ = tokio::time::timeout(left, seen.changed()).await;
+            self.told_of(&turns, &mut seen, Some(position), left).await;
         }
+    }
+
+    /// Waits until something is told of this connection's shard, `left`
+    /// at the most. `holds` is the entry whose outcome is waited for, if
+    /// one is: this server finishes it once it is due (`Turns::due`), and
+    /// again for as long as it is waited for, since the order or another
+    /// shard may be on no server yet.
+    async fn told_of(&self, turns: &Arc<crate::cluster::Turns>, seen: &mut tokio::sync::watch::Receiver<u64>, holds: Option<u64>, mut left: Duration) {
+        if let Some(position) = holds {
+            match turns.due(position) {
+                Some(due) if due.is_zero() => crate::order::finish(&self.state, &self.name, turns, position),
+                Some(due) => left = left.min(due),
+                // It is being finished, and is told of once it was tried.
+                None => {}
+            }
+        }
+        let _ = tokio::time::timeout(left, seen.changed()).await;
     }
 }
