@@ -2,9 +2,9 @@
 //! restarts, and the checks an operator leans on. R-O1 to R-O4.
 
 mod common;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use database_protocol::message::{decode_response, encode_request, Request, Response, TxnKind, PROTOCOL_VERSION};
@@ -44,18 +44,21 @@ async fn assert_paired(db: &Client) -> DbResult<()> {
 async fn a_dump_taken_under_load_restores_whole() -> DbResult<()> {
     let (server, db) = fresh().await;
     pairs(&db).await?;
-    db.create_table(TableDef::new("docs").column(ColumnDef::new("id", Type::Int).auto_increment()).column(ColumnDef::new("body", Type::Text)).column(ColumnDef::new("meta", Type::Json).nullable()).primary_key(["id"])).await?;
+    // A dump goes through the tables by name: this one, which takes it
+    // longest, comes between the two that are changed together, so that
+    // there are transactions between its reads of those.
+    db.create_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int).auto_increment()).column(ColumnDef::new("body", Type::Text)).column(ColumnDef::new("meta", Type::Json).nullable()).primary_key(["id"])).await?;
     let long = "A long body, with ünïcödé, repeated. ".repeat(60_000);
-    db.insert(Insert::into("docs").set("body", long.as_str()).set("meta", hoie_database::json!({"zz": 1, "a": [1, 2, {"k": null}]}))).await?;
-    db.insert(Insert::into("docs").set("body", "short")).await?;
+    db.insert(Insert::into("notes").set("body", long.as_str()).set("meta", hoie_database::json!({"zz": 1, "a": [1, 2, {"k": null}]}))).await?;
+    db.insert(Insert::into("notes").set("body", "short")).await?;
     let other = server.client("second").await;
     other.create_table(TableDef::new("left").column(ColumnDef::new("id", Type::Text)).primary_key(["id"])).await?;
     other.insert(Insert::into("left").set("id", "only in the second database")).await?;
 
     // Writers move amounts between the two tables while the dump runs.
-    let stop = Arc::new(AtomicBool::new(false));
+    let (stop, committed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
     let writer = tokio::spawn({
-        let (db, stop) = (db.clone(), stop.clone());
+        let (db, stop, committed) = (db.clone(), stop.clone(), committed.clone());
         async move {
             let mut n = 0i64;
             while !stop.load(Ordering::Relaxed) {
@@ -68,33 +71,51 @@ async fn a_dump_taken_under_load_restores_whole() -> DbResult<()> {
                 })
                 .await
                 .unwrap();
+                committed.fetch_add(1, Ordering::Relaxed);
             }
-            n
         }
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
     let admin = server.admin().await;
-    let mut dump = Vec::new();
-    let bytes = admin.admin().dump(&[], &mut dump).await?;
-    assert_eq!(bytes as usize, dump.len());
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // How many commit while one dump is taken is up to the machine, which
+    // may be slow at the one and quick at the other: dumps are taken until
+    // enough did beside them all, and each that had any beside it is
+    // restored, into a new, empty server.
+    let mut beside = 0;
+    let dumping = Instant::now();
+    let (fresh_server, restored) = loop {
+        let mut dump = Vec::new();
+        let before = committed.load(Ordering::Relaxed);
+        let bytes = admin.admin().dump(&[], &mut dump).await?;
+        let during = committed.load(Ordering::Relaxed) - before;
+        assert_eq!(bytes as usize, dump.len());
+        // Until `stop`, the writer ends only by a panic.
+        assert!(!writer.is_finished(), "the writer failed: {:?}", writer.await);
+        assert!(dumping.elapsed() < Duration::from_secs(60), "writes went on during the dumps: {beside} did in a minute of them");
+        if during == 0 {
+            continue;
+        }
+        let fresh_server = TestServer::start().await;
+        fresh_server.admin().await.admin().restore(&mut dump.as_slice(), false).await?;
+        // The databases' passwords came with it.
+        let restored = Client::connect_url(&fresh_server.url("test")).await?;
+        assert_paired(&restored).await?;
+        beside += during;
+        if beside > 10 {
+            break (fresh_server, restored);
+        }
+    };
     stop.store(true, Ordering::Relaxed);
-    assert!(writer.await.unwrap() > 10, "writes went on during the dump");
+    writer.await.unwrap();
 
-    // Into a new, empty server.
-    let fresh_server = TestServer::start().await;
+    // The last of them holds all the rest too.
     let fresh_admin = fresh_server.admin().await;
-    fresh_admin.admin().restore(&mut dump.as_slice(), false).await?;
     assert_eq!(fresh_admin.admin().list_databases().await?, ["second", "test"]);
-    // The databases' passwords came with it.
-    let restored = Client::connect_url(&fresh_server.url("test")).await?;
-    assert_paired(&restored).await?;
-    let docs = restored.query(Query::table("docs").whole()).await?;
-    assert_eq!(docs.len(), 2);
-    assert_eq!(docs.first().unwrap().get::<String>("body")?, long);
-    assert_eq!(docs.first().unwrap().get::<Json>("meta")?.to_string(), r#"{"a":[1,2,{"k":null}],"zz":1}"#);
+    let notes = restored.query(Query::table("notes").whole()).await?;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes.first().unwrap().get::<String>("body")?, long);
+    assert_eq!(notes.first().unwrap().get::<Json>("meta")?.to_string(), r#"{"a":[1,2,{"k":null}],"zz":1}"#);
     // The numbering goes on where it was.
-    let next: i64 = restored.insert(Insert::into("docs").set("body", "new").returning(["id"])).await?.one()?.get("id")?;
+    let next: i64 = restored.insert(Insert::into("notes").set("body", "new").returning(["id"])).await?.one()?.get("id")?;
     assert_eq!(next, 3);
     let second = Client::connect_url(&fresh_server.url("second")).await?;
     assert_eq!(second.query(Query::table("left").whole()).await?.len(), 1);
@@ -104,7 +125,7 @@ async fn a_dump_taken_under_load_restores_whole() -> DbResult<()> {
     let again = TestServer::start_with(dir, |_| {}).await;
     let restored = Client::connect_url(&again.url("test")).await?;
     assert_paired(&restored).await?;
-    assert_eq!(restored.query(Query::table("docs").whole()).await?.len(), 3);
+    assert_eq!(restored.query(Query::table("notes").whole()).await?.len(), 3);
     Ok(())
 }
 
