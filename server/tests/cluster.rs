@@ -4658,6 +4658,9 @@ struct Between {
     /// The database a request is to that is kept from the server, and
     /// what it holds.
     keep: Arc<Mutex<Option<(String, String, Come)>>>,
+    /// The database that no request reaches that holds this: each is
+    /// lost with its connection.
+    refuse: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl Between {
@@ -4684,10 +4687,11 @@ impl Between {
         let lose: Arc<Mutex<Option<(String, String)>>> = Arc::default();
         let hold: Arc<Mutex<Option<Come>>> = Arc::default();
         let keep: Arc<Mutex<Option<(String, String, Come)>>> = Arc::default();
-        let (losing, holding, keeping) = (lose.clone(), hold.clone(), keep.clone());
+        let refuse: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+        let (losing, holding, keeping, refusing) = (lose.clone(), hold.clone(), keep.clone(), refuse.clone());
         tokio::spawn(async move {
             while let Ok((mut near, _)) = listener.accept().await {
-                let (lose, hold, keep) = (losing.clone(), holding.clone(), keeping.clone());
+                let (lose, hold, keep, refuse) = (losing.clone(), holding.clone(), keeping.clone(), refusing.clone());
                 tokio::spawn(async move {
                     let Ok(mut far) = tokio::net::TcpStream::connect(("127.0.0.1", server)).await else { return };
                     let holds = |all: &[u8], part: &str| all.windows(part.len()).any(|window| window == part.as_bytes());
@@ -4703,6 +4707,9 @@ impl Between {
                                     // In what has just come: a connection
                                     // may have carried its like before.
                                     let new = |mark: &str| asked.len().saturating_sub(n + mark.len() - 1);
+                                    if refuse.lock().unwrap().as_ref().is_some_and(|(database, mark)| holds(&asked, database) && holds(&asked[new(mark)..], mark)) {
+                                        return;
+                                    }
                                     if lose.as_ref().is_some_and(|(database, mark)| holds(&asked, database) && holds(&asked[new(mark)..], mark)) {
                                         (*lose, lost) = (None, true);
                                     }
@@ -4742,7 +4749,7 @@ impl Between {
                 });
             }
         });
-        Between { port, lose, hold, keep }
+        Between { port, lose, hold, keep, refuse }
     }
 
     fn lose(&self, database: &str, mark: &str) {
@@ -4769,6 +4776,12 @@ impl Between {
         let ((came, come), (go_on, going_on)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel());
         *self.keep.lock().unwrap() = Some((database.to_string(), mark.to_string(), (came, going_on)));
         (come, go_on)
+    }
+
+    /// Keeps every request to `database` that holds `mark` from the
+    /// server, until told otherwise with none.
+    fn refuse(&self, request: Option<(&str, &str)>) {
+        *self.refuse.lock().unwrap() = request.map(|(database, mark)| (database.to_string(), mark.to_string()));
     }
 
     fn lost(&self) -> bool {
@@ -4951,6 +4964,44 @@ async fn a_write_across_shards_brought_late_to_a_shard_is_answered_what_it_did()
         assert_eq!((balance(&shop, here[0]).await?, balance(&shop, there[0]).await?), after, "and once");
         assert!(order.query(Query::table("entries").planned()).await?.is_empty() && order.query(Query::table("ran").planned()).await?.is_empty(), "its server took it out of the order");
     }
+    Ok(())
+}
+
+// R-O22. A write across shards that has its outcome on every shard is
+// answered it, whether it committed or was refused, though its server
+// cannot take it out of the order. The server that has the order takes
+// it out later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_across_shards_is_answered_what_it_did_though_it_cannot_leave_the_order() -> DbResult<()> {
+    let shared = Shared::new();
+    let (between, _node, listen) = Between::before_a_server(&shared).await;
+    let direct = |database: &str| format!("database://{database}:{PASSWORD}@127.0.0.1:{listen}");
+    Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{listen}")).await?.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&direct("shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let transfer = |amount: i64| Batch::new().add(Update::table("accounts").key([here]).filter(col("balance").ge(amount)).set("balance", col("balance") - amount).returning(["balance"])).expect(1).add(Update::table("accounts").key([there]).set("balance", col("balance") + amount).returning(["balance"])).expect(1);
+    let order = Client::connect_url(&direct("shop--order")).await?;
+
+    // A delete from the table `entries`, as it is written.
+    between.refuse(Some(("shop--order", "\u{c}\u{7}entries")));
+    let answers = shop.batch(transfer(30)).await?;
+    assert_eq!(answers.iter().map(|rows| column::<i64>(rows, "balance")).collect::<Vec<_>>(), [[70], [130]]);
+    let refused = shop.batch(transfer(300)).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Unmet, "{refused}");
+    assert_eq!(order.query(Query::table("entries").planned()).await?.len(), 2, "both are in the order still");
+    between.refuse(None);
+    for _ in 0..6000 {
+        if order.query(Query::table("entries").planned()).await?.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(order.query(Query::table("entries").planned()).await?.is_empty() && order.query(Query::table("ran").planned()).await?.is_empty(), "the order holds what is finished");
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (70, 130), "and once");
     Ok(())
 }
 

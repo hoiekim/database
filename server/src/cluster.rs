@@ -651,6 +651,13 @@ pub(crate) struct Cluster {
     sweeping: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// This server's connections to the cluster's other databases.
     pub peers: Arc<crate::order::Peers>,
+    /// Its connections for telling shards the outcome of an entry of
+    /// their order (`Shard::Decide`), and for bringing them the entries
+    /// they missed (`order::bring_missed`). Each apart from the others:
+    /// what waits at a shard holds its connection meanwhile, and waits
+    /// for one of these.
+    pub deciding: Arc<crate::order::Peers>,
+    pub missed: Arc<crate::order::Peers>,
     /// For each shard this server has that an entry of its database's
     /// order has touched: what its waiters are told by.
     pub turned: Mutex<HashMap<String, Arc<Turns>>>,
@@ -668,10 +675,12 @@ pub(crate) struct Cluster {
     pub zone: String,
 }
 
-/// How long after the shard's vote on an entry this server finishes the
-/// entry itself for whoever waits for its outcome: longer than its author
-/// takes to when nothing has failed, so that the entry of a server that is
-/// only slow is seldom carried twice.
+/// How long after an entry came to a shard this server finishes it itself
+/// for whoever waits for its outcome there, once the shard has voted on
+/// it: longer than its author takes to when nothing has failed, so that
+/// the entry of a server that is only slow is seldom carried twice.
+/// Counted from when it came, since several of one server that is gone
+/// may wait there for one another, and vote only as each is finished.
 const FINISH_AFTER: Duration = Duration::from_secs(1);
 
 /// What those who wait on a shard's part in its database's order are
@@ -694,6 +703,27 @@ pub(crate) struct Turns {
     /// whoever waits for it (`order::finish`), by the entry's position:
     /// none while it does.
     due: Mutex<HashMap<u64, Option<Instant>>>,
+    /// The entries that have been brought to the shard to be run and wait
+    /// there, by their positions, and how often each is there.
+    waiting: Mutex<std::collections::BTreeMap<u64, usize>>,
+}
+
+/// An entry's place among those that wait at a shard, until dropped.
+pub(crate) struct AtShard {
+    turns: Arc<Turns>,
+    position: u64,
+}
+
+impl Drop for AtShard {
+    fn drop(&mut self) {
+        let mut waiting = self.turns.waiting.lock().unwrap();
+        if let Some(times) = waiting.get_mut(&self.position) {
+            *times -= 1;
+            if *times == 0 {
+                waiting.remove(&self.position);
+            }
+        }
+    }
 }
 
 impl Turns {
@@ -706,11 +736,26 @@ impl Turns {
         self.told.send_modify(|turns| *turns += 1);
     }
 
-    /// The shard has voted on the entry at `position`. What is kept of
-    /// others goes with their outcomes: `waits` says which have none.
-    pub fn voted(&self, position: u64, waits: impl Fn(u64) -> bool) {
+    /// The entry at `position` has come to the shard to be run, and waits
+    /// there until what this returns is dropped.
+    pub fn at_shard(self: &Arc<Turns>, position: u64) -> AtShard {
+        *self.waiting.lock().unwrap().entry(position).or_default() += 1;
+        AtShard { turns: self.clone(), position }
+    }
+
+    /// Whether no entry before the one at `position` waits at the shard to
+    /// be run. If one does, that one has the shard brought what it misses
+    /// before it, and those after it only wait.
+    pub fn is_first(&self, position: u64) -> bool {
+        self.waiting.lock().unwrap().keys().next().is_none_or(|first| *first >= position)
+    }
+
+    /// The shard has voted on the entry at `position`, which `came` to it
+    /// then. What is kept of others goes with their outcomes: `waits`
+    /// says which have none.
+    pub fn voted(&self, position: u64, came: Instant, waits: impl Fn(u64) -> bool) {
         let mut due = self.due.lock().unwrap();
-        due.entry(position).or_insert_with(|| Some(Instant::now() + FINISH_AFTER));
+        due.entry(position).or_insert(Some(came + FINISH_AFTER));
         due.retain(|position, _| waits(*position));
     }
 
@@ -839,6 +884,8 @@ impl Cluster {
             balancing: Mutex::new(None),
             sweeping: Mutex::new(None),
             peers: Default::default(),
+            deciding: Default::default(),
+            missed: Default::default(),
             turned: Mutex::new(HashMap::new()),
             sealed: Mutex::default(),
             maps: Mutex::new(HashMap::new()),
@@ -3016,13 +3063,15 @@ mod tests {
     }
 
     // R-O22. An entry is finished for one who waits for it a while after
-    // the shard's vote on it, however late that one comes; by one at a
-    // time; and again after as long, if it still has no outcome.
+    // it came to the shard, however late the shard voted and that one
+    // comes; by one at a time; and again after as long, if it still has
+    // no outcome.
     #[test]
-    fn an_entry_is_due_a_while_after_its_vote_and_for_one_of_those_who_wait() {
+    fn an_entry_is_due_a_while_after_it_came_and_for_one_of_those_who_wait() {
         let turns = Turns::default();
-        turns.voted(7, |position| position == 7);
+        let came = Instant::now();
         std::thread::sleep(FINISH_AFTER);
+        turns.voted(7, came, |position| position == 7);
         assert_eq!(turns.due(7), Some(Duration::ZERO));
         assert_eq!(turns.due(7), None, "it is being finished");
         // A vote that was in the log counts from when it is waited for.
@@ -3032,8 +3081,25 @@ mod tests {
         std::thread::sleep(FINISH_AFTER);
         assert_eq!(turns.due(7), Some(Duration::ZERO));
         // Those with an outcome are not kept.
-        turns.voted(9, |position| position == 9);
+        turns.voted(9, came, |position| position == 9);
         assert_eq!(turns.due.lock().unwrap().keys().copied().collect::<Vec<_>>(), [9]);
+    }
+
+    // R-O22. Of the entries that wait at a shard one is the first, as long
+    // as it is there, however often it was brought.
+    #[test]
+    fn one_of_the_entries_that_wait_at_a_shard_is_the_first() {
+        let turns = Arc::new(Turns::default());
+        let later = turns.at_shard(9);
+        assert!(turns.is_first(9));
+        let (first, again) = (turns.at_shard(7), turns.at_shard(7));
+        assert!(turns.is_first(7) && !turns.is_first(9));
+        drop(first);
+        assert!(turns.is_first(7) && !turns.is_first(9));
+        drop(again);
+        assert!(turns.is_first(9) && !turns.is_first(10));
+        drop(later);
+        assert!(turns.waiting.lock().unwrap().is_empty());
     }
 
     // A record read a moment ago is taken as it is while no record has
@@ -3765,6 +3831,122 @@ mod tests {
         sweeping.abort();
         drop(order);
         drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server of a cluster of its own, with a database `shop` of two
+    /// shards that holds a row of each in its table `t`, by their ids;
+    /// and a transaction across the shards that adds one to both.
+    async fn across_two_shards(dir: &Path) -> (crate::Server, database_client::Client, [i64; 2], Vec<(u32, crate::order::Part)>) {
+        use database_client::Db;
+        use database_protocol::expr::col;
+        use database_protocol::message::Request;
+        use database_protocol::query::{Insert, Update};
+        use database_protocol::schema::{ColumnDef, TableDef};
+        use database_protocol::value::{Type, Value};
+        let mut config = config(dir, &free());
+        // Whoever began a transaction finishes it, or the test does.
+        config.cluster.as_mut().unwrap().settle_after = Duration::from_secs(600);
+        let node = config.listen;
+        let server = crate::Server::start(config).await.unwrap();
+        let admin = database_client::Client::connect_url(&format!("database://the-administrator@{node}")).await.unwrap();
+        admin.admin().create_sharded_database("shop", "a-password", 2).await.unwrap();
+        let shop = database_client::Client::connect_url(&format!("database://shop:a-password@{node}")).await.unwrap();
+        shop.create_sharded_table(TableDef::new("t").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("n", Type::Int)).primary_key(["id"]), ["id"]).await.unwrap();
+        let ids = [0, 1].map(|shard| (1i64..).find(|id| database_client::shard_of(&[Value::Int(*id)], 2) == shard).unwrap());
+        for id in ids {
+            shop.insert(Insert::into("t").set("id", id).set("n", 0)).await.unwrap();
+        }
+        let step = |n: u32, id: i64| crate::order::Step { n, statement: Request::Update(Update::table("t").key([id]).set("n", col("n") + 1)), expect: Some(1), summed: false, seeded: false };
+        let parts = vec![(0, crate::order::Part::Statements(vec![step(0, ids[0])])), (1, crate::order::Part::Statements(vec![step(1, ids[1])]))];
+        (server, shop, ids, parts)
+    }
+
+    /// Takes every connection this server's requests to `name` go over,
+    /// as those do that wait there for one another.
+    async fn all_connections(state: &Arc<State>, name: &str) -> Vec<database_client::Kept> {
+        let every = database_client::Config::new("", 0, "", "").pool_size;
+        let mut held = Vec::new();
+        for _ in 0..every {
+            held.push(state.cluster.as_ref().unwrap().peers.keep(state, name).await.unwrap());
+        }
+        held
+    }
+
+    async fn counted(shop: &database_client::Client, ids: [i64; 2]) -> [i64; 2] {
+        use database_client::Db;
+        use database_protocol::query::Query;
+        let mut counted = [0; 2];
+        for (n, id) in ids.into_iter().enumerate() {
+            counted[n] = shop.query(Query::table("t").key([id])).await.unwrap().iter().next().unwrap().get("n").unwrap();
+        }
+        counted
+    }
+
+    // R-O22. The outcome of a transaction across shards is told to a shard
+    // though requests that wait there, which may be for this very
+    // outcome, hold every connection this server brings them over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_outcome_is_told_though_those_who_wait_hold_every_connection() {
+        let dir = place();
+        let (server, shop, ids, parts) = across_two_shards(&dir).await;
+        let state = server.state.clone();
+        // Shard 1 gives its turn to nobody, so that the transaction has
+        // the vote of shard 0 and waits for the other.
+        let node = state.config.listen;
+        let alone = database_client::Client::connect_url(&format!("database://shop--1:a-password@{node}")).await.unwrap();
+        let alone = alone.begin().await.unwrap();
+        let across = tokio::spawn({
+            let state = state.clone();
+            async move { crate::order::across(&state, "shop", "", parts).await }
+        });
+        let first = state.engine.database("shop--0").unwrap();
+        until("shard 0 to vote", || !first.shard().votes.is_empty()).await;
+        let held = all_connections(&state, "shop--0").await;
+        alone.commit().await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(20), across).await.expect("the outcome waits behind those who wait for it").unwrap().unwrap();
+        assert!(matches!(outcome, crate::order::Outcome::Committed(_)));
+        assert_eq!(counted(&shop, ids).await, [1, 1]);
+        drop((held, first));
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O22. So is a transaction a shard has missed brought to it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missed_transaction_is_brought_though_those_who_wait_hold_every_connection() {
+        let dir = place();
+        let (server, shop, ids, parts) = across_two_shards(&dir).await;
+        let state = server.state.clone();
+        // It has its place in the order, and its server is gone.
+        let entry = crate::order::append(&state, "shop", "", parts.iter().map(|(shard, part)| (*shard, part.encode())).collect()).await.unwrap();
+        let held = [all_connections(&state, "shop--0").await, all_connections(&state, "shop--1").await];
+        let ran = state.engine.database("shop--0").unwrap().shard().ran;
+        assert!(ran < entry.position);
+        tokio::time::timeout(Duration::from_secs(20), crate::order::bring_missed(&state, "shop", 0, ran, entry.position)).await.expect("it waits behind those who wait for it").unwrap();
+        assert_eq!(counted(&shop, ids).await, [1, 1]);
+        drop(held);
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O22. A shard says which entry it is behind with though a writer has
+    // its turn: it is asked by every server that waits to go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shard_says_it_is_behind_without_its_turn() {
+        use database_protocol::message::{Request, Response, Shard};
+        let dir = place();
+        let (server, _shop, _, parts) = across_two_shards(&dir).await;
+        let state = server.state.clone();
+        let node = state.config.listen;
+        let alone = database_client::Client::connect_url(&format!("database://shop--0:a-password@{node}")).await.unwrap();
+        let alone = alone.begin().await.unwrap();
+        let ran = state.engine.database("shop--0").unwrap().shard().ran;
+        let run = Request::Shard(Shard::Run { position: ran + 2, prev: ran + 1, settled: 0, time: 0, role: String::new(), part: parts[0].1.encode() });
+        let word = tokio::time::timeout(Duration::from_secs(20), state.cluster.as_ref().unwrap().peers.ask(&state, "shop--0", &run, 1)).await.expect("it waits for the turn").unwrap();
+        assert_eq!(word, [Response::Chunk(crate::order::Word::Behind(ran).encode())]);
+        drop(alone);
+        server.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

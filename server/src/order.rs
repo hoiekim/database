@@ -611,7 +611,7 @@ fn oldest() -> Query {
 /// Gives a transaction across shards its place in the order of
 /// `database`: one commit of the order, which holds the entry and, for
 /// each shard, which entry it follows there.
-async fn append(state: &Arc<State>, database: &str, role: &str, parts: Vec<(u32, Vec<u8>)>) -> DbResult<Entry> {
+pub(crate) async fn append(state: &Arc<State>, database: &str, role: &str, parts: Vec<(u32, Vec<u8>)>) -> DbResult<Entry> {
     let newest = || scalar(Query::table("entries").planned().reverse().limit(1).columns(["position"]));
     let mut items = vec![BatchItem { statement: Request::Insert(Insert::into("entries").set("role", role).set("body", Value::Bytes(encode_body(&parts))).returning(["position", "at"])), expect: Some(1) }];
     for (shard, _) in &parts {
@@ -669,7 +669,9 @@ type Settling<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<
 /// voted gives its vote again, and one that has the outcome says so.
 ///
 /// The entry stays in the order, for its author or `sweep` to take out
-/// (`take_out`). What is asked goes over the connections of `peers`.
+/// (`take_out`). It is brought to its shards over the connections of
+/// `peers`, where it may wait at one for the outcome of another, and its
+/// outcome is told over those kept for that (`Cluster::deciding`).
 ///
 /// Boxed: an entry that finds a shard behind first settles the entries
 /// that shard has missed, each by this same way.
@@ -691,7 +693,7 @@ fn settle<'a>(state: &'a Arc<State>, peers: &'a Arc<Peers>, database: &'a str, e
                         other => return Err(DbError::new(ErrorCode::Internal, format!("shard {name:?} answered {other:?} to an entry of the order"))),
                     };
                     let Word::Behind(ran) = word else { return Ok((n, word)) };
-                    bring_missed(&state, &peers, &database, shard, ran, prev).await?;
+                    bring_missed(&state, &database, shard, ran, prev).await?;
                 }
             });
         }
@@ -720,8 +722,8 @@ fn settle<'a>(state: &'a Arc<State>, peers: &'a Arc<Peers>, database: &'a str, e
             if settled || matches!(word, Word::Committed | Word::Aborted) {
                 continue;
             }
-            let (state, peers, name, decide) = (state.clone(), peers.clone(), shard_name(database, *shard), decide.clone());
-            told.spawn(async move { peers.ask(&state, &name, &decide, 1).await });
+            let (state, name, decide) = (state.clone(), shard_name(database, *shard), decide.clone());
+            told.spawn(async move { state.cluster.as_ref().expect("a server in a cluster").deciding.ask(&state, &name, &decide, 1).await });
         }
         while let Some(joined) = told.join_next().await {
             joined.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))??;
@@ -748,7 +750,8 @@ async fn take_out(state: &Arc<State>, database: &str, entry: &Entry) -> DbResult
 /// them, and is brought an entry that follows them. Each is left in the
 /// order: its author is late with it, and asks its shards what came of
 /// it yet.
-async fn bring_missed(state: &Arc<State>, peers: &Arc<Peers>, database: &str, shard: u32, ran: u64, prev: u64) -> DbResult<()> {
+pub(crate) async fn bring_missed(state: &Arc<State>, database: &str, shard: u32, ran: u64, prev: u64) -> DbResult<()> {
+    let peers = &state.cluster.as_ref().expect("a server in a cluster").missed;
     let missed = Query::table("ran").range(KeyRange::within([i64::from(shard)], Bound::excluded([ran as i64]), Bound::included([prev as i64]))).columns(["position"]);
     let missed = match peers.ask(state, &order_name(database), &Request::Query(missed), 1).await?.pop() {
         Some(Response::Rows { set, .. }) => set.rows,
@@ -809,7 +812,11 @@ pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts
         // outcome.
         let unknown = |e: DbError| DbError::new(ErrorCode::Connection, format!("the transaction across shards was given its place in the database's order, and this server could not see it to its end ({}): whether it commits is not known here, and the server that has the order finishes it", e.message));
         let settled = settle(state, &state.cluster.as_ref().expect("a server in a cluster").peers, database, &entry).await.map_err(unknown)?;
-        take_out(state, database, &entry).await.map_err(unknown)?;
+        // What came of it is known by now, whether or not it leaves the
+        // order: `sweep` takes out what is left there.
+        if let Err(e) = take_out(state, database, &entry).await {
+            eprintln!("database: cluster: a transaction across shards that is finished could not be taken out of the order of {database:?}, and is later: {}", e.message);
+        }
         let Some((commit, words)) = settled else {
             // By the server that has the order, once the entry had been
             // there for `ClusterConfig::settle_after`, and so long since
@@ -892,7 +899,7 @@ pub(crate) async fn moment(state: &Arc<State>, database: &str, role: &str, parts
                         other => return Err(DbError::new(ErrorCode::Internal, format!("shard {name:?} answered {other:?} to a read at a place in the order"))),
                     };
                     let Word::Behind(ran) = word else { return Ok((n, word)) };
-                    bring_missed(&state, &cluster.peers, &database, shard, ran, prev).await?;
+                    bring_missed(&state, &database, shard, ran, prev).await?;
                 }
             });
         }
@@ -980,7 +987,7 @@ pub(crate) async fn hold_moment(state: &Arc<State>, database: &str, role: &str, 
                         other => return Err(DbError::new(ErrorCode::Internal, format!("shard {shard} answered {other:?} to a read at a place in the order"))),
                     };
                     match word {
-                        Word::Behind(ran) => bring_missed(&state, &state.cluster.as_ref().expect("a server in a cluster").peers, &database, shard, ran, prev).await?,
+                        Word::Behind(ran) => bring_missed(&state, &database, shard, ran, prev).await?,
                         Word::Yes(_) | Word::Passed => return Ok((shard, kept, word)),
                         Word::No { error, .. } => return Err(error),
                         other => return Err(DbError::new(ErrorCode::Internal, format!("a shard answered {other:?} to a read at a place in the order"))),

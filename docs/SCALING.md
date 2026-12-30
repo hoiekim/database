@@ -728,8 +728,8 @@ little while for entries that have been in it too long. Each brings the
 entry to the primary of each shard it touches, as the catalog names it,
 and again to a new primary until the shard has recorded the entry's
 outcome. Each shard takes its entries in order of position, and a shard
-brought an entry before the one before it says so, and is brought that
-one first:
+brought an entry before the one before it waits for that one, and, if it
+runs none for a while (200 ms), says so and is brought that one first:
 
 1. **Run.** When the shard has run every earlier entry, it takes its
    turn and runs its part. For a batch, it runs the statements in order.
@@ -849,7 +849,7 @@ for a server.
 - **Whoever brought the entry dies**, between the entry's commit in the
   order and the last shard's record of its outcome: the entry is still
   in the order. The first who waits for one of its rows more than a
-  second after the shard's vote has the server of that shard bring it
+  second after it came to the shard has the server of that shard bring it
   again, so that writes to those rows wait for about that long, where
   the order and the entry's other shards are on servers that are up.
   Whoever brings a later entry to a shard that has not run this one

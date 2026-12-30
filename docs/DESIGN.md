@@ -2562,6 +2562,24 @@ refusal or the commit and not a conflict it did not cause. A
 transaction sealed on its shards is told `Conflict` instead: its
 client runs it again, with what it read.
 
+**What waits at a shard holds up nothing it waits for.** A part that is
+not next, or that would touch a row set aside, waits at its shard, and
+the server that brought it keeps a connection there meanwhile. A server
+keeps eight to each shard for what it brings there and sends on, however
+many writes wait, and the rest wait their turn for one. The outcomes
+that let the others go on are told over eight more
+(`Cluster::deciding`), and entries a shard has missed are brought over
+another eight (`Cluster::missed`), so neither waits behind them. A shard
+says that it has missed an entry once it has run none for 200 ms: one
+with a long row of entries to run is only busy, and to bring it again
+those that wait there would make it slower. And it says so to the first
+of the entries that wait there alone (`Turns::is_first`), which then
+brings what is missing before it: were each to bring all it misses, a
+shard that stood still for a moment would be brought the same entries by
+every one of them, and stand still for that. One that is not next learns
+so without the shard's turn, since each that waits looks again at every
+vote and outcome.
+
 **What is set aside** (`engine/src/aside.rs`) is spans of keys: the
 rows a part wrote, and the ranges it read. Until the outcome, readers
 see those rows as they were. A write that would change one, or put a
@@ -2588,7 +2606,7 @@ it touched as of one place in the order, or on none.
 finished for the first who waits for them. Whoever waits on a shard for
 an entry's outcome (a write to one of its rows, a later entry's part, a
 writer that takes the shard for itself, a read at one moment) more than
-a second after the shard voted on it has the shard's server carry it to
+a second after it came to the shard has the shard's server carry it to
 its shards as its author would have (`order::finish`): once at a time
 for each entry on a shard, however many wait, and again a second later
 where it could not be, as while the order or another shard is on no
@@ -2610,19 +2628,21 @@ nothing is written across, wakes for none of this. An entry is removed
 from the order once every shard has its outcome, by its author, which
 has then heard it, or by that server. One that settles it on the way to
 a later entry, or for one who waits, leaves it there, since its author
-may not have asked every shard yet. A shard keeps the outcomes it knows,
-and of each that committed what its part answered, until it is told that
-every entry up to a position has left the order. So an author hears what
-its entry did for as long as the entry is there, however late it asks;
-one that asks after those ten seconds may find the outcome gone, and
-answers `Connection`, that it is not known. They are not kept longer for
-it, since with one kept every later one is, and each vote copies them
-all. They are kept in the catalog (`aside::Shard`), the answers last, so
-a build that kept no answers reads the rest and ignores them, and a
-catalog it stored is read with none: of an entry that committed before,
-its shards then say only `Committed`, and a write of statements that
-another server settled first is told `Connection`: committed, with its
-answers lost.
+may not have asked every shard yet. An author that cannot take its own
+out, as when the order is on no server, answers its client what came of
+it all the same and leaves it there too. A shard keeps the outcomes it
+knows, and of each that committed what its part answered, until it is
+told that every entry up to a position has left the order. So an author
+hears what its entry did for as long as the entry is there, however late
+it asks; one that asks after those ten seconds may find the outcome
+gone, and answers `Connection`, that it is not known. They are not kept
+longer for it, since with one kept every later one is, and each vote
+copies them all. They are kept in the catalog (`aside::Shard`), the
+answers last, so a build that kept no answers reads the rest and ignores
+them, and a catalog it stored is read with none: of an entry that
+committed before, its shards then say only `Committed`, and a write of
+statements that another server settled first is told `Connection`:
+committed, with its answers lost.
 
 **What a shard's tables may not be** is checked by the shard, at the
 entry that makes or changes them (`Tx::check_shard_tables`): volatile,

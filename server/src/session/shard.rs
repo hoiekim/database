@@ -10,8 +10,25 @@ use crate::order::{Part, RoleChange, Word};
 
 /// How long a shard that is brought an entry waits for the one before
 /// it, which another server is on its way with, before it says that it
-/// is behind.
+/// is behind: counted from the last entry it ran, so that a shard with
+/// many to run is not brought again those that wait there for their turn.
 const BEHIND: Duration = Duration::from_millis(200);
+
+/// How much of `BEHIND` is left to a shard that has run its order's
+/// entries up to `ran`, for one entry that waits there. `since` is the
+/// caller's, from one look to the next: what the shard had run at the
+/// last, and since when. One that is not the first of those who wait
+/// (`Turns::is_first`) never has none left: if each of them had the
+/// shard brought all it misses, they would do so for one another.
+fn left_behind(since: &mut Option<(u64, Instant)>, ran: u64, first: bool) -> Duration {
+    match since {
+        Some((at, when)) if *at == ran && (first || when.elapsed() < BEHIND) => BEHIND.saturating_sub(when.elapsed()),
+        _ => {
+            *since = Some((ran, Instant::now()));
+            BEHIND
+        }
+    }
+}
 
 /// The requests of an optimistic transaction on one shard, kept from
 /// when the transaction was sealed there until its entry of the order
@@ -533,6 +550,8 @@ impl Session {
         let wait = self.state.config.lock_wait;
         let state = self.state.clone();
         let cluster = state.cluster.as_ref().expect("a shard is in a cluster");
+        let turned = cluster.turns_of(&self.name);
+        let (_place, came) = (turned.at_shard(position), Instant::now());
         // The requests a sealed transaction left here, if they are
         // still kept: they stay kept until the shard has voted.
         let ticket = match &*part {
@@ -550,30 +569,42 @@ impl Session {
             let sealed = sealed.lock().unwrap();
             sealed.shard == self.name && sealed.role == role
         });
-        let turned = cluster.turns_of(&self.name);
         let mut seen = turned.told.subscribe();
         let (started, mut behind) = (Instant::now(), None);
         loop {
             // What is told from here on is news to this try.
             seen.borrow_and_update();
-            let turn = self.turn(wait).await?;
-            let (trying, part, role, kept, turns) = (db.clone(), part.clone(), role.clone(), sealed.clone(), turned.clone());
-            let tried = in_place(move || vote_on(&trying, role, position, prev, settled, time, &part, kept.as_deref(), &turns, deadline, wait));
-            drop(turn);
+            // One that is not next takes no turn to find that out: every
+            // one that waits here looks again at each vote and outcome.
+            let ran = db.shard().ran;
+            let tried = if prev > ran {
+                Ok(Tried::Said(Word::Behind(ran)))
+            } else {
+                let turn = self.turn(wait).await?;
+                let (trying, part, role, kept, turns) = (db.clone(), part.clone(), role.clone(), sealed.clone(), turned.clone());
+                let tried = in_place(move || vote_on(&trying, role, position, prev, settled, time, &part, kept.as_deref(), &turns, deadline, wait));
+                drop(turn);
+                tried
+            };
             let (left, holds) = match tried? {
                 Tried::Voted(word, version) => {
                     if let (Some(ticket), true) = (ticket, sealed.is_some()) {
                         cluster.sealed.lock().unwrap().forget(&ticket);
                     }
                     let shard = db.shard();
-                    turned.voted(position, |position| shard.votes.contains_key(&position));
+                    turned.voted(position, came, |position| shard.votes.contains_key(&position));
+                    // The next entry is run from now on: its vote is on
+                    // disk no sooner than this one, which comes before
+                    // it in the log.
+                    turned.tell();
                     // The vote is on disk before any server hears it.
                     durable_commit(&As::new(db, None), version).await?;
+                    // And those who read see it only now.
                     turned.tell();
                     return Ok(vec![Response::Chunk(word)]);
                 }
                 Tried::Said(Word::Behind(ran)) => {
-                    let left = BEHIND.saturating_sub(behind.get_or_insert_with(Instant::now).elapsed());
+                    let left = left_behind(&mut behind, ran, turned.is_first(position));
                     if left.is_zero() {
                         return Ok(vec![Response::Chunk(Word::Behind(ran).encode())]);
                     }
@@ -668,7 +699,7 @@ impl Session {
             }
             let (left, holds) = match read {
                 Some(Word::Behind(ran)) => {
-                    let left = BEHIND.saturating_sub(behind.get_or_insert_with(Instant::now).elapsed());
+                    let left = left_behind(&mut behind, ran, turned.is_first(position));
                     if left.is_zero() {
                         return Ok(vec![Response::Chunk(Word::Behind(ran).encode())]);
                     }
@@ -853,5 +884,25 @@ impl Session {
             }
         }
         let _ = tokio::time::timeout(left, seen.changed()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // R-O22. A shard is behind once it has run no entry for a while, and
+    // not while it runs those before the one it was brought, however
+    // many they are.
+    #[test]
+    fn a_shard_that_runs_its_entries_is_not_behind() {
+        let mut since = None;
+        assert_eq!(left_behind(&mut since, 4, true), BEHIND);
+        std::thread::sleep(BEHIND);
+        assert_eq!(left_behind(&mut since, 5, true), BEHIND, "it ran one meanwhile");
+        std::thread::sleep(BEHIND);
+        assert_eq!(left_behind(&mut since, 5, false), BEHIND, "one before it waits there too");
+        std::thread::sleep(BEHIND);
+        assert_eq!(left_behind(&mut since, 5, true), Duration::ZERO);
     }
 }
