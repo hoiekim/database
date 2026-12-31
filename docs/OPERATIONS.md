@@ -1258,6 +1258,13 @@ for a moment. Both work: the server takes any number of connections,
 writers take turns, and a migration lock (`db.lock("shop.migrate")`)
 keeps the two from migrating at once.
 
+When very many clients connect at the same moment, as when all of an
+application's processes start again, those the server has not come to yet
+wait in the system's queue. It holds `net.core.somaxconn` connections
+(4,096 on Linux unless it is set, and a container has a setting of its
+own: `sysctls` in its Compose file). One that finds it full is not
+refused, but tries again after a second.
+
 ## Backup
 
 `database dump` writes every database to stdout as one stream: each

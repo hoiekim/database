@@ -31,7 +31,7 @@ use std::time::Duration;
 use database_protocol::error::{DbError, ErrorCode};
 use database_protocol::message::{decode_request, encode_response, Request, Response, ROLE_SEPARATOR};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use crate::cluster::{Catalog, Record};
@@ -301,7 +301,7 @@ async fn route(mut client: TcpStream, catalog: Arc<Catalog>, recent: Arc<Recent>
 impl Router {
     pub async fn start(config: RouterConfig) -> io::Result<Router> {
         let catalog = Arc::new(Catalog::at(&config.cluster, config.objects.as_ref())?);
-        let listener = TcpListener::bind(config.listen).await?;
+        let listener = crate::listen(config.listen)?;
         let addr = listener.local_addr()?;
         let (stop, mut stopping) = watch::channel(false);
         let patience = config.connect_timeout;
