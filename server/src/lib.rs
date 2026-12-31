@@ -48,7 +48,7 @@ use database_engine::engine::{Engine, EngineOptions};
 use database_engine::store::Limits;
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(not(target_family = "wasm"))]
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{watch, Notify};
 
 /// Runs `f`, which waits on the disk or on another thread, where it holds
@@ -748,6 +748,22 @@ fn connect_tls(state: &Arc<State>, stopping: &watch::Receiver<bool>, tls: &Arc<t
     });
 }
 
+/// Listens on `address`, and lets as many connections wait to be
+/// accepted as the system allows (on Linux `net.core.somaxconn`, 4,096
+/// unless it is set). `TcpListener::bind` lets 128: when more than that
+/// connect at once, the system drops the rest, and each tries again only
+/// a second later. The Unix socket has the system's own number as it is.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if address.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    // As `TcpListener::bind` does: a server that starts again has its
+    // address back at once. Elsewhere another program could take it too.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(i32::MAX as u32)
+}
+
 /// Binds the Unix socket at `path`. A socket file left by a server that
 /// is gone is removed first; one that still answers is somebody's.
 #[cfg(unix)]
@@ -775,7 +791,7 @@ impl Server {
         }
         let state = State::open(config).await?;
         let config = &state.config;
-        let listener = TcpListener::bind(config.listen).await?;
+        let listener = listen(config.listen)?;
         let addr = listener.local_addr()?;
         #[cfg(unix)]
         let unix = match &config.socket {

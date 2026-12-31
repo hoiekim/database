@@ -8008,3 +8008,15 @@ async fn a_query_over_every_shard_while_a_lost_shard_is_taken_over_reads_every_a
     assert!(missing.is_empty(), "read while shop--0 was taken over (the moment held open: {held}), {} of the 400 rows answered were not read: {:?}", missing.len(), &missing[..missing.len().min(10)]);
     Ok(())
 }
+
+// R-X8: a router takes hundreds that connect at one moment, as a server
+// does. It runs on this test's thread, which accepts nobody meanwhile.
+#[test]
+#[cfg(target_os = "linux")]
+fn hundreds_connect_to_a_router_at_once() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let shared = Shared::new();
+    let router = runtime.block_on(shared.router());
+    hundreds_connect_before_any_is_accepted(router.addr());
+    runtime.block_on(router.stop());
+}

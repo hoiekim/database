@@ -579,3 +579,18 @@ async fn lazy_client_defers_connection_until_first_request() -> DbResult<()> {
     by_config.ping().await?;
     Ok(())
 }
+
+// R-X8: more than a few may connect at one moment, as when every process
+// of an application starts again. The server runs on this test's thread,
+// which accepts nobody while they do.
+#[test]
+#[cfg(target_os = "linux")]
+fn hundreds_connect_to_a_server_at_once() {
+    if needs_a_server() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut server = runtime.block_on(TestServer::start());
+    hundreds_connect_before_any_is_accepted(([127, 0, 0, 1], server.port).into());
+    runtime.block_on(server.server.take().unwrap().stop());
+}

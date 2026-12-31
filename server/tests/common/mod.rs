@@ -128,6 +128,20 @@ pub fn embedded() -> bool {
     std::env::var_os("DATABASE_TEST_EMBEDDED").is_some()
 }
 
+/// Fails unless hundreds connect to `addr` though none of them is
+/// accepted yet, as when an application's every process starts at once:
+/// one the system has no room for is not refused, but hears nothing and
+/// tries again a second later. Whoever listens there must accept nobody
+/// meanwhile. No more are tried than the system lets wait.
+#[cfg(target_os = "linux")]
+pub fn hundreds_connect_before_any_is_accepted(addr: std::net::SocketAddr) {
+    let most: usize = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap().trim().parse().unwrap();
+    let mut held = Vec::new();
+    for n in 1..=most.min(400) {
+        held.push(std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(20)).unwrap_or_else(|e| panic!("connection {n} waits for the others to be accepted: {e}")));
+    }
+}
+
 /// Whether a test that needs a server has none, and so nothing to run
 /// against: one that connects by address, as a second process of the
 /// application would, or that is about what only a server does (its
