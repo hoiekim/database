@@ -12,7 +12,7 @@ it is answered. Java 17 or later.
 <dependency>
   <groupId>kim.hoie</groupId>
   <artifactId>database</artifactId>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
 </dependency>
 ```
 
