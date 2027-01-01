@@ -80,13 +80,12 @@ tables. The bytes on the wire are `docs/PROTOCOL.md`.
   that Rust has as `None`, such as the table of rights held on every
   table, is `null`.
 - **It greets the server with protocol version 12**, so it needs a
-  server that speaks it: one that begins a
-  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
-  version 12) or later. An older server refuses the greeting with
-  `ProtocolMismatch`, which `connect` (or a lazy client's first request)
-  throws as a `DbException` of `ErrorCode.PROTOCOL_MISMATCH`; the client
-  does not fall back to an older version. Upgrade the server
-  first: a server answers every older client as before.
+  server that speaks it (`docs/UPGRADING.md` says from which release).
+  An older server refuses the greeting with `ProtocolMismatch`, which
+  `connect` (or a lazy client's first request) throws as a `DbException`
+  of `ErrorCode.PROTOCOL_MISMATCH`; the client does not fall back to an
+  older version. Upgrade the server first: a server answers every older
+  client as before.
 - `serial(work)` begins a serial transaction on a directory held in the
   application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).

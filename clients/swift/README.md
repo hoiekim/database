@@ -88,12 +88,11 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
   `minutes`, `hours` and `days` throw a `ValueError` for a span that 64
   bits of microseconds do not hold.
 - **It greets the server with protocol version 12** (`protocolVersion`),
-  so it needs a server that speaks it: one that begins a
-  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
-  version 12) or later. An older server refuses the
-  greeting with `.protocolMismatch`, which `connect` throws; the client
-  does not fall back to an older version. Upgrade the server first: a
-  server answers every older client as before.
+  so it needs a server that speaks it (`docs/UPGRADING.md` says from
+  which release). An older server refuses the greeting with
+  `.protocolMismatch`, which `connect` throws; the client does not fall
+  back to an older version. Upgrade the server first: a server answers
+  every older client as before.
 - **A prepared statement is a `Prepared`**, made from any statement:
   `Prepared(Query.table("t").key([param(0)]))`, run with
   `db.execute(prepared, [5])`. The values are `[any ValueConvertible]`,

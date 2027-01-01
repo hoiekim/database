@@ -4,12 +4,14 @@ A typed async client for the database server, on tokio. Without the
 `tls` feature it depends on tokio and `zmij`, which gives a float's
 shortest digits for JSON's text.
 
-```toml
-[dependencies]
-hoie-database-client = "0.1"
+```sh
+cargo add hoie-database-client
 # or, to connect under TLS:
-hoie-database-client = { version = "0.1", features = ["tls"] }
+cargo add hoie-database-client --features tls
 ```
+
+It needs a server that speaks its protocol version, so the server is
+upgraded first (`docs/UPGRADING.md`).
 
 ```rust
 use hoie_database_client::*;
@@ -41,8 +43,8 @@ by length and then by bytes, and `"…".parse::<Json>()` fails with a
 An application that keeps its JSON in `serde_json` asks for the
 `serde_json` feature:
 
-```toml
-hoie-database-client = { version = "0.2", features = ["serde_json"] }
+```sh
+cargo add hoie-database-client --features serde_json
 ```
 
 A `serde_json::Value` can then be written where a value is
