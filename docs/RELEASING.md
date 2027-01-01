@@ -83,26 +83,29 @@ Raise the version from `X` to `Y` in these files:
   package, in the READMEs of `clients/java`, `bindings/java`,
   `clients/swift`, `bindings/swift`, `clients/cpp`, `bindings/cpp`,
   `bindings/go` and `bindings/c`.
+- `docs/UPGRADING.md`, where it has a section "The next release": that
+  heading, and that name in its table, become `Y`.
 
 Then regenerate the five lockfiles rather than editing them:
 
 ```sh
-cargo update --workspace --offline
-cargo update --workspace --offline --manifest-path bindings/Cargo.toml
+cargo update --workspace
+cargo update --workspace --manifest-path bindings/Cargo.toml
 (cd clients/typescript && npm install --package-lock-only --ignore-scripts)
 (cd bindings/node && npm install --package-lock-only --ignore-scripts)
 (cd bindings/wasm && npm install --package-lock-only --ignore-scripts)
 ```
 
-That is 36 files, and in the lockfiles only this repository's own packages
-change version. `bindings/node` takes the TypeScript client from
-`file:../../clients/typescript`, so its lockfile regenerates before the new
-client is on npm.
+That is 36 files, and `docs/UPGRADING.md` where it had that section. In
+the lockfiles only this repository's own packages change version.
+`bindings/node` takes the TypeScript client from
+`file:../../clients/typescript`, so its lockfile regenerates before the
+new client is on npm.
 
 Check before opening the pull request, with the change committed:
 
 ```sh
-git grep -nF "X" -- ':!*.lock' ':!*package-lock.json' ':!docs/RELEASING.md'   # nothing
+git grep -nF "X" -- ':!*.lock' ':!*package-lock.json' ':!docs/RELEASING.md' ':!docs/UPGRADING.md'   # nothing
 cargo metadata --locked --format-version 1 > /dev/null
 cargo metadata --locked --format-version 1 --manifest-path bindings/Cargo.toml > /dev/null
 cargo publish --dry-run --locked -p hoie-database-protocol -p hoie-database-client -p hoie-database-engine -p hoie-database
@@ -110,6 +113,13 @@ cargo publish --dry-run --locked -p hoie-database-protocol -p hoie-database-clie
 
 The last is what the workflow's `rust-test` job runs before anything is
 uploaded.
+
+Then build and test an application that uses the clients against the
+branch and a server built from it: the Rust client by a
+`[patch.crates-io]` entry with the path of `clients/rust`, the
+TypeScript one from what `npm pack` makes of `clients/typescript`. What
+the application has to change goes into `docs/UPGRADING.md` before the
+merge, since a version that is out cannot be changed.
 
 The pull request is also the one the benchmark regression guard runs on
 (`.github/workflows/bench.yml`): it sees the version raised in

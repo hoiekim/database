@@ -66,13 +66,12 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
   work on expressions.
 - **Builders do not change:** each method returns a new builder, so a
   query kept in a variable can be narrowed twice. A `Batch` is the same.
-- **It greets the server with protocol version 12** (`PROTOCOL_VERSION`),
-  so it needs a server that speaks it: one that begins a
-  transaction on a shard with its first statement (`docs/PROTOCOL.md`,
-  version 12) or later. An older server refuses the
-  greeting with `ProtocolMismatch`, which `connect` raises; the client
-  does not fall back to an older version. Upgrade the server first: a
-  server answers every older client as before.
+- **It greets the server with protocol version 12**
+  (`PROTOCOL_VERSION`), so it needs a server that speaks it
+  (`docs/UPGRADING.md` says from which release). An older server refuses
+  the greeting with `ProtocolMismatch`, which `connect` raises; the
+  client does not fall back to an older version. Upgrade the server
+  first: a server answers every older client as before.
 - **Properties where Rust has methods without arguments:** `db.admin`
   and `db.roles`. Rights are `Rights`, an `enum.IntFlag`:
   `Rights.READ | Rights.INSERT`.

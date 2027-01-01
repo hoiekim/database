@@ -1756,6 +1756,8 @@ takes nothing away:
 | 11 | The admin requests `CreateSharded` (24) and `Shard` (25), and the request `Shard` (23), with what it carries (see "A sharded database") |
 | 12 | `Shard::BeginWith` (13) (see "The request `Shard`") |
 
+`UPGRADING.md` says which release's server was the first to speak each.
+
 **What the server does today.** It speaks versions 2 to 12. It answers a
 `Hello` that names a version in that range with its own, 12, and refuses
 any other with `ProtocolMismatch`, then closes the connection. It

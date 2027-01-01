@@ -304,6 +304,7 @@ docs/       REQUIREMENTS.md   what the database has to do
             DURABILITY.md     what a commit survives, beside Postgres, fault by fault
             durability/       the script that makes those faults on both servers
             incidents/        production incidents, their causes, and the fixes and tests they left behind
+            UPGRADING.md      which server a client needs, and what each release asks of an application
             RELEASING.md      publishing the packages: a release, its checks, a new package
 ```
 

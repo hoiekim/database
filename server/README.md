@@ -9,10 +9,9 @@ it would otherwise embed SQLite, and gives it the same client a server
 is connected with: the same statements, transactions and batches, and a
 commit on disk before it is answered.
 
-```toml
-[dependencies]
-hoie-database = "0.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```sh
+cargo add hoie-database
+cargo add tokio --features rt-multi-thread,macros
 ```
 
 ```rust
